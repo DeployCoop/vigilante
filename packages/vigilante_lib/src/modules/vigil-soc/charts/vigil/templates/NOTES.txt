@@ -4,9 +4,10 @@ Vigil SOC has been installed in namespace {{ .Release.Namespace }} as release "{
 
    kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }} -w
 
-2. The db-init Job runs once per install/upgrade. Check its status:
+2. The schema upgrade runs as Jobs on install and upgrade. App pods are not
+   Ready until it has finished. Check it:
 
-   kubectl get jobs -n {{ .Release.Namespace }} -l app.kubernetes.io/component=db-init
+   kubectl get jobs -n {{ .Release.Namespace }} -l app.kubernetes.io/component=upgrade
 
 3. Access the backend API:
 
@@ -33,16 +34,45 @@ Vigil SOC has been installed in namespace {{ .Release.Namespace }} as release "{
 
 No default admin account ships. On first visit the web UI opens a bootstrap
 screen (POST /api/auth/bootstrap) where you create the admin with a password
-of your choosing; it closes as soon as one account exists.
+of your choosing; it closes as soon as one account exists. The screen asks for
+a setup code, which the backend logs once its database is ready:
+
+   kubectl logs -n {{ .Release.Namespace }} deploy/{{ include "vigil.backend.fullname" . }} | grep 'First-run setup code:'
 {{- end }}
 
-{{- if not .Values.secrets.anthropicApiKey }}
+{{- $medic := .Values.medic | default dict }}
+{{- if eq ($medic.enabled | toString) "true" }}
+{{- $user := dig "gateway" "viewer" "username" "<medic.gateway.viewer.username>" $medic }}
+{{- $tok := include "vigil.medicGateway.tokenSecret" . }}
+{{- $ns := .Release.Namespace }}
+
+Medic is on. Until its gateway has a token it reports no_credential. Once the
+backend is up, mint the token (this creates the Viewer service account {{ $user }}
+if needed; docs/medic/enable.md) and store it in the Secret {{ $tok }}.
+The token goes on a pipe, never on a command line. The gateway picks it up within
+about a minute, no restart; any old password stops working once the token is
+used. Run it again to renew the token:
+
+   kubectl -n {{ $ns }} exec deploy/{{ include "vigil.backend.fullname" . }} -- python -m core.auth.service_account token {{ $user }} \
+     | kubectl -n {{ $ns }} create secret generic {{ $tok }} --from-file={{ .Values.medic.gateway.tokenSecret.key }}=/dev/stdin --dry-run=client -o yaml \
+     | kubectl -n {{ $ns }} apply -f -
+{{- end }}
+
+{{- if not .Values.bifrost.enabled }}
+
+Bifrost is not deployed (bifrost.enabled=false). Every model call goes through a
+gateway, so config.BIFROST_URL must point at one that is reachable from the pods
+(now: {{ .Values.config.BIFROST_URL | default "http://bifrost:8080" }}). If it has an admin password, set secrets.bifrostAdminPassword.
+{{- end }}
+{{- if not (or .Values.secrets.anthropicApiKey .Values.secrets.openaiApiKey .Values.secrets.geminiApiKey) }}
 {{- if and (not .Values.secrets.existingSecret) (not .Values.secrets.externalSecret.enabled) }}
 
-⚠️  WARNING: secrets.anthropicApiKey is empty. The AI-powered features of Vigil
-   will return errors until you set it (either via --set secrets.anthropicApiKey=…,
-   by pointing secrets.existingSecret at a pre-created Secret, or by configuring
-   secrets.externalSecret for the ExternalSecrets Operator).
+⚠️  WARNING: no LLM provider is configured. The AI-powered features of Vigil will
+   return errors until there is one. Either:
+     - set a key: secrets.anthropicApiKey, secrets.openaiApiKey or
+       secrets.geminiApiKey (--set secrets.anthropicApiKey=…), or
+     - point config.OLLAMA_URL at an Ollama server (now: {{ .Values.config.OLLAMA_URL }}).
+   Keys can also come from secrets.existingSecret or secrets.externalSecret.
 {{- end }}
 {{- end }}
 
@@ -52,5 +82,43 @@ of your choosing; it closes as soon as one account exists.
 ⚠️  WARNING: Splunk or pgAdmin are enabled alongside DEV_MODE=false. These are
    development utilities without production-grade auth; don't run them in a
    shared / production cluster.
+{{- end }}
+{{- end }}
+
+{{- /* Names this chart used to render that nothing reads. */ -}}
+{{- $retiredConfig := dict
+  "VIGIL_OTEL_LOG_LLM_CONTENT" ""
+  "VIGIL_OTEL_RECORD_LLM_CONTENT" ""
+  "VIGIL_OTEL_ENABLED" "OTEL_EXPORTER_OTLP_ENDPOINT (an endpoint is what turns export on)"
+  "ORCHESTRATOR_MAX_CONCURRENT_AGENTS" "ORCHESTRATOR_MAX_AGENTS"
+  "ELASTIC_HOST" "ELASTIC_SIEM_ELASTICSEARCH_URL"
+  "ELASTIC_KIBANA_URL" "ELASTIC_SIEM_KIBANA_URL"
+  "ELASTIC_USERNAME" "ELASTIC_SIEM_USERNAME"
+  "ELASTIC_VERIFY_SSL" "ELASTIC_SIEM_VERIFY_SSL"
+  "ELASTIC_INDEX_PATTERN" "ELASTIC_SIEM_INDEX_PATTERN" }}
+{{- $retiredSecret := dict
+  "ELASTIC_API_KEY" "ELASTIC_SIEM_API_KEY"
+  "ELASTIC_PASSWORD" "ELASTIC_SIEM_PASSWORD"
+  "CROWDSTRIKE_CLIENT_SECRET" "FALCON_CLIENT_SECRET"
+  "CRIBL_PASSWORD" "CRIBL_STREAM_PASSWORD"
+  "PAGERDUTY_ROUTING_KEY" "PAGERDUTY_INTEGRATION_KEY"
+  "TEAMS_WEBHOOK_URL" "MICROSOFT_TEAMS_WEBHOOK_URL" }}
+{{- range $old, $new := $retiredConfig }}
+{{- if or (hasKey $.Values.config $old) (hasKey $.Values.extraConfig $old) }}
+
+⚠️  WARNING: {{ $old }} is set but Vigil never reads it, so it has no effect.
+   {{- if $new }}
+   Set {{ $new }} instead.
+   {{- else }}
+   The setting was removed; span content is always redacted.
+   {{- end }}
+{{- end }}
+{{- end }}
+{{- if or .Values.secrets.existingSecret .Values.secrets.externalSecret.enabled }}
+
+⚠️  NOTE: this chart now renders these Secret keys under the names Vigil reads.
+   If your own Secret still uses the old name, rename the key:
+{{- range $old, $new := $retiredSecret }}
+     {{ $old }} -> {{ $new }}
 {{- end }}
 {{- end }}

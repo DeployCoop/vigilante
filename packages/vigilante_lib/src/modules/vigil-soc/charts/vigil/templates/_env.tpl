@@ -29,10 +29,22 @@ chart-templated).
 State Directory. VIGIL_DIR is deliberately NOT in vigil.env: it must only be set
 where the volume is actually mounted, or a workload advertises a path it cannot
 write. Include all three together, or none.
+
+VIGIL_ERASURE_DIR is set only off an emptyDir: the erasure list must outlive a
+pod, or a restore would bring an erased person's data back. The apply upgrade
+Job mounts the volume and sets it too (templates/upgrade.yaml).
 */}}
 {{- define "vigil.stateEnv" -}}
 - name: VIGIL_DIR
   value: {{ .Values.stateDirectory.mountPath | quote }}
+{{- /* A per-pod emptyDir cannot hold a credential: Settings refuses to save one. */}}
+{{- if hasKey .Values.stateDirectory.volume "emptyDir" }}
+- name: VIGIL_DIR_EPHEMERAL
+  value: "true"
+{{- else }}
+- name: VIGIL_ERASURE_DIR
+  value: {{ .Values.stateDirectory.mountPath | quote }}
+{{- end }}
 {{- end -}}
 
 {{- define "vigil.stateVolumeMount" -}}
@@ -93,13 +105,16 @@ helper. Prefer the Secret when both are set.
 {{- define "vigil.env" -}}
 - name: HOME
   value: "/home/vigil"
+{{- if .Values.bifrost.enabled }}
+{{ include "vigil.bifrost.auth.env" . }}
+{{- end }}
 - name: POSTGRES_HOST
   value: {{ include "vigil.postgres.host" . | quote }}
 - name: POSTGRES_PORT
   value: {{ include "vigil.postgres.port" . | toString | quote }}
 - name: POSTGRES_DB
   value: {{ include "vigil.postgres.database" . | quote }}
-{{/* Runtime login; schema owner stays vigil.postgres.username (StatefulSet, db-init). */}}
+{{/* Runtime login. The password mounted beside this is vigil_app's, not the owner's. */}}
 - name: POSTGRES_USER
   value: "vigil_app"
 {{- if .Values.redis.bitnami.enabled }}
@@ -113,6 +128,10 @@ helper. Prefer the Secret when both are set.
 - name: REDIS_URL
   value: {{ include "vigil.redis.url" . | quote }}
 {{- else if .Values.redis.enabled }}
+{{- /* An external URL given beside redis.enabled carries its own password, and REDIS_PASSWORD would replace it. */}}
+{{- if not .Values.redis.external.url }}
+{{- include "vigil.redis.auth.env" . | nindent 0 }}
+{{- end }}
 - name: REDIS_URL
   value: {{ include "vigil.redis.url" . | quote }}
 {{- else if .Values.redis.external.url }}
@@ -125,6 +144,33 @@ helper. Prefer the Secret when both are set.
       name: {{ .Values.redis.external.existingSecret }}
       key: {{ .Values.redis.external.existingSecretKey | default "REDIS_URL" }}
 {{- end }}
+{{- end -}}
+
+{{/*
+vigil.env for agent-serve and agent-worker: the same, but logging in as
+vigil_agent, which holds only the agent tables (0081_agent_role).
+*/}}
+{{- define "vigil.agentEnv" -}}
+{{- $env := include "vigil.env" . -}}
+{{- $agent := replace "- name: POSTGRES_USER\n  value: \"vigil_app\"" "- name: POSTGRES_USER\n  value: \"vigil_agent\"" $env -}}
+{{- if eq $env $agent }}{{ fail "vigil.env no longer sets POSTGRES_USER to vigil_app; update vigil.agentEnv" }}{{ end -}}
+{{- $agent -}}
+{{- end -}}
+
+{{/*
+The agent pods' own secret entries. POSTGRES_PASSWORD is vigil_agent's, and
+POSTGRES_APP_PASSWORD, which vigil.envFrom brings in with the rest of the
+chart's Secret, is blanked: env wins over envFrom, so the agent containers
+hold no vigil_app login.
+*/}}
+{{- define "vigil.agentPostgresEnv" -}}
+- name: POSTGRES_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "vigil.postgres.appPasswordSecret" . }}
+      key: {{ include "vigil.postgres.agentPasswordSecretKey" . }}
+- name: POSTGRES_APP_PASSWORD
+  value: ""
 {{- end -}}
 
 {{/*

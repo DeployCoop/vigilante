@@ -105,7 +105,7 @@ vigilante hostr --remove
 Vigilante provides two frontends sharing the same 32 security engines and cluster state:
 
 ### Option 1: Next.js Web Operations Portal (`apps/web`)
-Launch the rich browser portal at [http://localhost:3000](http://localhost:3000):
+Launch the rich browser portal at [http://localhost:1984](http://localhost:1984):
 ```bash
 pnpm dev:web
 ```
@@ -139,7 +139,7 @@ vigilante authz init --name "Admin Owner"
 # Or configure a password (>= 12 characters)
 vigilante authz init --name "Admin Owner" --password "super-secret-password-123"
 ```
-Or open [http://localhost:3000/settings/access](http://localhost:3000/settings/access) in the Web Portal to initialize and manage principals, roles, scoped grants, and live audit logs.
+Or open [http://localhost:1984/settings/access](http://localhost:1984/settings/access) in the Web Portal to initialize and manage principals, roles, scoped grants, and live audit logs.
 
 ---
 
@@ -147,7 +147,7 @@ Or open [http://localhost:3000/settings/access](http://localhost:3000/settings/a
 
 Ready to compete?
 
-1. Open the **CTF Player Field Manual** at [http://localhost:3000/event](http://localhost:3000/event) or launch via CLI (`vigilante ctf`).
+1. Open the **CTF Player Field Manual** at [http://localhost:1984/event](http://localhost:1984/event) or launch via CLI (`vigilante ctf`).
 2. Click **Initialize Workspace** to generate `./ctf-workspace/` containing categorized challenge templates (`web/`, `pwn/`, `crypto/`, `rev/`, `forensics/`) with starter Python exploit scripts.
-3. Open the **CTF Arena** at [http://localhost:3000/ctf](http://localhost:3000/ctf) to spawn ephemeral `nsjail` challenge pods.
+3. Open the **CTF Arena** at [http://localhost:1984/ctf](http://localhost:1984/ctf) to spawn ephemeral `nsjail` challenge pods.
 4. Use the **Solver Workbench** (`/event`) and **Socratic AI Mentor** (`/ctf`) to analyze, exploit, and submit flags!

@@ -73,6 +73,77 @@ Per-component names and labels.
 {{- printf "%s-agent-serve" (include "vigil.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "vigil.agentShell.fullname" -}}
+{{- printf "%s-agent-shell" (include "vigil.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "vigil.mcpRunner.fullname" -}}
+{{- printf "%s-mcp-runner" (include "vigil.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+Secret holding MCP_RUNNER_TOKEN: the operator's when secrets.existingSecret or
+externalSecret supplies one (it must carry that key), else the chart's own.
+Never the app Secret the chart templates itself.
+*/}}
+{{- define "vigil.mcpRunner.tokenSecret" -}}
+{{- if or .Values.secrets.existingSecret .Values.secrets.externalSecret.enabled -}}
+{{- include "vigil.secret.fullname" . -}}
+{{- else -}}
+{{- include "vigil.mcpRunner.fullname" . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Secret holding SHELL_TOKEN, chosen as vigil.mcpRunner.tokenSecret chooses.
+*/}}
+{{- define "vigil.agentShell.tokenSecret" -}}
+{{- if or .Values.secrets.existingSecret .Values.secrets.externalSecret.enabled -}}
+{{- include "vigil.secret.fullname" . -}}
+{{- else -}}
+{{- include "vigil.agentShell.fullname" . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+MCP_RUNNER_URL and MCP_RUNNER_TOKEN for the backend and daemon; nothing when the
+runner is off. The token ref is optional so an existingSecret without the key
+leaves only the runner unready, not the app (the runner's own ref is required).
+*/}}
+{{- define "vigil.mcpRunnerEnv" -}}
+{{- if .Values.mcpRunner.enabled }}
+- name: MCP_RUNNER_URL
+  value: {{ printf "http://%s:6991" (include "vigil.mcpRunner.fullname" .) | quote }}
+- name: MCP_RUNNER_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "vigil.mcpRunner.tokenSecret" . }}
+      key: MCP_RUNNER_TOKEN
+      optional: true
+{{- end }}
+{{- end -}}
+
+{{/*
+Detection rule repositories: read-write on the backend, which clones into them,
+read-only on the runner. Nothing when detectionRules.volume is unset.
+*/}}
+{{- define "vigil.detectionRulesVolumeMount" -}}
+{{- if .context.Values.detectionRules.volume }}
+- name: detection-rules
+  mountPath: /home/vigil/security-detections
+  {{- if .readOnly }}
+  readOnly: true
+  {{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "vigil.detectionRulesVolume" -}}
+{{- with .Values.detectionRules.volume }}
+- name: detection-rules
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
+
 {{- define "vigil.postgres.fullname" -}}
 {{- printf "%s-postgres" (include "vigil.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
@@ -85,10 +156,6 @@ Per-component names and labels.
 {{- printf "%s-bifrost" (include "vigil.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "vigil.dbInit.fullname" -}}
-{{- printf "%s-db-init" (include "vigil.fullname" .) | trunc 63 | trimSuffix "-" -}}
-{{- end -}}
-
 {{- define "vigil.configmap.fullname" -}}
 {{- printf "%s-config" (include "vigil.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
@@ -98,6 +165,24 @@ Per-component names and labels.
 {{- .Values.secrets.existingSecret -}}
 {{- else -}}
 {{- printf "%s-secrets" (include "vigil.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Owner password only. Not the app Secret: that one is envFrom'd into every
+workload, and the owner password must not ride along.
+*/}}
+{{- define "vigil.postgres.ownerSecret" -}}
+{{- printf "%s-postgres" (include "vigil.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "vigil.postgres.usesChartOwnerSecret" -}}
+{{- if .Values.postgresql.bitnami.enabled -}}
+{{- else if or .Values.secrets.existingSecret .Values.secrets.externalSecret.enabled -}}
+{{- else if and .Values.postgresql.enabled .Values.postgresql.auth.existingSecret -}}
+{{- else if and (not .Values.postgresql.enabled) .Values.postgresql.external.existingSecret -}}
+{{- else -}}
+true
 {{- end -}}
 {{- end -}}
 
@@ -171,6 +256,7 @@ The "llmWorker" component always reuses the backend image.
          which command the Deployment runs (infra/docker/Dockerfile.agent). */ -}}
   {{- if eq $comp "agentWorker" -}}{{- $suffix = "agent" -}}{{- end -}}
   {{- if eq $comp "agentServe" -}}{{- $suffix = "agent" -}}{{- end -}}
+  {{- if eq $comp "mcpRunner" -}}{{- $suffix = "mcp-runner" -}}{{- end -}}
   {{- $repo = printf "%s/%s-%s" $registry $ns $suffix -}}
 {{- end -}}
 {{- if eq $tag "" -}}
@@ -251,9 +337,9 @@ Postgres host/port/database resolution. Three modes:
 {{- end -}}
 
 {{/*
-Name of the secret holding POSTGRES_PASSWORD. Bitnami emits its own secret
-(<release>-postgresql) with key `password` for the non-superuser; the backend
-needs to pick that up.
+Name of the secret holding the database owner password. The database server
+and the upgrade Jobs read it. App workloads do not. Bitnami emits its own
+secret (<release>-postgresql) with key `password`.
 */}}
 {{- define "vigil.postgres.passwordSecret" -}}
 {{- if .Values.postgresql.bitnami.enabled -}}
@@ -265,14 +351,18 @@ needs to pick that up.
 {{- else if .Values.postgresql.enabled -}}
 {{- if .Values.postgresql.auth.existingSecret -}}
 {{- .Values.postgresql.auth.existingSecret -}}
-{{- else -}}
+{{- else if or .Values.secrets.existingSecret .Values.secrets.externalSecret.enabled -}}
 {{- include "vigil.secret.fullname" . -}}
+{{- else -}}
+{{- include "vigil.postgres.ownerSecret" . -}}
 {{- end -}}
 {{- else -}}
 {{- if .Values.postgresql.external.existingSecret -}}
 {{- .Values.postgresql.external.existingSecret -}}
-{{- else -}}
+{{- else if or .Values.secrets.existingSecret .Values.secrets.externalSecret.enabled -}}
 {{- include "vigil.secret.fullname" . -}}
+{{- else -}}
+{{- include "vigil.postgres.ownerSecret" . -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -286,6 +376,29 @@ needs to pick that up.
 {{- else -}}
 {{- .Values.postgresql.external.existingSecretKey | default "POSTGRES_PASSWORD" -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+vigil_app's password. App workloads receive this value as POSTGRES_PASSWORD.
+The owner password (vigil.postgres.passwordSecret) stays on the database
+server and the upgrade Jobs. Same Secret as the chart's other keys, including
+when the operator brings their own: that Secret must also hold this key.
+*/}}
+{{- define "vigil.postgres.appPasswordSecret" -}}
+{{- if .Values.secrets.existingSecret -}}
+{{- .Values.secrets.existingSecret -}}
+{{- else -}}
+{{- include "vigil.secret.fullname" . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "vigil.postgres.appPasswordSecretKey" -}}
+POSTGRES_APP_PASSWORD
+{{- end -}}
+
+{{/* vigil_agent's password, in the same Secret. Only the agent pods and the upgrade Job get it. */}}
+{{- define "vigil.postgres.agentPasswordSecretKey" -}}
+POSTGRES_AGENT_PASSWORD
 {{- end -}}
 
 {{/*
@@ -340,10 +453,82 @@ Bitnami Redis password secret — used by app pods to resolve REDIS_PASSWORD.
 {{- end -}}
 
 {{/*
+Password of the in-chart Redis. A Secret of its own (not the app Secret, and not
+the redis.bitnami.auth keys), so the Redis pod holds only this. Name and key come
+from redis.auth; redis.auth.existingSecret supplies a pre-created one and the
+chart then renders none (templates/redis-secret.yaml).
+*/}}
+{{/* Non-empty when pods reach the chart's own Redis (not Bitnami, not an external URL). */}}
+{{- define "vigil.redis.auth.inChart" -}}
+{{- if and .Values.redis.enabled (not .Values.redis.bitnami.enabled) (not .Values.redis.external.url) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "vigil.redis.auth.secretName" -}}
+{{- .Values.redis.auth.existingSecret | default (printf "%s-auth" (include "vigil.redis.fullname" .)) -}}
+{{- end -}}
+
+{{- define "vigil.redis.auth.secretKey" -}}
+{{- .Values.redis.auth.existingSecretKey | default "REDIS_PASSWORD" -}}
+{{- end -}}
+
+{{/*
+The REDIS_PASSWORD env entry that reads it. Callers that talk to the in-chart
+Redis include this; an external Redis URL carries its own password.
+*/}}
+{{- define "vigil.redis.auth.env" -}}
+- name: REDIS_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "vigil.redis.auth.secretName" . }}
+      key: {{ include "vigil.redis.auth.secretKey" . }}
+{{- end -}}
+
+{{/*
 Is an external Redis URL stored in a secret?
 */}}
 {{- define "vigil.redis.urlFromSecret" -}}
 {{- if and .Values.redis.external.existingSecret (not .Values.redis.enabled) -}}
 true
 {{- end -}}
+{{- end -}}
+
+{{/*
+NetworkPolicy ingress rule admitting networkPolicies.probeAllowFrom (node CIDRs)
+to one httpGet probe port. Renders nothing when the list is empty.
+Usage: include "vigil.networkPolicy.probeRule" (dict "context" . "port" 8080)
+*/}}
+{{- define "vigil.networkPolicy.probeRule" -}}
+{{- with .context.Values.networkPolicies.probeAllowFrom -}}
+- from:
+    {{- range . }}
+    - ipBlock:
+        cidr: {{ . | quote }}
+    {{- end }}
+  ports:
+    - protocol: TCP
+      port: {{ $.port }}
+{{- end }}
+{{- end }}
+
+{{/*
+Admin password of the in-chart Bifrost. A Secret of its own (not the app Secret):
+the Bifrost pod holds only this, and it stays whether or not secrets.existingSecret
+or externalSecret replace the app Secret. bifrost.auth.existingSecret supplies a
+pre-created one and the chart then renders none (templates/bifrost-secret.yaml).
+*/}}
+{{- define "vigil.bifrost.auth.secretName" -}}
+{{- .Values.bifrost.auth.existingSecret | default (printf "%s-auth" (include "vigil.bifrost.fullname" .)) -}}
+{{- end -}}
+
+{{- define "vigil.bifrost.auth.secretKey" -}}
+{{- .Values.bifrost.auth.existingSecretKey | default "BIFROST_ADMIN_PASSWORD" -}}
+{{- end -}}
+
+{{/* The BIFROST_ADMIN_PASSWORD env entry, for every pod that calls Bifrost's /api/*. */}}
+{{- define "vigil.bifrost.auth.env" -}}
+- name: BIFROST_ADMIN_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "vigil.bifrost.auth.secretName" . }}
+      key: {{ include "vigil.bifrost.auth.secretKey" . }}
 {{- end -}}

@@ -361,7 +361,7 @@ export default function Home() {
               </div>
               <div>
                 <span className="text-slate-500"># 3. Launch Next.js Web Operations Portal</span>
-                <div className="text-emerald-400">pnpm dev:web  # Open http://localhost:3000</div>
+                <div className="text-emerald-400">pnpm dev:web  # Open http://localhost:1984</div>
               </div>
               <div>
                 <span className="text-slate-500"># 4. Launch React Ink Terminal TUI</span>
@@ -369,7 +369,7 @@ export default function Home() {
               </div>
               <div>
                 <span className="text-slate-500"># 5. Direct CTF Player Field Manual & Arena</span>
-                <div className="text-emerald-400">http://localhost:3000/event  # or: vigilante ctf</div>
+                <div className="text-emerald-400">http://localhost:1984/event  # or: vigilante ctf</div>
               </div>
             </div>
           </div>

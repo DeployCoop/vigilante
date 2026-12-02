@@ -2,6 +2,7 @@ import { execa } from 'execa';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import os from 'node:os';
 import { BaseModule } from '../base.js';
 import { execStream } from '../../utils/exec.js';
@@ -130,6 +131,28 @@ export class VigilLocalModule extends BaseModule {
     if (onLog) {
       onLog(`[vigil-local] Resolved local Vigil Helm chart: ${vigilChartPath}`);
       onLog(`[vigil-local] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
+    }
+
+    // 1b. Build local vigil-backend image and import into k3d
+    const repoRoot = path.resolve(vigilChartPath, '../../..');
+    const backendDockerfile = path.join(repoRoot, 'infra', 'docker', 'Dockerfile.backend');
+    if (fsSync.existsSync(backendDockerfile)) {
+      let imageTag = '1.1.2';
+      const versionFile = path.join(repoRoot, 'VERSION');
+      if (fsSync.existsSync(versionFile)) {
+        imageTag = fsSync.readFileSync(versionFile, 'utf8').trim() || imageTag;
+      }
+      const imageRef = `ghcr.io/vigil-soc/vigil-backend:${imageTag}`;
+      if (onLog) onLog(`[vigil-local] Building local image '${imageRef}' from ${backendDockerfile}...`);
+      await execStream('docker', ['build', '-f', backendDockerfile, '-t', imageRef, repoRoot], { onLog });
+      if (options?.provider !== 'k3s') {
+        try {
+          if (onLog) onLog(`[vigil-local] Importing '${imageRef}' into k3d cluster '${clusterName}'...`);
+          await execa('k3d', ['image', 'import', imageRef, '-c', clusterName]);
+        } catch (err) {
+          if (onLog) onLog(`[vigil-local] Warning: k3d image import failed (${err.message})`);
+        }
+      }
     }
 
     // 2. Ensure namespace exists safely

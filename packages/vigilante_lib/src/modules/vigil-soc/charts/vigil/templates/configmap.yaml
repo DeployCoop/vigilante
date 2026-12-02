@@ -15,15 +15,23 @@ data:
          alias fullname) on port 4317 (gRPC). */ -}}
   {{- $_ := set $computed "OTEL_EXPORTER_OTLP_ENDPOINT" (printf "http://%s-opentelemetry-collector:4317" .Release.Name) }}
   {{- end }}
-  {{- if .Values.bifrost.enabled }}
-  {{- $_ := set $computed "BIFROST_ENABLED" "true" }}
-  {{- $_ := set $computed "BIFROST_URL" (printf "http://%s:%v" (include "vigil.bifrost.fullname" .) .Values.bifrost.service.port) }}
+  {{- if not .Values.config.BIFROST_URL }}
+  {{- /* Every pod that calls Bifrost reads this one value. Unset is not a safe
+         default: an empty BIFROST_URL is not the gateway's own default. With
+         bifrost.enabled=false the name the chart used to hand out stays. */ -}}
+  {{- $_ := set $computed "BIFROST_URL" (ternary (printf "http://%s:%v" (include "vigil.bifrost.fullname" .) .Values.bifrost.service.port) "http://bifrost:8080" (.Values.bifrost.enabled | default false)) }}
   {{- end }}
   {{- if .Values.agentServe.enabled }}
   {{- /* core/config.py defaults agent_url to http://localhost:6989, which was
          right while the agent layer ran in the backend's own process. It is its
          own Deployment now, so the backend has to be told where. */ -}}
   {{- $_ := set $computed "AGENT_URL" (printf "http://%s:%v" (include "vigil.agentServe.fullname" .) .Values.agentServe.service.port) }}
+  {{- end }}
+  {{- if .Values.daemon.enabled }}
+  {{- /* Where the backend reads the daemon's /health and /status (setup checks,
+         Kafka page). core/config.py defaults it to localhost: the backend's own
+         pod. DAEMON_HEALTH_PORT stays in config, the daemon's own port. */ -}}
+  {{- $_ := set $computed "DAEMON_HEALTH_HOST" (include "vigil.daemon.fullname" .) }}
   {{- end }}
   {{- if or .Values.agentWorker.enabled .Values.agentServe.enabled }}
   {{- /* The return leg, and the same localhost problem in the other direction:
@@ -36,9 +44,8 @@ data:
 
          Rendered into the shared ConfigMap rather than the agent Deployments
          because AGENT_URL above already establishes that seam addresses are
-         computed in one place. Python ignores them (Settings is extra="ignore",
-         and _ratchets/test_settings_env_example.py records them as belonging to
-         the TypeScript process). Override via extraConfig, which renders last. */ -}}
+         computed in one place. Python ignores them (Settings is
+         extra="ignore"). Override via extraConfig, which renders last. */ -}}
   {{- $backend := printf "http://%s:%v" (include "vigil.backend.fullname" .) .Values.backend.service.port }}
   {{- $_ := set $computed "VIGIL_PLAYBOOKS_URL" (printf "%s/internal/playbooks" $backend) }}
   {{- $_ := set $computed "VIGIL_PRICING_URL" (printf "%s/internal/pricing" $backend) }}

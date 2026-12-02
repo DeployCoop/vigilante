@@ -6,9 +6,9 @@ metadata:
   labels:
     {{- include "vigil.componentLabels" (dict "context" . "component" "backend") | nindent 4 }}
 spec:
-  {{- if not .Values.backend.autoscaling.enabled }}
-  replicas: {{ .Values.backend.replicaCount }}
-  {{- end }}
+  # Always set, the autoscaler's minimum under one: the upgrade hook scales
+  # every workload to 0, and Helm only scales back what the manifest names.
+  replicas: {{ ternary .Values.backend.autoscaling.minReplicas .Values.backend.replicaCount .Values.backend.autoscaling.enabled }}
   selector:
     matchLabels:
       {{- include "vigil.componentSelectorLabels" (dict "context" . "component" "backend") | nindent 6 }}
@@ -22,6 +22,14 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- if .Values.mcpRunner.enabled }}
+        {{- /* The set value, not the rendered Secret: a generated token is drawn
+               again on every include. */}}
+        checksum/mcp-runner-token: {{ .Values.secrets.mcpRunnerToken | default "" | sha256sum }}
+        {{- end }}
+        {{- if .Values.agentShell.enabled }}
+        checksum/agent-shell-token: {{ .Values.secrets.agentShellToken | default "" | sha256sum }}
+        {{- end }}
         {{- with .Values.backend.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -44,11 +52,36 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "vigil.postgres.passwordSecret" . }}
-                  key: {{ include "vigil.postgres.passwordSecretKey" . }}
+                  name: {{ include "vigil.postgres.appPasswordSecret" . }}
+                  key: {{ include "vigil.postgres.appPasswordSecretKey" . }}
             {{- include "vigil.env" . | nindent 12 }}
+            # Medic's master switch, read by the backend too so Off never shows
+            # as Down (C8). Rendered whether or not Medic is.
+            - name: VIGIL_MEDIC_ENABLED
+              value: {{ ternary "true" "false" (eq ((.Values.medic).enabled | toString) "true") | quote }}
+            {{- if eq ((.Values.medic).enabled | toString) "true" }}
+            # The status poll (C5 §5.3, V2-8): through the gateway's inbound
+            # listener, with the key Medic checks. Never a direct path to Medic.
+            - name: VIGIL_MEDIC_API_URL
+              value: {{ printf "http://%s-in:%s" (include "vigil.medicGateway.fullname" .) (include "vigil.medicGateway.inPort" .) | quote }}
+            {{- include "vigil.medic.apiKeyEnv" . | nindent 12 }}
+            {{- end }}
             {{- include "vigil.stateEnv" . | nindent 12 }}
             {{- include "vigil.caBundleEnv" . | nindent 12 }}
+            {{- include "vigil.mcpRunnerEnv" . | nindent 12 }}
+            {{- if .Values.agentShell.enabled }}
+            # read_case_shell's sidecar; unset, the tool leaves the catalogue.
+            - name: SHELL_URL
+              value: {{ printf "http://%s:6992" (include "vigil.agentShell.fullname" .) | quote }}
+            # Optional: an existingSecret without the key leaves only the shell
+            # unready, and read_case_shell unavailable, not the backend.
+            - name: SHELL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "vigil.agentShell.tokenSecret" . }}
+                  key: SHELL_TOKEN
+                  optional: true
+            {{- end }}
             {{- range $k, $v := .Values.backend.env }}
             - name: {{ $k }}
               value: {{ $v | quote }}
@@ -70,6 +103,8 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 30
+          # Liveness stays on /api/health (200 while the process is up): Postgres
+          # being down must not restart the pod.
           livenessProbe:
             httpGet:
               path: /api/health
@@ -78,14 +113,16 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
+          # Readiness answers 503 while storage is degraded, so the pod leaves
+          # rotation without being restarted.
           readinessProbe:
             httpGet:
-              path: /api/health
+              path: /api/health/ready
               port: http
-            initialDelaySeconds: 10
+            initialDelaySeconds: 5
             periodSeconds: 5
-            timeoutSeconds: 10
-            failureThreshold: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}
           securityContext:
@@ -93,9 +130,17 @@ spec:
           volumeMounts:
             {{- include "vigil.stateVolumeMount" . | nindent 12 }}
             {{- include "vigil.caBundleVolumeMount" . | nindent 12 }}
+            {{- include "vigil.detectionRulesVolumeMount" (dict "context" .) | nindent 12 }}
+            {{- if eq ((.Values.medic).enabled | toString) "true" }}
+            {{- include "vigil.medic.apiKeyMount" . | nindent 12 }}
+            {{- end }}
       volumes:
         {{- include "vigil.stateVolume" . | nindent 8 }}
         {{- include "vigil.caBundleVolume" . | nindent 8 }}
+        {{- include "vigil.detectionRulesVolume" . | nindent 8 }}
+        {{- if eq ((.Values.medic).enabled | toString) "true" }}
+        {{- include "vigil.medic.apiKeyVolume" (dict "context" . "optional" true) | nindent 8 }}
+        {{- end }}
       {{- with .Values.backend.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

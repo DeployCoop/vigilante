@@ -20,9 +20,9 @@ metadata:
   labels:
     {{- include "vigil.componentLabels" (dict "context" . "component" "agent-worker") | nindent 4 }}
 spec:
-  {{- if not .Values.agentWorker.autoscaling.enabled }}
-  replicas: {{ .Values.agentWorker.replicaCount }}
-  {{- end }}
+  # Always set, the autoscaler's minimum under one: the upgrade hook scales
+  # every workload to 0, and Helm only scales back what the manifest names.
+  replicas: {{ ternary .Values.agentWorker.autoscaling.minReplicas .Values.agentWorker.replicaCount .Values.agentWorker.autoscaling.enabled }}
   selector:
     matchLabels:
       {{- include "vigil.componentSelectorLabels" (dict "context" . "component" "agent-worker") | nindent 6 }}
@@ -50,14 +50,10 @@ spec:
           envFrom:
             {{- include "vigil.envFrom" . | nindent 12 }}
           env:
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "vigil.postgres.passwordSecret" . }}
-                  key: {{ include "vigil.postgres.passwordSecretKey" . }}
+            {{- include "vigil.agentPostgresEnv" . | nindent 12 }}
             {{- /* The worker reads the discrete parts, not a DSN or a URL: a
                    $(VAR) substituted into either is not URL-encoded. */}}
-            {{- include "vigil.env" . | nindent 12 }}
+            {{- include "vigil.agentEnv" . | nindent 12 }}
             {{- include "vigil.agentRedisEnv" . | nindent 12 }}
             {{- include "vigil.caBundleEnv" . | nindent 12 }}
             {{- with .Values.agentWorker.extraEnv }}

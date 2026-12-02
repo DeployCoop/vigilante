@@ -2,8 +2,8 @@ apiVersion: v2
 name: vigil
 description: Vigil SOC — open-source, AI-native Security Operations Center
 type: application
-version: 0.6.0
-appVersion: 0.6.0
+version: 1.1.2
+appVersion: 1.1.2
 kubeVersion: '>=1.25.0-0'
 home: https://vigilsoc.org
 sources:
@@ -23,3 +23,20 @@ icon: https://vigilsoc.org/logo.png
 annotations:
   artifacthub.io/category: security
   artifacthub.io/license: Apache-2.0
+dependencies:
+  - name: postgresql
+    version: 16.2.2
+    repository: https://charts.bitnami.com/bitnami
+    condition: postgresql.bitnami.enabled
+    import-values:
+      - child: auth
+        parent: postgresql.bitnami.auth
+  - name: redis
+    version: 20.3.0
+    repository: https://charts.bitnami.com/bitnami
+    condition: redis.bitnami.enabled
+  - name: opentelemetry-collector
+    version: 0.108.0
+    repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+    condition: otelCollector.enabled
+    alias: otelCollector

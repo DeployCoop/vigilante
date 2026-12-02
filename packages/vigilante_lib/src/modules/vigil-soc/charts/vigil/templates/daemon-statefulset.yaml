@@ -33,6 +33,11 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- if .Values.mcpRunner.enabled }}
+        {{- /* The set value, not the rendered Secret: a generated token is drawn
+               again on every include. */}}
+        checksum/mcp-runner-token: {{ .Values.secrets.mcpRunnerToken | default "" | sha256sum }}
+        {{- end }}
         {{- with .Values.daemon.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -62,16 +67,17 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "vigil.postgres.passwordSecret" . }}
-                  key: {{ include "vigil.postgres.passwordSecretKey" . }}
+                  name: {{ include "vigil.postgres.appPasswordSecret" . }}
+                  key: {{ include "vigil.postgres.appPasswordSecretKey" . }}
             {{- include "vigil.env" . | nindent 12 }}
             {{- include "vigil.stateEnv" . | nindent 12 }}
             {{- include "vigil.caBundleEnv" . | nindent 12 }}
+            {{- include "vigil.mcpRunnerEnv" . | nindent 12 }}
             {{- with .Values.daemon.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           # Probes target /health on port 9091. /metrics on 9090 only serves
-          # when VIGIL_OTEL_ENABLED=true, so it's unsafe for readiness.
+          # when DAEMON_METRICS_ENABLED is on, so it's unsafe for readiness.
           # Gate liveness/readiness on a slow first boot (orchestrator + agent
           # warmup, MCP connection retries) so a slow start can't trip the
           # liveness kill-restart loop before the daemon serves /health. While

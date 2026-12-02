@@ -7,9 +7,9 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "dev": "next dev -p 3000",
+    "dev": "next dev -p 1984",
     "build": "next build",
-    "start": "next start -p 3000",
+    "start": "next start -p 1984",
     "lint": "eslint"
   },
   "dependencies": {

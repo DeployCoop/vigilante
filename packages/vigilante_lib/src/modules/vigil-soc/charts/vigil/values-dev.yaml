@@ -11,6 +11,8 @@
 
 config:
   DEV_MODE: "true"
+  # Must override values.yaml's "production", which refuses DEV_MODE.
+  ENVIRONMENT: "development"
   VIGIL_COOKIE_SECURE: "false"
 
 backend:
@@ -44,6 +46,15 @@ daemon:
   persistence:
     size: 1Gi
 
+mcpRunner:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
 postgresql:
   persistence:
     size: 5Gi
@@ -68,3 +79,5 @@ redis:
 
 secrets:
   postgresPassword: "dev_password_change_me"
+  vigilAppPassword: "dev_app_password_change_me"
+  vigilAgentPassword: "dev_agent_password_change_me"
