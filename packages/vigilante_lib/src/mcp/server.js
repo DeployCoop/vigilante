@@ -106,6 +106,7 @@ import {
 } from '../engine/soar.js';
 import { runAgentSocInvestigation } from '../engine/agent-soc.js';
 import { syncFeodoTrackerC2, syncUrlhausThreats, matchCtiIndicators, updateSuricataRules } from '../engine/cti.js';
+import { checkOpenCtiConnection, lookupOpenCtiObservable, syncOpenCtiIndicators, createOpenCtiIndicator, pushStixBundleToOpenCti } from '../engine/opencti.js';
 import { generateKspmScorecard, saveKspmReport } from '../engine/kspm.js';
 import { runPipelineAudit, generateSarifReport } from '../engine/audit.js';
 import { listActiveCanaries, generateCanaryServiceAccount, generateCanarySecret, generateDecoyDeploymentYaml, registerCanaryAsset } from '../engine/deception.js';
@@ -145,6 +146,17 @@ import {
   evaluateFalcoSoarAction
 } from '../engine/falco.js';
 import { FalcoModule } from '../modules/falco/index.js';
+import { RedAiRangeModule } from '../modules/redairange/index.js';
+import {
+  REDAIRANGE_SCENARIOS,
+  listRedAiRangeScenarios,
+  generateScenarioComposeYaml,
+  validateStackComposeYaml,
+  provisionAiCtfChallenge,
+  listBridgedAiChallenges,
+  redactAiCtfRecord,
+  evaluateAiAttackTelemetry
+} from '../engine/redairange.js';
 
 /**
  * Creates and configures the Vigilante MCP Server
@@ -275,6 +287,18 @@ export function createVigilanteMcpServer() {
           uri: 'vigilante://falco/rules',
           name: 'Falco Detection Rules Catalog',
           description: 'Active and built-in Falco threat detection rules with MITRE ATT&CK mapping.',
+          mimeType: 'application/json'
+        },
+        {
+          uri: 'vigilante://redairange/status',
+          name: 'RedAiRange AI Cyber Range Status',
+          description: 'Health, isolated Docker-in-Docker (DinD) runtime metadata, endpoints, and bridged AI-CTF challenge count for RedAiRange.',
+          mimeType: 'application/json'
+        },
+        {
+          uri: 'vigilante://redairange/scenarios',
+          name: 'RedAiRange AI Red-Teaming Scenarios Catalog',
+          description: 'Built-in AI/ML red teaming targets and Blackcart arsenal stacks mapped to OWASP LLM Top 10 and MITRE ATLAS.',
           mimeType: 'application/json'
         }
       ]
@@ -632,6 +656,48 @@ export function createVigilanteMcpServer() {
             uri,
             mimeType: 'application/json',
             text: JSON.stringify({ count: BUILTIN_FALCO_RULES.length, rules: BUILTIN_FALCO_RULES }, null, 2)
+          }
+        ]
+      };
+    }
+
+    // RedAiRange AI Cyber Range Status
+    if (uri === 'vigilante://redairange/status') {
+      const rarMod = new RedAiRangeModule();
+      const cfg = loadConfig();
+      const cluster = cfg.defaults?.clusterName || 'vigilante-dev';
+      const domain = cfg.defaults?.domain || 'vigilante.local';
+      const provider = cfg.defaults?.clusterProvider || null;
+      const status = await rarMod.status({ domain, clusterName: cluster, provider });
+      const runtime = rarMod.getRuntimeInfo();
+      const bridged = await listBridgedAiChallenges();
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: 'application/json',
+            text: JSON.stringify({
+              ...status,
+              runtime,
+              scenariosCount: REDAIRANGE_SCENARIOS.length,
+              bridgedCount: bridged.length
+            }, null, 2)
+          }
+        ]
+      };
+    }
+
+    // RedAiRange AI Scenarios Catalog
+    if (uri === 'vigilante://redairange/scenarios') {
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: 'application/json',
+            text: JSON.stringify({
+              count: REDAIRANGE_SCENARIOS.length,
+              scenarios: REDAIRANGE_SCENARIOS
+            }, null, 2)
           }
         ]
       };
@@ -1968,6 +2034,60 @@ export function createVigilanteMcpServer() {
           }
         },
         {
+          name: 'opencti_status',
+          description: 'Check connectivity to the configured OpenCTI threat intelligence platform and report the synced-indicator cache state.',
+          inputSchema: {
+            type: 'object',
+            properties: {}
+          }
+        },
+        {
+          name: 'opencti_lookup',
+          description: 'Look one observable value (IP, domain, URL, or file hash) up in OpenCTI and return the observable plus every indicator referencing it.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              value: { type: 'string', description: 'IP address, domain, URL, or file hash to look up' }
+            },
+            required: ['value']
+          }
+        },
+        {
+          name: 'opencti_sync_indicators',
+          description: 'Sync indicators from the configured OpenCTI instance into the local CTI cache so query_cti can match against them.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              since: { type: 'string', description: 'ISO date: only fetch indicators modified after this time (defaults to the last sync watermark)' }
+            }
+          }
+        },
+        {
+          name: 'opencti_create_indicator',
+          description: 'Create one indicator in OpenCTI from a raw observable value and type. Explicit write action: creates a STIX indicator in the platform.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              value: { type: 'string', description: 'Observable value (IP, domain, URL, or hash)' },
+              type: { type: 'string', description: 'Observable type: ipv4, ipv6, domain, url, sha256, sha1, or md5' },
+              score: { type: 'number', description: 'OpenCTI score 0-100 (default: unset)' },
+              description: { type: 'string', description: 'Human-readable description for the indicator' }
+            },
+            required: ['value', 'type']
+          }
+        },
+        {
+          name: 'opencti_push_stix',
+          description: 'Push a STIX 2.1 bundle into OpenCTI: indicators become indicators, cyber-observables become observables. Relationships are skipped (they need OpenCTI internal IDs). Explicit write action.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              bundleJson: { type: 'string', description: 'STIX 2.1 JSON bundle string or object' }
+            },
+            required: ['bundleJson']
+          }
+        },
+        {
           name: 'generate_kspm_scorecard',
           description: 'Evaluate live Kubernetes workloads against CIS Benchmarks and Pod Security Standards (PSS), generating posture grade, score, and remediation steps.',
           inputSchema: {
@@ -2675,6 +2795,67 @@ export function createVigilanteMcpServer() {
                 description: 'Array of Falco event objects to aggregate. If omitted, aggregates built-in scenario telemetry.'
               }
             }
+          }
+        },
+        {
+          name: 'get_redairange_status',
+          description: 'Check deployment health, isolated Docker-in-Docker (DinD) runtime guardrails, ingress endpoints, and active AI-CTF bridge count for the RedAiRange module.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              namespace: { type: 'string', description: 'Target Kubernetes namespace (default: redairange)' },
+              clusterName: { type: 'string', description: 'Cluster name (default: vigilante-dev)' }
+            }
+          }
+        },
+        {
+          name: 'list_redairange_scenarios',
+          description: 'List RedAiRange AI/ML red-teaming target and arsenal scenarios with OWASP LLM Top 10 and MITRE ATLAS mappings.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['all', 'target', 'arsenal'], description: 'Filter by stack kind (target or arsenal)' },
+              difficulty: { type: 'string', enum: ['all', 'Easy', 'Medium', 'Hard'], description: 'Filter by scenario difficulty' },
+              search: { type: 'string', description: 'Keyword search across scenario name, OWASP LLM, or MITRE ATLAS IDs' }
+            }
+          }
+        },
+        {
+          name: 'generate_redairange_compose',
+          description: 'Generate a hardened RedAiRange scenario compose.yaml stack or validate a custom compose.yaml against Vigilante isolation guardrails (blocks host docker.sock and privileged escape mounts).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              scenarioId: { type: 'string', description: 'Built-in RedAiRange scenario ID (e.g. gen-ai-target, model-tampering, privacy-attacks)' },
+              rawYaml: { type: 'string', description: 'Optional custom compose.yaml content to security-lint instead of generating a built-in stack' },
+              port: { type: 'number', description: 'Optional loopback port override (1024-65535)' }
+            }
+          }
+        },
+        {
+          name: 'bridge_redairange_to_ctf',
+          description: 'Provision a RedAiRange AI red-teaming scenario as a Vigilante AI-CTF challenge with fail-closed HMAC-SHA256 dynamic per-team flag (redacted in output). Defaults to real cluster provisioning; pass mock=true for offline simulation.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              scenarioId: { type: 'string', description: 'RedAiRange scenario ID to bridge (e.g. gen-ai-target, adversarial-playground, model-tampering)' },
+              teamId: { type: 'string', description: 'Team identifier for per-team dynamic HMAC flag derivation (default: mcp-team)' },
+              namespace: { type: 'string', description: 'Target RedAiRange Kubernetes namespace (default: redairange)' },
+              clusterName: { type: 'string', description: 'Cluster name (default: vigilante-dev)' },
+              mock: { type: 'boolean', description: 'Set true for offline synthetic simulation (default: false)' }
+            },
+            required: ['scenarioId']
+          }
+        },
+        {
+          name: 'evaluate_ai_redteam_telemetry',
+          description: 'Map a RedAiRange AI attack scenario to recommended Falco eBPF runtime detection rules, Suricata signatures, MITRE ATLAS tactics, and automated SOAR containment actions.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              scenarioId: { type: 'string', description: 'RedAiRange scenario ID (e.g. gen-ai-target, evasion-attacks, model-tampering, privacy-attacks)' }
+            },
+            required: ['scenarioId']
           }
         }
       ]
@@ -4032,6 +4213,51 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
       };
     }
 
+    // Tool: opencti_status
+    if (name === 'opencti_status') {
+      const result = await checkOpenCtiConnection();
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
+    // Tool: opencti_lookup
+    if (name === 'opencti_lookup') {
+      const result = await lookupOpenCtiObservable(args.value);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
+    // Tool: opencti_sync_indicators
+    if (name === 'opencti_sync_indicators') {
+      const result = await syncOpenCtiIndicators({ since: args.since || undefined });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
+    // Tool: opencti_create_indicator (explicit write)
+    if (name === 'opencti_create_indicator') {
+      const result = await createOpenCtiIndicator({
+        value: args.value,
+        type: args.type,
+        score: typeof args.score === 'number' ? args.score : null,
+        description: args.description || undefined
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
+    // Tool: opencti_push_stix (explicit write)
+    if (name === 'opencti_push_stix') {
+      const result = await pushStixBundleToOpenCti(args.bundleJson);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
     // Tool: generate_kspm_scorecard
     if (name === 'generate_kspm_scorecard') {
       const { namespace, saveEvidence = true } = args;
@@ -4600,6 +4826,85 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
       const metrics = aggregateFalcoMetrics(events);
       return {
         content: [{ type: 'text', text: JSON.stringify(metrics, null, 2) }]
+      };
+    }
+
+    // Tool: get_redairange_status
+    if (name === 'get_redairange_status') {
+      const rarMod = new RedAiRangeModule();
+      const cfg = loadConfig();
+      const cluster = args.clusterName || cfg.defaults?.clusterName || 'vigilante-dev';
+      const domain = cfg.defaults?.domain || 'vigilante.local';
+      const provider = cfg.defaults?.clusterProvider || null;
+      const status = await rarMod.status({ domain, clusterName: cluster, namespace: args.namespace, provider });
+      const runtime = rarMod.getRuntimeInfo();
+      const bridged = await listBridgedAiChallenges();
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ...status,
+            runtime,
+            scenariosCount: REDAIRANGE_SCENARIOS.length,
+            bridgedCount: bridged.length
+          }, null, 2)
+        }]
+      };
+    }
+
+    // Tool: list_redairange_scenarios
+    if (name === 'list_redairange_scenarios') {
+      const scenarios = listRedAiRangeScenarios({
+        kind: args.kind || null,
+        difficulty: args.difficulty || null,
+        search: args.search || null
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ count: scenarios.length, scenarios }, null, 2) }]
+      };
+    }
+
+    // Tool: generate_redairange_compose
+    if (name === 'generate_redairange_compose') {
+      if (typeof args.rawYaml === 'string' && args.rawYaml.trim()) {
+        const validation = validateStackComposeYaml(args.rawYaml);
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ mode: 'validate', validation }, null, 2) }]
+        };
+      }
+      const composeYaml = generateScenarioComposeYaml(args.scenarioId, { port: args.port || null });
+      const validation = validateStackComposeYaml(composeYaml);
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ mode: 'generate', scenarioId: args.scenarioId, composeYaml, validation }, null, 2) }]
+      };
+    }
+
+    // Tool: bridge_redairange_to_ctf
+    if (name === 'bridge_redairange_to_ctf') {
+      const cfg = loadConfig();
+      const cluster = args.clusterName || cfg.defaults?.clusterName || 'vigilante-dev';
+      const domain = cfg.defaults?.domain || 'vigilante.local';
+      const provider = cfg.defaults?.clusterProvider || null;
+      const record = await provisionAiCtfChallenge({
+        scenarioId: args.scenarioId,
+        teamId: args.teamId || 'mcp-team',
+        domain,
+        namespace: args.namespace || 'redairange',
+        clusterName: cluster,
+        provider,
+        mock: args.mock !== undefined ? Boolean(args.mock) : false
+      });
+      // Never expose flag or flag-bearing compose manifest over MCP
+      return {
+        content: [{ type: 'text', text: JSON.stringify(redactAiCtfRecord(record), null, 2) }]
+      };
+    }
+
+    // Tool: evaluate_ai_redteam_telemetry
+    if (name === 'evaluate_ai_redteam_telemetry') {
+      const telemetry = evaluateAiAttackTelemetry(args.scenarioId);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(telemetry, null, 2) }]
       };
     }
 

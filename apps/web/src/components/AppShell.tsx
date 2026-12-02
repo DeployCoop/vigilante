@@ -27,7 +27,9 @@ import {
   LogOut,
   LogIn,
   ShieldCheck,
-  BookOpen
+  BookOpen,
+  Bot,
+  Satellite
 } from 'lucide-react';
 import { CommandPalette } from './CommandPalette';
 import { useAbilityContext } from '@/lib/ability';
@@ -38,6 +40,7 @@ const NAV_SECTIONS = [
     items: [
       { href: '/event', label: 'Player Field Manual', icon: BookOpen, badge: 'Guide' },
       { href: '/ctf', label: 'kCTF Arena', icon: Flag, pulse: true },
+      { href: '/redairange', label: 'RedAiRange AI Lab', icon: Bot, badge: 'AI' },
     ]
   },
   {
@@ -57,6 +60,7 @@ const NAV_SECTIONS = [
       { href: '/battlestation', label: 'BattleStation SOC', icon: Radio, pulse: true },
       { href: '/pods', label: 'Live Pods Monitor', icon: Server },
       { href: '/openvas', label: 'OpenVAS Scanner', icon: ShieldAlert },
+      { href: '/opencti', label: 'OpenCTI Intel', icon: Satellite },
       { href: '/oobscan', label: 'OOBscan BMC', icon: Cpu },
       { href: '/vuln', label: 'Vulnerability Brain', icon: ShieldAlert },
       { href: '/posture', label: 'KSPM & MITRE', icon: ShieldAlert },
