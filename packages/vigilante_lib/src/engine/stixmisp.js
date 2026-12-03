@@ -77,23 +77,86 @@ export function parseStixBundle(bundleData) {
 /**
  * Helper to extract raw IOC value and type from standard STIX pattern string
  */
+// R33: STIX pattern literals are single-quoted, so an attribute value
+// containing ' or \ breaks out of the literal and corrupts (or forges)
+// the pattern. Escape backslash first, then the quote, per the STIX 2.1
+// patterning spec.
+export function escapeStixPatternValue(value) {
+  return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+export function unescapeStixPatternValue(value) {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === '\\' && i + 1 < value.length) {
+      out += value[i + 1];
+      i++;
+    } else {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+// A quoted STIX literal that may contain escaped characters.
+const STIX_LITERAL_RE = "'((?:[^'\\\\]|\\\\.)*)'";
+
+/**
+ * Validate YARA rule text before it is embedded verbatim as a pattern:
+ * must be a `rule <name> { ... }` block, bounded in size, with balanced
+ * braces (counted outside strings and comments) and no control characters.
+ * Throws on anything else — a bad rule is refused, not embedded.
+ * @param {string} text
+ */
+export function validateYaraRule(text) {
+  if (typeof text !== 'string' || text.length === 0) {
+    throw new Error('Invalid YARA rule: rule text must be a non-empty string');
+  }
+  if (text.length > 100 * 1024) {
+    throw new Error('Invalid YARA rule: rule text exceeds 100 KiB');
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+    throw new Error('Invalid YARA rule: rule text contains control characters');
+  }
+  if (!/^\s*rule\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/.test(text)) {
+    throw new Error('Invalid YARA rule: must start with `rule <name> {`');
+  }
+  // Strip double-quoted strings and // and /* */ comments before counting.
+  const stripped = text
+    .replace(/"(?:[^"\\]|\\.)*"/g, '""')
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  let depth = 0;
+  for (const ch of stripped) {
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth < 0) throw new Error('Invalid YARA rule: unbalanced closing brace');
+    }
+  }
+  if (depth !== 0) throw new Error('Invalid YARA rule: unbalanced braces');
+}
+
 export function extractIocFromPattern(pattern = '') {
   if (!pattern) return { type: 'unknown', value: null };
 
-  const ipv4Match = pattern.match(/ipv4-addr:value\s*=\s*'([^']+)'/i);
-  if (ipv4Match) return { type: 'ipv4', value: ipv4Match[1] };
+  // R33: the capture allows escaped characters inside the literal and
+  // unescapes them, so a value containing ' round-trips instead of being
+  // truncated at the first quote.
+  const ipv4Match = pattern.match(new RegExp(`ipv4-addr:value\\s*=\\s*${STIX_LITERAL_RE}`, 'i'));
+  if (ipv4Match) return { type: 'ipv4', value: unescapeStixPatternValue(ipv4Match[1]) };
 
-  const ipv6Match = pattern.match(/ipv6-addr:value\s*=\s*'([^']+)'/i);
-  if (ipv6Match) return { type: 'ipv6', value: ipv6Match[1] };
+  const ipv6Match = pattern.match(new RegExp(`ipv6-addr:value\\s*=\\s*${STIX_LITERAL_RE}`, 'i'));
+  if (ipv6Match) return { type: 'ipv6', value: unescapeStixPatternValue(ipv6Match[1]) };
 
-  const domainMatch = pattern.match(/domain-name:value\s*=\s*'([^']+)'/i);
-  if (domainMatch) return { type: 'domain', value: domainMatch[1] };
+  const domainMatch = pattern.match(new RegExp(`domain-name:value\\s*=\\s*${STIX_LITERAL_RE}`, 'i'));
+  if (domainMatch) return { type: 'domain', value: unescapeStixPatternValue(domainMatch[1]) };
 
-  const hashMatch = pattern.match(/file:hashes\.'SHA-256'\s*=\s*'([^']+)'/i);
-  if (hashMatch) return { type: 'sha256', value: hashMatch[1] };
+  const hashMatch = pattern.match(new RegExp(`file:hashes\\.'SHA-256'\\s*=\\s*${STIX_LITERAL_RE}`, 'i'));
+  if (hashMatch) return { type: 'sha256', value: unescapeStixPatternValue(hashMatch[1]) };
 
-  const urlMatch = pattern.match(/url:value\s*=\s*'([^']+)'/i);
-  if (urlMatch) return { type: 'url', value: urlMatch[1] };
+  const urlMatch = pattern.match(new RegExp(`url:value\\s*=\\s*${STIX_LITERAL_RE}`, 'i'));
+  if (urlMatch) return { type: 'url', value: unescapeStixPatternValue(urlMatch[1]) };
 
   return { type: 'custom', value: pattern };
 }
@@ -121,19 +184,27 @@ export function convertMispToStix(mispEvent = {}) {
   for (const attr of attributes) {
     const attrType = (attr.type || '').toLowerCase();
     const val = attr.value;
+    // R33: empty values produce an empty literal, not an indicator.
+    if (val === undefined || val === null || String(val).trim() === '') continue;
     let stixPattern = null;
     let patternType = 'stix';
 
+    // R33: values are STIX-escaped before interpolation — a ' or \ in
+    // the value stays inside the literal instead of breaking the pattern.
+    const escaped = escapeStixPatternValue(val);
     if (attrType === 'ip-dst' || attrType === 'ip-src' || attrType === 'ip') {
-      stixPattern = `[ipv4-addr:value = '${val}']`;
+      stixPattern = `[ipv4-addr:value = '${escaped}']`;
     } else if (attrType === 'domain' || attrType === 'hostname') {
-      stixPattern = `[domain-name:value = '${val}']`;
+      stixPattern = `[domain-name:value = '${escaped}']`;
     } else if (attrType === 'sha256') {
-      stixPattern = `[file:hashes.'SHA-256' = '${val}']`;
+      stixPattern = `[file:hashes.'SHA-256' = '${escaped}']`;
     } else if (attrType === 'url') {
-      stixPattern = `[url:value = '${val}']`;
+      stixPattern = `[url:value = '${escaped}']`;
     } else if (attrType === 'yara') {
-      stixPattern = val;
+      // R33: YARA rules are embedded verbatim as the pattern, so the text
+      // is validated first. Throws (fail-closed) on a malformed rule.
+      validateYaraRule(String(val));
+      stixPattern = String(val);
       patternType = 'yara';
     }
 

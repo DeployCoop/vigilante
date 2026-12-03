@@ -1,4 +1,5 @@
 import assert from 'node:assert';
+import fs from 'node:fs/promises';
 import {
   TRIVY_PROFILES,
   checkTrivyInstalled,
@@ -83,7 +84,26 @@ async function runTests() {
   assert(saved.length >= 1);
   console.log('✔ Test 4 passed: runTrivyAudit executed, created signed artifact, and recorded audit in directory.');
 
-  console.log('🎉 ALL 4 TRIVY TESTS PASSED SUCCESSFULLY!\n');
+  // Test 5: R14 — the native fallback (no trivy binary) is marked synthetic
+  // with no runner and UNKNOWN status, never a fabricated clean result.
+  const trivyTool = await checkTrivyInstalled();
+  if (trivyTool.runner === 'none') {
+    assert.strictEqual(audit.synthetic, true);
+    assert.strictEqual(audit.runner, 'none');
+    assert.strictEqual(audit.status, 'UNKNOWN');
+    const record = JSON.parse(await fs.readFile(audit.filePath, 'utf8'));
+    assert.strictEqual(record.synthetic, true);
+    assert.strictEqual(record.runner, 'none');
+    assert.strictEqual(record.status, 'UNKNOWN');
+    console.log('✔ Test 5 passed: fallback record marked synthetic: true, runner: none, status: UNKNOWN (persisted on disk).');
+  } else {
+    assert.strictEqual(audit.synthetic, false);
+    assert.strictEqual(audit.runner, trivyTool.runner);
+    assert.strictEqual(audit.status, 'COMPLETED');
+    console.log(`✔ Test 5 passed: real ${trivyTool.runner} run marked synthetic: false, status: COMPLETED.`);
+  }
+
+  console.log('🎉 ALL 5 TRIVY TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

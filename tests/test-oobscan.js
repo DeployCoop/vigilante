@@ -118,12 +118,19 @@ async function runTests() {
   assert.strictEqual(parsed.summary.findingsCount, 1, 'Should extract 1 finding');
   assert.strictEqual(parsed.summary.defaultCredentialsCount, 1, 'Should extract 1 default credential');
 
-  // Verify RAKP hashcat line format
+  // R52: RAKP entries carry metadata only — counts and who/where, never
+  // the captured hash value. The hash itself stays in the raw artifact;
+  // the explicit exportRakpHashes() path (Test 5) is the only way out.
   const hashObj = parsed.rakpHashes[0];
   assert.strictEqual(hashObj.ip, '192.168.1.100');
   assert.strictEqual(hashObj.username, 'root');
-  assert(hashObj.hashcatLine.includes('rakp2'), 'Hashcat line must be formatted for hashcat -m 7300');
-  console.log('✔ Test 4 passed: parseOobReportContent parsed NDJSON report with BMCs, RAKP hashes, and findings.');
+  assert.strictEqual(hashObj.hashPresent, true);
+  assert(!('hashcatLine' in hashObj) && !('hash' in hashObj) && !('raw' in hashObj), 'Parsed RAKP metadata must not carry hash values');
+  assert.strictEqual(parsed.bmcs[0].rakp[0].hashPresent, true);
+  assert(!('hashcat' in parsed.bmcs[0].rakp[0]) && !('hash' in parsed.bmcs[0].rakp[0]), 'Parsed BMC RAKP entries must not carry hash values');
+  assert(!('rawRecords' in parsed), 'The parsed record must not carry raw NDJSON lines');
+  assert(!JSON.stringify(parsed).includes('$rakp2$'), 'No plaintext hash may appear anywhere in the parsed record');
+  console.log('✔ Test 4 passed: parseOobReportContent parsed NDJSON report with BMCs, RAKP metadata (counts only, no hash values), and findings.');
 
   // Test 5: Saved Scan Persistence & Hash Export
   await ensureVigilanteConfig();
@@ -252,7 +259,74 @@ async function runTests() {
     }
   }
 
-  console.log('\n🎉 ALL 9 OOBSCAN TESTS PASSED SUCCESSFULLY!\n');
+  // Test 10: R17 — custom args are allowlisted before the subprocess is
+  // spawned; R52 — no automatic .hashcat export on a scan.
+  {
+    const os = await import('node:os');
+    const tempXdg = path.join(os.tmpdir(), `vigilante-oobscan-custom-${Math.random().toString(36).slice(2, 8)}`);
+    const origXdg = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = tempXdg;
+    const fakeBinDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-fake-oobscan-'));
+    const fakeOobscan = path.join(fakeBinDir, 'oobscan');
+    // Answers `version`, then writes one NDJSON host line to the -o file.
+    await fs.writeFile(fakeOobscan, '#!/bin/sh\nif [ "$1" = "version" ]; then echo "oobscan version 1.2.3"; exit 0; fi\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then printf \'{"type":"host","ip":"127.0.0.1","hostname":"bmc.local"}\\n\' > "$2"; shift 2; else shift; fi; done\necho "scan complete"\n', 'utf8');
+    await fs.chmod(fakeOobscan, 0o755);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${fakeBinDir}:${origPath}`;
+    try {
+      // Disallowed args are refused before any subprocess runs.
+      await assert.rejects(
+        runOobScan({ target: '127.0.0.1', profile: 'custom', customArgs: ['--script', 'x'] }),
+        /not allowed|customArgs/
+      );
+      await assert.rejects(
+        runOobScan({ target: '127.0.0.1', profile: 'custom', customArgs: ['-o', '/tmp/evil.txt'] }),
+        /not allowed|customArgs/
+      );
+      // An allowed custom arg runs the scan; no .hashcat file is produced
+      // automatically and the parsed record carries no raw lines.
+      const customScan = await runOobScan({ target: '127.0.0.1', profile: 'custom', customArgs: ['-no-logins'] });
+      assert.strictEqual(customScan.hashcatFilePath, null, 'No automatic .hashcat export');
+      assert.strictEqual(customScan.outputTruncated, false);
+      assert(!('rawRecords' in customScan.parsed), 'Parsed record must not carry raw lines');
+      assert.strictEqual(customScan.parsed.totalBmcs, 1);
+      console.log('✔ Test 10 passed: custom args allowlisted (--script/-o refused, -no-logins runs); no automatic .hashcat export.');
+    } finally {
+      process.env.PATH = origPath;
+      process.env.XDG_CONFIG_HOME = origXdg;
+      await fs.rm(fakeBinDir, { recursive: true, force: true });
+      await fs.rm(tempXdg, { recursive: true, force: true });
+    }
+  }
+
+  // Test 11: R52 — retained scan output is capped (2MB of stdout becomes
+  // a bounded, flagged record).
+  {
+    const os = await import('node:os');
+    const tempXdg = path.join(os.tmpdir(), `vigilante-oobscan-cap-${Math.random().toString(36).slice(2, 8)}`);
+    const origXdg = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = tempXdg;
+    const fakeBinDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-fake-oobscan-'));
+    const fakeOobscan = path.join(fakeBinDir, 'oobscan');
+    await fs.writeFile(fakeOobscan, '#!/bin/sh\nif [ "$1" = "version" ]; then echo "oobscan version 1.2.3"; exit 0; fi\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then printf \'{"type":"host","ip":"127.0.0.1","hostname":"bmc.local"}\\n\' > "$2"; shift 2; else shift; fi; done\nhead -c 2000000 /dev/zero | tr \'\\0\' \'A\'; echo\n', 'utf8');
+    await fs.chmod(fakeOobscan, 0o755);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${fakeBinDir}:${origPath}`;
+    try {
+      const scan = await runOobScan({ target: '127.0.0.1', profile: 'standard' });
+      assert.strictEqual(scan.outputTruncated, true, 'Output over the cap must be flagged');
+      assert.ok(scan.output.length <= 1000000 + 200, `Retained output must be capped, got ${scan.output.length} chars`);
+      assert(scan.output.includes('[scan output truncated'), 'Truncation must be noted in the retained output');
+      console.log(`✔ Test 11 passed: 2MB of scan output capped to ${scan.output.length} chars with outputTruncated: true.`);
+    } finally {
+      process.env.PATH = origPath;
+      process.env.XDG_CONFIG_HOME = origXdg;
+      await fs.rm(fakeBinDir, { recursive: true, force: true });
+      await fs.rm(tempXdg, { recursive: true, force: true });
+    }
+  }
+
+  console.log('\n🎉 ALL 11 OOBSCAN TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch((err) => {

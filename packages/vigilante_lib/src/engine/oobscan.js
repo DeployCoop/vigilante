@@ -12,7 +12,12 @@ import {
 } from './config.js';
 import { autoSignIfConfigured } from './gpg.js';
 import { saveEvidenceFile } from './evidence.js';
-import { detectNetworkSubnets } from './nmap.js';
+import {
+  detectNetworkSubnets,
+  createOutputAccumulator,
+  validateCustomArgs,
+  OOBSCAN_CUSTOM_ARGS_SPEC
+} from './nmap.js';
 import { logger } from '../utils/logger.js';
 
 export const OOB_SCAN_PROFILES = [
@@ -213,13 +218,11 @@ export function parseOobReportContent(content, filename = '') {
       totalRakpHashes: 0,
       totalCreds: 0,
       bmcs: [],
-      rawRecords: [],
       summary: 'No scan records found.'
     };
   }
 
   const lines = content.split('\n').map(l => l.trim()).filter(Boolean);
-  const rawRecords = [];
   const bmcsByHost = new Map();
 
   let totalFindings = 0;
@@ -230,7 +233,6 @@ export function parseOobReportContent(content, filename = '') {
   for (const line of lines) {
     try {
       const record = JSON.parse(line);
-      rawRecords.push(record);
 
       const host = record.host || record.ip || record.target || 'unknown-host';
       const existing = bmcsByHost.get(host) || {
@@ -327,14 +329,18 @@ export function parseOobReportContent(content, filename = '') {
           ? rawRakp
           : (typeof rawRakp === 'string' ? [{ hash: rawRakp, hashcat: rawRakp, user: record.rakp_username || record.username || 'root' }] : [rawRakp]);
         for (const r of rakpList) {
-          const hashcatStr = r.hashcat || (typeof r.hash === 'string' && (r.hash.startsWith('$rakp') || r.hash.includes('rakp')) ? r.hash : null) || (typeof r === 'string' ? r : null);
+          // R52: captured RAKP hash material is never carried in the parsed
+          // record — only counts/metadata. The hash value itself stays in
+          // the scanner's raw output file; an operator who needs it for
+          // offline cracking uses the explicit exportRakpHashes() path.
+          const hasHash = Boolean(
+            r.hashcat || r.hash || (typeof r === 'string' && r.length > 0)
+          );
           existing.rakp.push({
             user: r.user || r.username || record.rakp_username || 'admin',
             role: r.role || 'ADMINISTRATOR',
             cipher: r.cipher || 'RAKP-HMAC-SHA1',
-            hashcat: hashcatStr,
-            hash: r.hash || hashcatStr,
-            raw: r
+            hashPresent: hasHash
           });
           totalRakpHashes++;
         }
@@ -390,19 +396,21 @@ export function parseOobReportContent(content, filename = '') {
     summaryText = `${bmcs.length} BMC device${bmcs.length === 1 ? '' : 's'} identified${vendorSummary}. ${totalRakpHashes} RAKP hash${totalRakpHashes === 1 ? '' : 'es'} captured, ${totalCreds} valid credential${totalCreds === 1 ? '' : 's'}, ${totalCves} CVE${totalCves === 1 ? '' : 's'}.`;
   }
 
+  // R52: metadata only — no hashcat line, no hash value. Counts are
+  // carried by totalRakpHashes; the hash material itself is never returned.
   const rakpHashes = bmcs.flatMap(b => (b.rakp || []).map(r => ({
     ip: b.ip,
     host: b.host,
     username: r.user,
     cipher: r.cipher,
-    hashcatLine: r.hashcat || r.hash
-  }))).filter(h => Boolean(h.hashcatLine));
+    hashPresent: true
+  })));
 
   const summary = {
     text: summaryText,
     toString() { return summaryText; },
     valueOf() { return summaryText; },
-    totalLines: rawRecords.length,
+    totalLines: lines.length,
     hostsCount: bmcs.length,
     bmcsCount: bmcs.length,
     rakpHashesCount: totalRakpHashes,
@@ -411,6 +419,9 @@ export function parseOobReportContent(content, filename = '') {
     cvesCount: totalCves
   };
 
+  // R52: rawRecords is deliberately NOT returned — the raw NDJSON lines
+  // carry the captured hash values verbatim. Consumers get the parsed
+  // metadata above; the raw artifact stays on disk for explicit access.
   return {
     target,
     totalTargets: bmcs.length,
@@ -421,7 +432,6 @@ export function parseOobReportContent(content, filename = '') {
     totalCreds,
     bmcs,
     rakpHashes,
-    rawRecords,
     summary
   };
 }
@@ -472,7 +482,6 @@ export async function runOobScan({
   const timestamp = Date.now();
   const baseName = `oobscan-${safeTargetName}-${timestamp}`;
   const jsonlFilePath = path.join(oobscansDir, `${baseName}.jsonl`);
-  const hashcatFilePath = path.join(oobscansDir, `${baseName}.hashcat`);
 
   const profileDef = OOB_SCAN_PROFILES.find(p => p.id === profile) || OOB_SCAN_PROFILES[0];
 
@@ -483,7 +492,9 @@ export async function runOobScan({
   // dropping -targets entirely and letting the two flag spellings drift.
   let args;
   if (profile === 'custom') {
-    args = [...customArgs, '-o', jsonlFilePath, '-v'];
+    // R17: custom args are normalized + allowlisted, never spread verbatim
+    // into argv. Throws before any subprocess is spawned.
+    args = [...validateCustomArgs(customArgs, OOBSCAN_CUSTOM_ARGS_SPEC), '-o', jsonlFilePath, '-v'];
     if (disableLogins && !args.includes('-no-logins')) args.push('-no-logins');
     if (ipmiFull && !args.includes('-ipmi-full')) args.push('-ipmi-full');
     // Target goes last for custom argument vectors
@@ -507,6 +518,9 @@ export async function runOobScan({
   }
 
   const startTime = Date.now();
+  // R52: retained output is capped (see MAX_SCAN_OUTPUT_CHARS in nmap.js);
+  // live onLog streaming is unaffected, only the accumulated record is bounded.
+  const outputAcc = createOutputAccumulator();
   let fullOutput = '';
 
   try {
@@ -515,7 +529,7 @@ export async function runOobScan({
     if (subprocess.stdout) {
       subprocess.stdout.on('data', (chunk) => {
         const text = chunk.toString();
-        fullOutput += text;
+        outputAcc.append(text);
         if (onLog) {
           for (const line of text.split('\n').filter(Boolean)) {
             onLog(line);
@@ -527,7 +541,7 @@ export async function runOobScan({
     if (subprocess.stderr) {
       subprocess.stderr.on('data', (chunk) => {
         const text = chunk.toString();
-        fullOutput += text;
+        outputAcc.append(text);
         if (onLog) {
           for (const line of text.split('\n').filter(Boolean)) {
             onLog(line);
@@ -537,6 +551,7 @@ export async function runOobScan({
     }
 
     await subprocess;
+    fullOutput = outputAcc.value();
     const durationMs = Date.now() - startTime;
 
     if (onLog) {
@@ -563,41 +578,20 @@ export async function runOobScan({
 
     const parsed = parseOobReportContent(fileContent, `${baseName}.jsonl`);
 
-    // Export any RAKP hashcat lines to sibling .hashcat file
-    const hashcatLines = [];
-    for (const b of parsed.bmcs) {
-      for (const r of b.rakp) {
-        if (r.hashcat) {
-          hashcatLines.push(r.hashcat);
-        }
-      }
+    // R52: no automatic .hashcat export. Captured hash material is not
+    // written to a derived plaintext file on every scan; an operator who
+    // needs hashcat input uses the explicit exportRakpHashes() path, which
+    // reads the raw scan artifact on demand. The parsed record above
+    // carries counts/metadata only.
+    if (onLog && parsed.totalRakpHashes > 0) {
+      onLog(`🔑 Captured ${parsed.totalRakpHashes} RAKP hash${parsed.totalRakpHashes === 1 ? '' : 'es'} (metadata only — use exportRakpHashes for hashcat input)`);
     }
 
-    let hasHashes = false;
-    if (hashcatLines.length > 0) {
-      await fs.writeFile(hashcatFilePath, hashcatLines.join('\n') + '\n', 'utf8');
-      hasHashes = true;
-      try {
-        await autoSignIfConfigured(hashcatFilePath);
-      } catch {
-        // Ignore
-      }
-      if (onLog) {
-        onLog(`🔑 Exported ${hashcatLines.length} Hashcat -m 7300 RAKP hash lines to: ${hashcatFilePath}`);
-      }
-    }
-
-    // Copy to host evidence directory if applicable
+    // R51: saveEvidenceFile is positional
+    // (networkCidr, hostIp, fileName, content) — see evidence.js.
     if (!cleanTarget.includes('/') && !cleanTarget.startsWith('ff02')) {
       try {
-        await saveEvidenceFile({
-          networkCidr: 'out-of-band',
-          hostIp: cleanTarget,
-          category: 'oobscan',
-          filename: `${baseName}.jsonl`,
-          content: fileContent,
-          command: `oobscan ${args.join(' ')}`
-        });
+        await saveEvidenceFile('scans', cleanTarget, `${baseName}.jsonl`, fileContent);
       } catch (err) {
         logger.warn('OOBSCAN:EVIDENCE', `Failed to save host evidence: ${err.message}`);
       }
@@ -609,9 +603,10 @@ export async function runOobScan({
       profile: profileDef.id,
       profileName: profileDef.name,
       jsonlFilePath,
-      hashcatFilePath: hasHashes ? hashcatFilePath : null,
+      hashcatFilePath: null,
       durationMs,
       output: fullOutput,
+      outputTruncated: outputAcc.truncated(),
       parsed
     };
   } catch (err) {
@@ -658,12 +653,11 @@ export async function listSavedOobScans() {
           totalCreds: parsed.totalCreds,
           summary: parsed.summary,
           bmcs: parsed.bmcs,
-          // The parsed report carries the captured RAKP hash lines; the
-          // web page used to read a `rakpHashes` array that was never
-          // surfaced here, so its RAKP section was always empty.
-          rakpHashes: (parsed.rakpHashes || [])
-            .map(h => h.hashcatLine)
-            .filter(Boolean),
+          // R52: hash lines are never returned. The count above
+          // (totalRakpHashes) is the only hash signal in the listing; the
+          // web page and MCP resource render the count, and hashcat input
+          // comes from the explicit exportRakpHashes() path.
+          rakpHashes: [],
           sizeBytes: stats.size,
           mtime: stats.mtime,
           createdAt: stats.birthtime || stats.mtime
@@ -720,6 +714,41 @@ export async function deleteSavedOobScan(filePathOrFilename) {
 }
 
 /**
+ * Extract raw RAKP hashcat lines from NDJSON scan content. This is the ONLY
+ * place hash values are read back out of a scan artifact: parseOobReportContent
+ * deliberately strips them from the parsed record (R52), so the explicit
+ * operator-invoked export below reads the raw artifact directly.
+ * @param {string} content - Raw NDJSON string
+ * @returns {Array<string>} Deduplicated hashcat lines
+ */
+function extractHashcatLinesFromNdjson(content) {
+  const lines = [];
+  if (!content || typeof content !== 'string') return lines;
+  for (const line of content.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let record;
+    try {
+      record = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const rawRakp = record.rakp || record.rakp_hashes || record.rakp_hash;
+    if (!rawRakp) continue;
+    const rakpList = Array.isArray(rawRakp)
+      ? rawRakp
+      : (typeof rawRakp === 'string' ? [{ hash: rawRakp, hashcat: rawRakp }] : [rawRakp]);
+    for (const r of rakpList) {
+      const hashcatStr = r.hashcat
+        || (typeof r.hash === 'string' && (r.hash.startsWith('$rakp') || r.hash.includes('rakp')) ? r.hash : null)
+        || (typeof r === 'string' ? r : null);
+      if (hashcatStr && !lines.includes(hashcatStr)) lines.push(hashcatStr);
+    }
+  }
+  return lines;
+}
+
+/**
  * Export all captured RAKP hashes in a scan to a standalone Hashcat -m 7300 crack file
  * @param {string} [filePathOrOutPath=null] - Path to .jsonl file or output destination
  * @param {string} [maybeOutPath=null]
@@ -746,16 +775,14 @@ export async function exportRakpHashes(filePathOrOutPath = null, maybeOutPath = 
     destination = path.join(oobscansDir, 'hashes_all.txt');
   }
 
+  // Hashes are read from the raw scan artifact, not the parsed record —
+  // parseOobReportContent strips hash values by design (R52).
   const hashes = [];
 
   if (targetScan) {
     const content = await fs.readFile(targetScan, 'utf8');
-    const parsed = parseOobReportContent(content, path.basename(targetScan));
-    for (const b of parsed.bmcs) {
-      for (const r of b.rakp) {
-        const line = r.hashcat || r.hash;
-        if (line && !hashes.includes(line)) hashes.push(line);
-      }
+    for (const line of extractHashcatLinesFromNdjson(content)) {
+      if (!hashes.includes(line)) hashes.push(line);
     }
   } else {
     // Aggregate from all saved scans
@@ -765,12 +792,8 @@ export async function exportRakpHashes(filePathOrOutPath = null, maybeOutPath = 
       for (const f of jsonlFiles) {
         try {
           const content = await fs.readFile(path.join(oobscansDir, f), 'utf8');
-          const parsed = parseOobReportContent(content, f);
-          for (const b of parsed.bmcs) {
-            for (const r of b.rakp) {
-              const line = r.hashcat || r.hash;
-              if (line && !hashes.includes(line)) hashes.push(line);
-            }
+          for (const line of extractHashcatLinesFromNdjson(content)) {
+            if (!hashes.includes(line)) hashes.push(line);
           }
         } catch {}
       }

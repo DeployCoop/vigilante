@@ -7,8 +7,6 @@ import {
   RefreshCw,
   Server,
   Hash,
-  Copy,
-  Check,
 } from 'lucide-react';
 
 interface OobTarget {
@@ -24,11 +22,22 @@ interface OobProfile {
 
 interface Bmc {
   ip: string;
+  host?: string;
   vendor?: string;
   firmware?: string;
   ipmiVersion?: string;
   hasRedfish?: boolean;
   cipherZero?: boolean;
+  rakp?: { user?: string; role?: string; cipher?: string; hashPresent?: boolean }[];
+}
+
+// R52: RAKP entries are metadata only — no hashcat line, no hash value.
+interface RakpMeta {
+  ip?: string;
+  host?: string;
+  username?: string;
+  cipher?: string;
+  hashPresent?: boolean;
 }
 
 interface OobScan {
@@ -47,18 +56,32 @@ interface OobScan {
     bmcs?: Bmc[];
     totalBmcs?: number;
     totalRakpHashes?: number;
-    rakpHashes?: { hashcatLine?: string; hash?: string }[];
+    rakpHashes?: RakpMeta[];
   };
-  rakpHashes?: string[];
+  rakpHashes?: RakpMeta[];
 }
 
 const scanBmcs = (s: OobScan): Bmc[] => s.bmcs ?? s.parsed?.bmcs ?? [];
 const scanBmcCount = (s: OobScan): number => s.totalBmcs ?? s.parsed?.totalBmcs ?? scanBmcs(s).length;
-const scanRakpLines = (s: OobScan): string[] => {
+// R52: hash values are never returned, so there are no hash lines to
+// copy — metadata only (per-hash ip/host/username/cipher). A fresh
+// runOobScan result carries them under `parsed.rakpHashes`; saved scans
+// carry per-BMC metadata under `bmcs[].rakp` (their top-level
+// `rakpHashes` is always empty).
+const scanRakpMeta = (s: OobScan): RakpMeta[] => {
+  if (s.parsed?.rakpHashes?.length) return s.parsed.rakpHashes;
   if (s.rakpHashes?.length) return s.rakpHashes;
-  return (s.parsed?.rakpHashes || []).map((h) => h.hashcatLine || h.hash || '').filter(Boolean);
+  return scanBmcs(s).flatMap((b) =>
+    (b.rakp || []).map((r) => ({
+      ip: b.ip,
+      host: b.host,
+      username: r.user,
+      cipher: r.cipher,
+      hashPresent: r.hashPresent,
+    })),
+  );
 };
-const scanRakpCount = (s: OobScan): number => s.totalRakpHashes ?? s.parsed?.totalRakpHashes ?? scanRakpLines(s).length;
+const scanRakpCount = (s: OobScan): number => s.totalRakpHashes ?? s.parsed?.totalRakpHashes ?? scanRakpMeta(s).length;
 const scanTime = (s: OobScan): string | undefined => s.createdAt || s.mtime || s.timestamp;
 
 interface OobData {
@@ -75,7 +98,6 @@ export default function OobscanPage() {
   const [customTarget, setCustomTarget] = useState<string>('');
   const [selectedProfile, setSelectedProfile] = useState<string>('standard');
   const [activeScan, setActiveScan] = useState<OobScan | null>(null);
-  const [copied, setCopied] = useState<boolean>(false);
 
   // Set before the post-scan refetch so the detail pane shows the scan
   // that just finished instead of the previous one.
@@ -328,30 +350,30 @@ export default function OobscanPage() {
                 </div>
               </div>
 
-              {/* RAKP Hashes Section */}
+              {/* RAKP Hashes Section — metadata only (R52). Hash values
+                  are never returned, so there is nothing to copy here;
+                  operators use the export_rakp_hashes MCP tool for
+                  hashcat input. */}
               <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-3 font-mono text-xs">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-rose-400 font-bold">
-                    <Hash className="w-4 h-4" />
-                    <span>Captured RAKP HMAC Hashes (Offline Cracking)</span>
-                  </div>
-                  <button
-                    onClick={() => {
-                      const hashText = scanRakpLines(activeScan).join('\n');
-                      navigator.clipboard.writeText(hashText);
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 2000);
-                    }}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 text-[11px]"
-                  >
-                    {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copied ? 'Copied' : 'Copy Hashes'}</span>
-                  </button>
+                <div className="flex items-center gap-2 text-rose-400 font-bold">
+                  <Hash className="w-4 h-4" />
+                  <span>Captured RAKP HMAC Hashes — Metadata Only</span>
                 </div>
-                <div className="bg-black/60 p-3 rounded-lg border border-slate-900 text-slate-400 text-[11px] max-h-32 overflow-y-auto whitespace-pre">
-                  {scanRakpLines(activeScan).length > 0
-                    ? scanRakpLines(activeScan).join('\n')
-                    : 'No RAKP hashes captured in this scan.'}
+                <p className="text-[11px] text-slate-500">
+                  Hash values are not displayed. Use the export_rakp_hashes MCP tool for hashcat input.
+                </p>
+                <div className="bg-black/60 p-3 rounded-lg border border-slate-900 text-slate-400 text-[11px] max-h-32 overflow-y-auto">
+                  {scanRakpMeta(activeScan).length > 0 ? (
+                    <div className="space-y-1">
+                      {scanRakpMeta(activeScan).map((h, idx: number) => (
+                        <div key={idx}>
+                          {h.ip || h.host || '—'} · {h.username || '—'} · {h.cipher || '—'} · {h.hashPresent ? 'hash captured' : 'no hash'}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    'No RAKP hashes captured in this scan.'
+                  )}
                 </div>
               </div>
             </div>
