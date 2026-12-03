@@ -1,6 +1,7 @@
 import React, { useEffect, memo } from 'react';
 import { Box, Text } from 'ink';
 import { useClipboard } from './ClipboardManager.js';
+import { getOpenSearchAdminPasswordFile } from '../modules/opensearch/index.js';
 
 export const StatusDashboard = memo(function StatusDashboard({
   prereqs,
@@ -103,7 +104,7 @@ export const StatusDashboard = memo(function StatusDashboard({
       title: 'SIEM Dashboard & Credentials',
       startRow: currentRow,
       endRow: currentRow + endpointsHeight - 1,
-      getText: () => `SIEM Dashboard: https://siem.${domain}\nCredentials: admin / Admin123456! (or admin / admin)`
+      getText: () => `SIEM Dashboard: https://siem.${domain}\nCredentials: admin / (generated — see ${getOpenSearchAdminPasswordFile()})`
     });
 
     registerPanes(dashboardPanes);
@@ -321,12 +322,8 @@ export const StatusDashboard = memo(function StatusDashboard({
           { marginLeft: 2, marginTop: 1 },
           React.createElement(Text, { color: 'yellow', bold: true }, '🔑 Credentials: '),
           React.createElement(Text, { color: 'white', bold: true }, 'admin'),
-          React.createElement(Text, { color: 'gray' }, ' / '),
-          React.createElement(Text, { color: 'white', bold: true }, 'Admin123456!'),
-          React.createElement(Text, { color: 'gray' }, ' (or '),
-          React.createElement(Text, { color: 'white' }, 'admin'),
-          React.createElement(Text, { color: 'gray' }, ' / '),
-          React.createElement(Text, { color: 'white' }, 'admin'),
+          React.createElement(Text, { color: 'gray' }, ' / (generated — see '),
+          React.createElement(Text, { color: 'white' }, getOpenSearchAdminPasswordFile()),
           React.createElement(Text, { color: 'gray' }, ')')
         ),
         React.createElement(

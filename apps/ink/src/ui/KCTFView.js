@@ -645,7 +645,7 @@ export const KCTFView = memo(function KCTFView({
                         React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Pod Name: '), React.createElement(Text, { dimColor: true }, activeChal.podName || 'Pending pod')),
                         React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Status: '), React.createElement(Text, { color: activeChal.status === 'Ready' ? 'green' : 'yellow', bold: true }, activeChal.status)),
                         React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Restarts: '), React.createElement(Text, null, `${activeChal.restarts}`)),
-                        React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Flag: '), React.createElement(Text, { color: theme.success || 'green' }, activeChal.flag))
+                        React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Flag: '), React.createElement(Text, { color: theme.muted || 'gray' }, 'Solve the challenge to reveal'))
                       ),
                       React.createElement(
                         Box,
@@ -1008,7 +1008,7 @@ export const KCTFView = memo(function KCTFView({
             React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Status: '), React.createElement(Text, { color: activeChal.status === 'Ready' ? 'green' : 'yellow', bold: true }, activeChal.status)),
             React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Network Port: '), React.createElement(Text, { color: 'yellow' }, `${activeChal.port}/${activeChal.protocol}`)),
             React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Connection Command: '), React.createElement(Text, { color: 'cyan', bold: true }, activeChal.connectionString)),
-            React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Active Flag: '), React.createElement(Text, { color: 'green', bold: true }, activeChal.flag)),
+            React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Flag: '), React.createElement(Text, { color: theme.muted || 'gray' }, 'Solve the challenge to reveal')),
             React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Pod Identifier: '), React.createElement(Text, null, activeChal.podName || 'N/A')),
             React.createElement(Text, null, React.createElement(Text, { color: theme.muted || 'gray' }, 'Created: '), React.createElement(Text, null, activeChal.createdAt))
           ),

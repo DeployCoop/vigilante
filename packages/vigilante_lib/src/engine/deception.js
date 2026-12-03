@@ -9,7 +9,7 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { dump as yamlDump } from 'js-yaml';
-import { getVigilanteCanaryDir, getVigilanteEvidenceDir } from './config.js';
+import { getVigilanteCanaryDir, getVigilanteEvidenceDir, assertDnsLabel } from './config.js';
 import { logger } from '../utils/logger.js';
 import { saveEvidenceFile } from './evidence.js';
 import { isolatePod, blockIp } from './soar.js';
@@ -55,12 +55,21 @@ async function registerCanary(canaryEntry) {
 }
 
 /**
- * Generate a decoy Kubernetes ServiceAccount with tantalizing RBAC permissions on paper
+ * Generate a decoy Kubernetes ServiceAccount that looks privileged on paper
+ * but grants nothing in practice (R12). The SA name (e.g.
+ * 'cluster-admin-backup') is bait: the binding points at a dedicated
+ * no-permissions ClusterRole (vigilante-canary-noop, zero rules) instead of
+ * the real cluster-admin role, so a stolen canary token can never escalate
+ * — the trip is detected and the token is useless. name and namespace are
+ * validated as DNS labels before any YAML is rendered; invalid values
+ * throw instead of producing a malformed manifest.
  * @param {string} [name='cluster-admin-backup']
  * @param {string} [namespace='kube-system']
  * @returns {Object} { id, yaml, manifest, canary }
  */
 export function generateCanaryServiceAccount(name = 'cluster-admin-backup', namespace = 'kube-system') {
+  assertDnsLabel(name, 'canary ServiceAccount name');
+  assertDnsLabel(namespace, 'canary ServiceAccount namespace');
   const canaryId = `canary-sa-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
   const tokenSignature = `canary_tok_${crypto.randomBytes(16).toString('hex')}`;
 
@@ -83,6 +92,21 @@ export function generateCanaryServiceAccount(name = 'cluster-admin-backup', name
       }
     },
     {
+      // Least-privilege canary role (R12): deliberately grants NOTHING.
+      // The decoy looks like a backup admin by name, but a stolen token
+      // bound to this role can perform no API action at all.
+      apiVersion: 'rbac.authorization.k8s.io/v1',
+      kind: 'ClusterRole',
+      metadata: {
+        name: 'vigilante-canary-noop',
+        labels: {
+          'app.kubernetes.io/managed-by': 'vigilante-deception',
+          'vigilante.io/canary': 'true'
+        }
+      },
+      rules: []
+    },
+    {
       apiVersion: 'rbac.authorization.k8s.io/v1',
       kind: 'ClusterRoleBinding',
       metadata: {
@@ -101,7 +125,7 @@ export function generateCanaryServiceAccount(name = 'cluster-admin-backup', name
       ],
       roleRef: {
         kind: 'ClusterRole',
-        name: 'cluster-admin',
+        name: 'vigilante-canary-noop',
         apiGroup: 'rbac.authorization.k8s.io'
       }
     }
@@ -116,7 +140,11 @@ export function generateCanaryServiceAccount(name = 'cluster-admin-backup', name
     tokenSignature,
     status: 'ACTIVE',
     createdAt: new Date().toISOString(),
-    tripped: false
+    tripped: false,
+    // Explicitly record the decoy's real privileges so no consumer mistakes
+    // the bait name for a live privileged identity (R12).
+    roleRef: 'vigilante-canary-noop',
+    privileges: 'none'
   };
 
   return {
@@ -371,12 +399,15 @@ export function detectCanaryTripped(events = [], registeredCanaries = []) {
 
 /**
  * Trigger immediate alarm on canary trip and invoke Pillar 1 SOAR active containment
- * @param {Object} canaryTrip 
- * @param {Object} [options={}]
- * @returns {Promise<Object>} Alarm and containment outcome
+ * @param {Object} canaryTrip
+ * @param {Object} [options={}] options.autoIsolate (default false, R18):
+ *   only true attempts isolation; omitting it just records the alarm.
+ * @returns {Promise<Object>} Alarm and containment outcome. The soarAction
+ * status is derived from the containment record (R01): 'CONTAINED'/'BLOCKED'
+ * only when appliedToCluster is true, otherwise 'STAGED'.
  */
 export async function triggerCanaryAlarm(canaryTrip, options = {}) {
-  const autoIsolate = options.autoIsolate !== false;
+  const autoIsolate = options.autoIsolate === true;
   logger.warn('CANARY', `🚨 CANARY HONEYPOT TRIPPED! Canary: ${canaryTrip.canaryName} (${canaryTrip.canaryType}) by ${canaryTrip.sourcePod} [${canaryTrip.sourceIp}]`);
 
   const alarmRecord = {
@@ -399,12 +430,15 @@ export async function triggerCanaryAlarm(canaryTrip, options = {}) {
         reason: `Canary honeypot trip on ${canaryTrip.canaryName}`,
         source: 'canary-kube'
       });
+      // Honest status (R01): CONTAINED only when the NetworkPolicy was
+      // actually applied; a staged record is STAGED, not contained.
       alarmRecord.soarAction = {
         action: 'ISOLATE_POD',
         containmentId: containment.containmentId,
-        status: 'CONTAINED'
+        status: containment.appliedToCluster === true ? 'CONTAINED' : 'STAGED',
+        appliedToCluster: containment.appliedToCluster === true
       };
-      logger.info('CANARY', `SOAR pod containment activated: ${containment.containmentId}`);
+      logger.info('CANARY', `SOAR pod containment ${containment.appliedToCluster === true ? 'applied' : 'staged'}: ${containment.containmentId}`);
     } catch (err) {
       alarmRecord.soarAction = {
         action: 'ISOLATE_POD',
@@ -415,10 +449,13 @@ export async function triggerCanaryAlarm(canaryTrip, options = {}) {
   } else if (autoIsolate && canaryTrip.sourceIp) {
     try {
       const block = await blockIp(canaryTrip.sourceIp, { reason: `Canary trip on ${canaryTrip.canaryName}` });
+      // blockIp never executes the iptables rule today (R01), so the
+      // honest status is always STAGED; appliedToCluster carries the fact.
       alarmRecord.soarAction = {
         action: 'BLOCK_IP',
         containmentId: block.containmentId,
-        status: 'BLOCKED'
+        status: block.appliedToCluster === true ? 'BLOCKED' : 'STAGED',
+        appliedToCluster: block.appliedToCluster === true
       };
     } catch (err) {
       alarmRecord.soarAction = { action: 'BLOCK_IP', status: 'FAILED', error: err.message };
@@ -547,49 +584,142 @@ export function plantDecoyBreadcrumbs(targetFormat = 'env', honeytoken = {}) {
   return snippet;
 }
 
+/** Max canary callback requests per client IP per window (R18). */
+export const CANARY_CALLBACK_RATE_LIMIT = 10;
+/** Rate-limit window for canary callbacks, in milliseconds (R18). */
+export const CANARY_CALLBACK_RATE_WINDOW_MS = 60_000;
+/** Max accepted Content-Length for a canary callback; the body is never read (R18). */
+export const CANARY_CALLBACK_MAX_BODY_BYTES = 4096;
+
+/**
+ * Compute the HMAC-SHA256 hex signature a canary callback must carry.
+ * Planted callback URLs must include sig=HMAC_SHA256(callbackSecret, cid).
+ * @param {string} callbackSecret
+ * @param {string} canaryId
+ * @returns {string} lowercase hex HMAC
+ */
+export function signCanaryCallback(callbackSecret, canaryId) {
+  return crypto.createHmac('sha256', String(callbackSecret)).update(String(canaryId)).digest('hex');
+}
+
 /**
  * Start an in-process HTTP webhook trap listener to catch incoming canary callbacks
  * @param {Object} [options={}]
- * @returns {Promise<{ server: import('node:http').Server, port: number, close: Function }>}
+ * @param {number} [options.port=0] 0 chooses a random available port
+ * @param {string} [options.host='127.0.0.1'] Bind address; loopback only by
+ *   default (R18) — pass an explicit host only when a remote honeypot
+ *   genuinely needs to reach the trap.
+ * @param {string} [options.callbackSecret] HMAC secret for callback
+ *   signatures; falls back to $VIGILANTE_CANARY_CALLBACK_SECRET, then a
+ *   per-listener random secret (returned as callbackSecret). A stable
+ *   secret (env or option) is required for pre-planted callback URLs to
+ *   keep working across restarts; the secret is never logged.
+ * @param {boolean} [options.autoIsolate] Passed through to
+ *   triggerCanaryAlarm; isolation runs only when explicitly true.
+ * @returns {Promise<{ server: import('node:http').Server, port: number, host: string, callbackSecret: string, close: Function }>}
  */
 export async function startCanaryWebhookListener(options = {}) {
   const http = await import('node:http');
   const port = options.port || 0; // 0 chooses a random available port
+  const host = options.host || '127.0.0.1';
+  const callbackSecret = options.callbackSecret
+    || process.env.VIGILANTE_CANARY_CALLBACK_SECRET
+    || crypto.randomBytes(32).toString('hex');
+  // Per-IP request counts for the current rate-limit window.
+  const rateLimitHits = new Map();
+
+  function isRateLimited(clientIp) {
+    const now = Date.now();
+    const entry = rateLimitHits.get(clientIp);
+    if (!entry || now - entry.windowStart >= CANARY_CALLBACK_RATE_WINDOW_MS) {
+      rateLimitHits.set(clientIp, { windowStart: now, count: 1 });
+      return false;
+    }
+    entry.count += 1;
+    if (rateLimitHits.size > 1000) {
+      for (const [ip, e] of rateLimitHits) {
+        if (now - e.windowStart >= CANARY_CALLBACK_RATE_WINDOW_MS) rateLimitHits.delete(ip);
+      }
+    }
+    return entry.count > CANARY_CALLBACK_RATE_LIMIT;
+  }
 
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
-      const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-      const cid = url.searchParams.get('cid') || url.pathname.replace(/^\/canary\/?/, '').trim();
-      const clientIp = req.socket.remoteAddress || '127.0.0.1';
+      try {
+        const clientIp = req.socket.remoteAddress || '127.0.0.1';
 
-      if (cid) {
-        logger.warn('CANARY', `Incoming trap callback tripped on canaryId: ${cid} from ${clientIp}`);
-        try {
-          await triggerCanaryAlarm({
-            tripId: `trip-cb-${Date.now().toString(36)}`,
-            canaryId: cid,
-            canaryName: `Canary Trap (${cid})`,
-            canaryType: 'webhook',
-            sourcePod: 'external-intruder',
-            sourceIp: clientIp,
-            namespace: 'perimeter'
-          }, { autoIsolate: options.autoIsolate });
-        } catch (err) {
-          logger.error('CANARY', `Failed to trigger alarm for callback: ${err.message}`);
+        // The callback body is never read; refuse absurd payloads up front.
+        const contentLength = Number(req.headers['content-length'] || 0);
+        if (Number.isFinite(contentLength) && contentLength > CANARY_CALLBACK_MAX_BODY_BYTES) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'error', error: 'callback body too large' }));
+          return;
         }
-      }
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', received: true }));
+        if (isRateLimited(clientIp)) {
+          res.writeHead(429, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'error', error: 'rate limit exceeded' }));
+          return;
+        }
+
+        const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+        const cid = url.searchParams.get('cid') || url.pathname.replace(/^\/canary\/?/, '').trim();
+
+        if (cid) {
+          // Any unauthenticated ?cid= used to trip an alarm (R18). A
+          // callback is only honored when it carries the HMAC of the
+          // canary id under the listener's secret, as a `sig` query
+          // parameter or an x-canary-signature header.
+          const presented = url.searchParams.get('sig') || req.headers['x-canary-signature'] || '';
+          const expected = signCanaryCallback(callbackSecret, cid);
+          const presentedBuf = Buffer.from(String(presented));
+          const expectedBuf = Buffer.from(expected);
+          const valid = presentedBuf.length === expectedBuf.length
+            && crypto.timingSafeEqual(presentedBuf, expectedBuf);
+          if (!valid) {
+            logger.warn('CANARY', `Rejected unsigned canary callback for ${cid} from ${clientIp}`);
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ status: 'error', error: 'invalid or missing callback signature' }));
+            return;
+          }
+
+          logger.warn('CANARY', `Incoming trap callback tripped on canaryId: ${cid} from ${clientIp}`);
+          try {
+            await triggerCanaryAlarm({
+              tripId: `trip-cb-${Date.now().toString(36)}`,
+              canaryId: cid,
+              canaryName: `Canary Trap (${cid})`,
+              canaryType: 'webhook',
+              sourcePod: 'external-intruder',
+              sourceIp: clientIp,
+              namespace: 'perimeter'
+            }, { autoIsolate: options.autoIsolate });
+          } catch (err) {
+            logger.error('CANARY', `Failed to trigger alarm for callback: ${err.message}`);
+          }
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', received: true }));
+      } catch (err) {
+        logger.error('CANARY', `Canary callback handler error: ${err.message}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+        }
+        res.end(JSON.stringify({ status: 'error', error: 'callback handler failed' }));
+      }
     });
 
     server.on('error', reject);
-    server.listen(port, () => {
+    server.listen(port, host, () => {
       const actualPort = server.address().port;
-      logger.info('CANARY', `Canary webhook listener listening on port ${actualPort}`);
+      logger.info('CANARY', `Canary webhook listener listening on ${host}:${actualPort} (HMAC-signed callbacks required; set VIGILANTE_CANARY_CALLBACK_SECRET for a stable secret)`);
       resolve({
         server,
         port: actualPort,
+        host,
+        callbackSecret,
         close: () => new Promise(r => server.close(r))
       });
     });

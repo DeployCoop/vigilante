@@ -60,7 +60,14 @@ try {
   assert.strictEqual(containment.mitreTechnique, 'T1486');
   assert.ok(containment.freezeResult);
   assert.ok(containment.isolateResult);
-  console.log(`✔ Test 4 passed: triggerRansomwareContainment successfully triggered emergency freeze and network isolation.`);
+  // R01 honest applied state: containmentSuccess means both SOAR actions
+  // were recorded without error — NOT that the threat is contained.
+  // With apply:false the isolation is staged, and freeze never applies.
+  assert.strictEqual(containment.isolateApplied, false, 'apply:false must stage, not apply, the isolation');
+  assert.strictEqual(containment.freezeApplied, false, 'freeze has no live mechanism, so freezeApplied is always false');
+  assert.strictEqual(containment.isolateResult.status, 'STAGED');
+  assert.strictEqual(containment.freezeResult.status, 'STAGED');
+  console.log(`✔ Test 4 passed: triggerRansomwareContainment recorded emergency freeze and network isolation honestly (staged, not applied).`);
 
   console.log('🎉 All Anti-Ransomware Canary Traps & Entropy tests passed successfully!\n');
 } finally {
