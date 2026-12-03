@@ -137,7 +137,8 @@ Vigilante enforces a fail-closed authorization engine backed by **CASL**. When f
 vigilante authz init --name "Admin Owner"
 
 # Or configure a password (>= 12 characters)
-vigilante authz init --name "Admin Owner" --password "super-secret-password-123"
+# (via $VIGILANTE_AUTHZ_PASSWORD, piped stdin, or hidden prompt — never argv)
+VIGILANTE_AUTHZ_PASSWORD="super-secret-password-123" vigilante authz init --name "Admin Owner"
 ```
 Or open [http://localhost:3000/settings/access](http://localhost:3000/settings/access) in the Web Portal to initialize and manage principals, roles, scoped grants, and live audit logs.
 

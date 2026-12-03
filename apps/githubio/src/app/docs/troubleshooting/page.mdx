@@ -138,7 +138,8 @@ Use `vigilante authz rotate` to re-issue credentials directly from the host cons
 vigilante authz list
 
 # Rotate password for your principal
-vigilante authz rotate <principal-id> --password "NewSecurePassphrase!2026"
+# (new password via $VIGILANTE_AUTHZ_PASSWORD, piped stdin, or hidden prompt — never argv)
+VIGILANTE_AUTHZ_PASSWORD="NewSecurePassphrase!2026" vigilante authz rotate <principal-id>
 
 # Or generate a new replacement API bearer token
 vigilante authz rotate <principal-id>

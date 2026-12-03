@@ -108,6 +108,24 @@ export class VigilLocalModule extends BaseModule {
   }
 
   /**
+   * Read the chart version from a local checkout's Chart.yaml.
+   * Fails closed when the version cannot be determined — installing
+   * without a pinned version is exactly the R44 gap.
+   * @param {string} chartPath - Resolved local chart directory
+   * @returns {Promise<string>} The chart version (e.g. '1.2.0')
+   */
+  async readLocalChartVersion(chartPath) {
+    const chartYaml = await fs.readFile(path.join(chartPath, 'Chart.yaml'), 'utf8');
+    const match = chartYaml.match(/^version:\s*['"]?([^'"\s#]+)/m);
+    if (!match) {
+      throw new Error(
+        `Local Vigil Helm chart at '${chartPath}' has no version in Chart.yaml; refusing to install unpinned.`
+      );
+    }
+    return match[1];
+  }
+
+  /**
    * Install Vigil AI SOC Platform from local checkout into target namespace
    */
   async install({
@@ -127,6 +145,11 @@ export class VigilLocalModule extends BaseModule {
 
     // 1. Resolve local chart path
     const vigilChartPath = await this.resolveLocalChartPath(options);
+    // R44: pin the chart version. The chart comes from a local checkout,
+    // so its version is read from that checkout's Chart.yaml at install
+    // time rather than hardcoded — the module must not guess the
+    // checkout's version.
+    const vigilChartVersion = await this.readLocalChartVersion(vigilChartPath);
     if (onLog) {
       onLog(`[vigil-local] Resolved local Vigil Helm chart: ${vigilChartPath}`);
       onLog(`[vigil-local] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
@@ -165,6 +188,7 @@ export class VigilLocalModule extends BaseModule {
     // 5. Execute Helm install / upgrade from local chart directory
     const vigilArgs = [
       'upgrade', '--install', releaseName, vigilChartPath,
+      '--version', vigilChartVersion,
       '--namespace', targetNamespace,
       '--timeout', options?.timeout || '10m',
       ...vigilValuesArgs

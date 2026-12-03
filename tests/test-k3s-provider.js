@@ -2,6 +2,10 @@ import assert from 'node:assert';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 import {
   detectK3sAvailability,
   resolveKubeContext,
@@ -9,7 +13,10 @@ import {
   getClusterContextArgs,
   createCluster,
   deleteCluster,
-  listClusters
+  listClusters,
+  createK3dCluster,
+  K3D_NODE_IMAGE,
+  KUBECTL_TIMEOUT_MS
 } from '../packages/vigilante_lib/src/engine/cluster.js';
 import { checkPrereqs } from '../packages/vigilante_lib/src/engine/prereqs.js';
 import {
@@ -104,6 +111,50 @@ async function run() {
   assert.strictEqual(delRes.provider, 'k3s');
   assert.strictEqual(delRes.status, 'not_found');
   console.log('✔ Test 7 passed: deleteCluster with provider: "k3s" reports a non-existent cluster as not_found.');
+
+  // Test 8: R54 — servers/agents are validated before any subprocess
+  // runs (they used to be passed via String() with no validation).
+  for (const [badOpts, label] of [
+    [{ servers: 0 }, 'servers 0'],
+    [{ servers: 11 }, 'servers 11'],
+    [{ servers: 1.5 }, 'servers 1.5'],
+    [{ servers: '2' }, 'servers "2"'],
+    [{ agents: -1 }, 'agents -1'],
+    [{ agents: 11 }, 'agents 11'],
+    [{ agents: 0.5 }, 'agents 0.5']
+  ]) {
+    let err = null;
+    try {
+      await createK3dCluster('test-cluster', badOpts);
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err, `createK3dCluster must reject ${label}`);
+    assert.ok(err.message.includes('Invalid'), `Expected an Invalid-count error for ${label}, got: ${err.message}`);
+  }
+  console.log('✔ Test 8 passed: createK3dCluster rejects non-integer/out-of-range servers and agents.');
+
+  // Test 9: R54 — every execa call in cluster.js carries a timeout so a
+  // wedged subprocess can never hang the CLI. (The kill behavior itself
+  // is proven by test-k8s.js Test 4's execa timeout; this pins the
+  // option at every call site, including future ones.)
+  assert.strictEqual(KUBECTL_TIMEOUT_MS, 30000);
+  const clusterSrc = await fs.readFile(
+    path.join(__dirname, '..', 'packages', 'vigilante_lib', 'src', 'engine', 'cluster.js'), 'utf8'
+  );
+  const execaSites = [...clusterSrc.matchAll(/execa\(/g)].map((m) => m.index);
+  assert.ok(execaSites.length >= 18, `Expected at least 18 execa calls in cluster.js, found ${execaSites.length}`);
+  for (const idx of execaSites) {
+    const window = clusterSrc.slice(idx, idx + 600);
+    assert.ok(window.includes('timeout:'), `execa call at cluster.js offset ${idx} has no timeout option`);
+  }
+  console.log(`✔ Test 9 passed: All ${execaSites.length} execa calls in cluster.js carry a timeout (default ${KUBECTL_TIMEOUT_MS}ms).`);
+
+  // Test 10: R44 — the k3d node image is pinned, not floating to the
+  // k3d default.
+  assert.strictEqual(K3D_NODE_IMAGE, 'rancher/k3s:v1.32.3-k3s1');
+  assert.ok(clusterSrc.includes(`'--image', K3D_NODE_IMAGE`), 'createK3dCluster must pass --image to k3d cluster create');
+  console.log('✔ Test 10 passed: k3d node image pinned to rancher/k3s:v1.32.3-k3s1.');
 
   console.log('🎉 All K3S / K3D Cluster Provider tests passed successfully!');
 }

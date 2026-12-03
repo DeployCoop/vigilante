@@ -5,7 +5,7 @@
 #   ./values/vigil-soc/opensearch-dashboards.yaml or passing --values <file>
 # ==============================================================================
 
-opensearchHosts: "http://opensearch-cluster-master:9200"
+opensearchHosts: "https://opensearch-cluster-master:9200"
 
 resources:
   requests:
@@ -15,14 +15,15 @@ resources:
     cpu: "800m"
     memory: "1024Mi"
 
-opensearch_security:
-  enabled: false
-
+# R04: the dashboards security plugin is ON. There is no
+# `opensearch_security` key in the upstream chart — the DISABLE_* env
+# vars below are the actual toggles; the old opensearch_security block
+# was dead config.
 extraEnvs:
   - name: DISABLE_SECURITY_DASHBOARDS_PLUGIN
-    value: "true"
+    value: "false"
   - name: DISABLE_SECURITY_PLUGIN
-    value: "true"
+    value: "false"
 
 ingress:
   enabled: true

@@ -1,5 +1,6 @@
 import assert from 'node:assert';
 import path from 'node:path';
+import os from 'node:os';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { load as yamlLoad } from 'js-yaml';
@@ -51,9 +52,15 @@ async function runTests() {
   assert.strictEqual(valuesData.images.manager, 'wazuh/wazuh-manager:4.14.7');
   assert.strictEqual(valuesData.images.dashboard, 'wazuh/wazuh-dashboard:4.14.7');
   assert.strictEqual(valuesData.credentials.indexerUsername, 'admin');
-  assert.strictEqual(valuesData.credentials.indexerPassword, 'SecretPassword');
-  assert.strictEqual(valuesData.credentials.dashboardPassword, 'kibanaserver');
+  // R06: no demo passwords ship anywhere — all three are empty and the
+  // templates fail loudly (Helm `required`) when they stay empty.
+  assert.strictEqual(valuesData.credentials.indexerPassword, '');
+  assert.strictEqual(valuesData.credentials.dashboardPassword, '');
+  assert.strictEqual(valuesData.credentials.apiPassword, '');
   assert.strictEqual(valuesData.credentials.apiUsername, 'wazuh-wui');
+  const chartValuesRaw = await fs.readFile(path.join(chartDir, 'values.yaml'), 'utf8');
+  assert.ok(!chartValuesRaw.includes('SecretPassword'), 'Chart values must not contain the demo password');
+  assert.ok(!chartValuesRaw.includes('MyS3cr37'), 'Chart values must not contain the demo API password');
   assert.strictEqual(valuesData.indexer.javaOpts, '-Xms512m -Xmx512m');
   assert.strictEqual(valuesData.ingress.hosts[0].host, 'wazuh.vigilante.local');
 
@@ -78,7 +85,8 @@ async function runTests() {
   const usersYml = await fs.readFile(path.join(chartDir, 'files', 'internal_users.yml'), 'utf8');
   assert.ok(usersYml.includes('admin:'));
   assert.ok(usersYml.includes('kibanaserver:'));
-  console.log('✔ Test 3 passed: Verified Wazuh Helm chart files, single-node defaults, and lab credentials.');
+  assert.ok(!usersYml.includes('SecretPassword'), 'internal_users.yml must not publish the demo password');
+  console.log('✔ Test 3 passed: Verified Wazuh Helm chart files, single-node defaults, and empty (operator-supplied) credentials.');
 
   const hosts = getDomainHosts({ domain: 'vigilante.local' });
   assert.ok(hosts.includes('wazuh.vigilante.local'));
@@ -117,8 +125,10 @@ async function runTests() {
   const renderedContent = await fs.readFile(renderedPath, 'utf8');
   assert.ok(renderedContent.includes('wazuh.vigilante.test'));
   assert.ok(renderedContent.includes('test-tls'));
-  assert.ok(renderedContent.includes('SecretPassword'));
-  console.log('✔ Test 6 passed: resolveChartValuesArgs templated wazuh ingress host and TLS secret.');
+  // R06: the rendered module values carry no demo passwords.
+  assert.ok(!renderedContent.includes('SecretPassword'), 'Rendered values must not contain the demo password');
+  assert.ok(!renderedContent.includes('MyS3cr37'), 'Rendered values must not contain the demo API password');
+  console.log('✔ Test 6 passed: resolveChartValuesArgs templated wazuh ingress host and TLS secret (no demo credentials).');
 
   const offline = await module.status({ domain: 'vigilante.local', clusterName: 'missing-cluster', namespace: 'wazuh' });
   assert.strictEqual(offline.id, 'wazuh');
@@ -130,6 +140,27 @@ async function runTests() {
   assert.strictEqual(cfg.modules?.wazuh?.enabled, false);
   assert.strictEqual(cfg.modules?.wazuh?.version, '4.14.7');
   console.log('✔ Test 8 passed: default config keeps the Wazuh module disabled.');
+
+  // Test 9: R06 — the API password is generated once, persisted 0600,
+  // and reused on reinstall (never printed).
+  const { resolveWazuhApiPassword, getWazuhApiPasswordFile, WAZUH_CHART_VERSION } = await import('../src/modules/wazuh/index.js');
+  assert.strictEqual(WAZUH_CHART_VERSION, '1.0.0');
+  const tempXdg = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-test-wazuh-pw-'));
+  const oldXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = tempXdg;
+  try {
+    const pw1 = await resolveWazuhApiPassword();
+    assert.ok(/^[A-Za-z0-9_-]{32}$/.test(pw1), `API password must be 32 base64url chars, got: ${pw1}`);
+    const pwFile = getWazuhApiPasswordFile();
+    const stat = await fs.stat(pwFile);
+    assert.strictEqual(stat.mode & 0o777, 0o600, `API password file must be 0600, got ${(stat.mode & 0o777).toString(8)}`);
+    const pw2 = await resolveWazuhApiPassword();
+    assert.strictEqual(pw2, pw1, 'Second resolve must return the persisted password');
+  } finally {
+    if (oldXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldXdg;
+    await fs.rm(tempXdg, { recursive: true, force: true });
+  }
+  console.log('✔ Test 9 passed: API password generated once, persisted 0600, and reused.');
 
   console.log('\n🎉 All Wazuh XDR/SIEM Module tests passed successfully!\n');
 }

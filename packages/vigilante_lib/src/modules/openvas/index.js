@@ -11,6 +11,10 @@ import { resolveChartValuesArgs } from '../../engine/helm.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// R44: pin the vendored chart version (Chart.yaml version: 1.0.0 —
+// differs from the module version 24.10.0, which tracks the scanner).
+export const OPENVAS_CHART_VERSION = '1.0.0';
+
 export class OpenVASModule extends BaseModule {
   constructor() {
     super({
@@ -80,6 +84,7 @@ export class OpenVASModule extends BaseModule {
 
     const helmArgs = [
       'upgrade', '--install', releaseName, openvasChartPath,
+      '--version', OPENVAS_CHART_VERSION,
       '--namespace', targetNamespace,
       '--timeout', options?.timeout || '10m',
       ...openvasValuesArgs

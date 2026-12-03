@@ -11,6 +11,11 @@ import { resolveChartValuesArgs } from '../../engine/helm.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// R44: pin the vendored chart version (Chart.yaml version: 1.2.0 —
+// tracks upstream Vigil 1.2.0; differs from the module version 1.0.0,
+// which is the vigilante wrapper's own version).
+export const VIGIL_CHART_VERSION = '1.2.0';
+
 export class VigilSOCModule extends BaseModule {
   constructor() {
     super({
@@ -79,6 +84,7 @@ export class VigilSOCModule extends BaseModule {
 
     const vigilArgs = [
       'upgrade', '--install', releaseName, vigilChartPath,
+      '--version', VIGIL_CHART_VERSION,
       '--namespace', targetNamespace,
       '--timeout', options?.timeout || '10m',
       ...vigilValuesArgs
