@@ -4,7 +4,7 @@ import { loadConfig } from 'vigilante_lib/engine/config.js';
 import { ensureNamespace } from 'vigilante_lib/engine/k8s.js';
 import { setupCertificates } from 'vigilante_lib/engine/certs.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { errorMessage, publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -56,7 +56,7 @@ export async function GET(request: Request) {
       modules: modulesStatus
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err), modules: [] }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err), modules: [] }, { status: 500 });
   }
 }
 
@@ -109,6 +109,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ success: false, error: 'Unknown action' }, { status: 400 });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

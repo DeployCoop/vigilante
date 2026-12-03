@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { buildCompositeAttackGraph, calculateBlastRadius, findShortestAttackPath } from 'vigilante_lib/engine/attackgraph.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -25,6 +25,6 @@ export async function GET(req: NextRequest) {
       shortestPath
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

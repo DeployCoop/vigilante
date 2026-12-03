@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { generateKspmScorecard } from 'vigilante_lib/engine/kspm.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -19,7 +19,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: errorMessage(err)
+        error: publicErrorMessage(err)
       },
       { status: 500 }
     );

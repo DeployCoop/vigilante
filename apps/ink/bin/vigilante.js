@@ -526,9 +526,14 @@ if (command === 'mcp') {
   Promise.all([
     import('../src/engine/remediation.js'),
     import('../src/engine/audit.js'),
-    import('node:fs/promises')
-  ]).then(async ([remed, auditMod, fs]) => {
+    import('node:fs/promises'),
+    import('node:path')
+  ]).then(async ([remed, auditMod, fs, path]) => {
     const targetPath = cli.input[1] || '.';
+    // R56: the audit target is the containment boundary for --apply
+    // patches — without it, applyPatchToFile defaults to the working
+    // directory and fails closed on any target outside it.
+    const auditBaseDir = path.resolve(targetPath);
     console.log(`\n🛠️  SELF-HEALING AUTO-REMEDIATOR ("AUTO-PATCH ENGINE")`);
     console.log('='.repeat(70));
     console.log(`Auditing and patching target: ${targetPath}`);
@@ -552,7 +557,7 @@ if (command === 'mcp') {
         if (patchRes.modified) {
           console.log(`[PATCH] ${f.file} (${f.ruleId}): ${patchRes.description}`);
           if (cli.flags.apply) {
-            await remed.applyPatchToFile(f.file, patchRes.patchedContent, { backup: true });
+            await remed.applyPatchToFile(f.file, patchRes.patchedContent, { backup: true, baseDir: auditBaseDir });
             console.log(`  ✔ Applied patch to ${f.file} (with backup).`);
             patchedCount++;
           } else {
@@ -774,7 +779,9 @@ if (command === 'mcp') {
         { nodeId: node.nodeId, publicKey: node.publicKey }
       );
       const res = fed.broadcastThreatIndicator(envelope, node.peers.length > 0 ? node.peers : ['cluster-peer-alpha']);
-      console.log(`✔ Broadcast ${res.broadcastId} dispatched to ${res.sentTo} peer clusters for indicator: ${indicator}`);
+      // R85: broadcast is local-only — nothing is sent. Report the honest
+      // status instead of claiming a dispatch to peer clusters.
+      console.log(`✔ Broadcast ${res.broadcastId} recorded locally only — ${res.delivered.length} peer(s) NOT sent (no peer transport) for indicator: ${indicator}`);
     } else {
       console.log(`Unknown mesh subcommand: '${sub}'. Supported: status, broadcast`);
     }
@@ -1310,7 +1317,8 @@ Usage:
       syncOpenCtiIndicators,
       readOpenCtiIndicatorCache,
       createOpenCtiIndicator,
-      pushStixBundleToOpenCti
+      pushStixBundleToOpenCti,
+      OPENCTI_MAX_PUSH_BUNDLE_BYTES
     } = opencti;
     const sub = cli.input[1] || 'status';
     const cfg = resolveOpenCtiConfig({ url: cli.flags.openctiUrl || undefined });
@@ -1377,7 +1385,14 @@ Usage:
           process.exit(1);
         }
         requireToken();
-        const { readFile } = await import('node:fs/promises');
+        const { readFile, stat } = await import('node:fs/promises');
+        // Size-check before reading: a multi-hundred-MB file must not be
+        // pulled into memory only to be rejected by the engine (R35).
+        const bundleStat = await stat(bundleFile);
+        if (bundleStat.size > OPENCTI_MAX_PUSH_BUNDLE_BYTES) {
+          console.error(`STIX bundle file exceeds the ${OPENCTI_MAX_PUSH_BUNDLE_BYTES}-byte push limit (${bundleStat.size} bytes)`);
+          process.exit(1);
+        }
         const bundle = JSON.parse(await readFile(bundleFile, 'utf8'));
         const result = await pushStixBundleToOpenCti(bundle, { url: cfg.url, token: cfg.token });
         console.log(`\n🛰️  OPENCTI PUSH: ${result.pushed.indicators} indicator(s), ${result.pushed.observables} observable(s) pushed`);

@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { FalcoModule } from 'vigilante_lib/modules/falco/index.js';
 import { loadConfig } from 'vigilante_lib/engine/config.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,7 +30,7 @@ export async function GET(req: Request) {
   } catch (err: unknown) {
     return NextResponse.json({
       success: false,
-      error: errorMessage(err)
+      error: publicErrorMessage(err)
     }, { status: 500 });
   }
 }
