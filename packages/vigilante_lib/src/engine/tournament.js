@@ -75,6 +75,19 @@ export function generateTeamDynamicFlag({
 }
 
 /**
+ * Constant-time flag comparison. A plain `===` leaks the correct flag
+ * length and prefix through timing; submitted flags are secrets, so they
+ * are compared the same way hill proof tokens already are (claimHill):
+ * equal-length buffers through crypto.timingSafeEqual, false otherwise.
+ */
+export function flagsEqual(submitted, expected) {
+  const provided = Buffer.from(String(submitted || ''), 'utf8');
+  const wanted = Buffer.from(String(expected || ''), 'utf8');
+  return provided.length === wanted.length && wanted.length > 0 &&
+    crypto.timingSafeEqual(provided, wanted);
+}
+
+/**
  * Core Tournament Engine class managing Jeopardy, Attack-Defense, and King of the Hill
  */
 export class TournamentEngine {
@@ -390,7 +403,7 @@ export class TournamentEngine {
           challengeId,
           secretKey: this.secretKey
         });
-        if (cleanFlag === otherFlag) {
+        if (flagsEqual(cleanFlag, otherFlag)) {
           const alert = {
             id: 'alt_' + Date.now(),
             type: 'COLLUSION_DETECTED',
@@ -418,12 +431,15 @@ export class TournamentEngine {
     // Only the expected flag counts. For dynamic-flag challenges the static
     // defaultFlag must NOT also be accepted: it is a shared, guessable value
     // (default `VIGILANTE{<id>_solve}`) that would bypass per-team flags.
-    const isCorrect = cleanFlag === expectedFlag;
+    const isCorrect = flagsEqual(cleanFlag, expectedFlag);
 
+    // The submission record keeps correctness only — never the submitted
+    // flag value. Retaining plaintext flags (right or wrong) in memory
+    // turns the submissions array into a flag store for anyone who can
+    // dump engine state.
     const submissionRecord = {
       teamId,
       challengeId,
-      flag: cleanFlag,
       isCorrect,
       timestamp: now
     };
@@ -527,7 +543,10 @@ export class TournamentEngine {
       let teamTickSla = 0;
 
       for (const service of this.adState.services) {
-        const teamSlaPass = slaResults[`${teamId}_${service.id}`] ?? true;
+        // A missing SLA result means the check never ran: it must NOT
+        // award points. Defaulting to true paid 5 SLA + 10 defense
+        // points per service per tick for a check that never happened.
+        const teamSlaPass = slaResults[`${teamId}_${service.id}`] ?? false;
 
         if (teamSlaPass) {
           teamTickSla += slaAwardPerService;
@@ -908,8 +927,19 @@ export class TournamentEngine {
       startTime: this.startTime,
       freezeTime: this.freezeTime,
       endTime: this.endTime,
-      teams: Array.from(this.teams.values()),
-      challenges: Array.from(this.challenges.values()),
+      // Team tokens and challenge default flags are stripped before the
+      // state can be persisted: they are live credentials/answers, and
+      // the state file is world-readable by default. This follows the
+      // KotH proof-token pattern — hillProofTokens live outside the
+      // exported state for exactly this reason.
+      teams: Array.from(this.teams.values(), (t) => {
+        const { token, ...rest } = t;
+        return rest;
+      }),
+      challenges: Array.from(this.challenges.values(), (c) => {
+        const { defaultFlag, ...rest } = c;
+        return rest;
+      }),
       solves: this.solves,
       announcements: this.announcements,
       alerts: this.alerts,

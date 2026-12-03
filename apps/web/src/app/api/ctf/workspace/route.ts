@@ -7,12 +7,15 @@ import {
 import { CHALLENGE_TEMPLATES } from 'vigilante_lib/engine/kctf.js';
 import { resolvePathInside } from 'vigilante_lib/engine/config.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  const denied = await authorizeRequest(req, 'ctf:read');
+  // All three actions (init/writeup/seal) write into the web checkout:
+  // they are management actions, not reads. Viewers must not be able
+  // to write workspace files.
+  const denied = await authorizeRequest(req, 'ctf:manage');
   if (denied) return denied;
 
   try {
@@ -158,6 +161,6 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

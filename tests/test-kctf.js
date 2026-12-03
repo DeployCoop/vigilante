@@ -99,6 +99,7 @@ const {
   CHALLENGE_TEMPLATES,
   generateDynamicFlag,
   generateChallengeManifest,
+  listActiveChallenges,
   testChallengeConnection
 } = await import('../src/engine/kctf.js');
 
@@ -158,5 +159,21 @@ const { createVigilanteMcpServer } = await import('../src/mcp/server.js');
 const mcpServer = createVigilanteMcpServer();
 assert.ok(mcpServer, 'MCP server must initialize cleanly with kCTF tools');
 console.log('✔ Test 12 passed: MCP Server initializes with kCTF tools and resources available.');
+
+// Test 13: R13 — TCP challenge banners must not echo the flag on connect,
+// and listing challenges must not return flags (the flag belongs only in
+// the applied cluster manifest).
+for (const t of CHALLENGE_TEMPLATES) {
+  const argsText = JSON.stringify(t.containerConfig?.args || []);
+  assert.ok(!argsText.includes('VIGILANTE{'), `Template ${t.id} banner must not echo a flag`);
+  assert.ok(!argsText.includes('FLAG:'), `Template ${t.id} banner must not echo a flag`);
+}
+const listed = await listActiveChallenges({ namespace: 'kctf' });
+assert.ok(Array.isArray(listed) && listed.length > 0, 'listActiveChallenges must return entries (template fallback without a cluster)');
+for (const entry of listed) {
+  assert.ok(!('flag' in entry), `Listed challenge ${entry.name} must not carry a flag`);
+}
+assert.ok(!JSON.stringify(listed).includes('VIGILANTE{'), 'Listed challenges must not leak any flag value');
+console.log('✔ Test 13 passed: Challenge banners and listings carry no flags.');
 
 console.log('\n🎉 All kCTF Capture The Flag Platform Module (kctf) tests passed successfully!\n');

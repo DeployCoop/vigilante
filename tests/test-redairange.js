@@ -232,7 +232,7 @@ async function runTests() {
 
     const bridgeTool = JSON.parse((await client.callTool({
       name: 'bridge_redairange_to_ctf',
-      arguments: { scenarioId: 'gen-ai-target', teamId: 'mcp-team', mock: true }
+      arguments: { scenarioId: 'gen-ai-target', teamId: 'mcp-team', mock: true, confirm: true }
     })).content[0].text);
     assert.strictEqual(bridgeTool.challengeId, 'ai-gen-ai-target');
     assert.strictEqual(bridgeTool.synthetic, true);

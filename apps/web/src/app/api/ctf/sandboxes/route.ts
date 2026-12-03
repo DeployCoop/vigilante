@@ -8,7 +8,7 @@ import {
   reapExpiredSandboxes
 } from 'vigilante_lib/engine/kctf.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,7 +26,7 @@ export async function GET(req: NextRequest) {
       sandboxes
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }
 
@@ -70,7 +70,7 @@ export async function POST(req: NextRequest) {
       sandbox: redactSandboxRecord(sbx)
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }
 
@@ -98,7 +98,7 @@ export async function PATCH(req: NextRequest) {
 
     return NextResponse.json({ success: false, error: `Unknown action '${action}'` }, { status: 400 });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }
 
@@ -118,6 +118,6 @@ export async function DELETE(req: NextRequest) {
     const res = await terminateSandbox({ sandboxId, mock });
     return NextResponse.json(res);
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

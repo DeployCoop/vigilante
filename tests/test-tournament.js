@@ -199,4 +199,65 @@ console.log('✔ Test 13 passed: Time-series score curve SVG rendered and 2D sol
   console.log('✔ Test 15 passed: submissions/solves/tickHistory capped at 5000/5000/500.');
 }
 
+// Test 16: R49 — a missing SLA result awards nothing (fail-closed, not
+// fail-open), submitted flags are never retained, and flag comparison is
+// constant-time (an equal-length wrong flag must still fail).
+{
+  const eng2 = new TournamentEngine({
+    id: 'cup-2026-r49',
+    title: 'R49 probe',
+    initialPoints: 500,
+    minimumPoints: 100,
+    decaySolves: 20
+  });
+  const tA = eng2.registerTeam({ name: 'Alpha' });
+  eng2.registerTeam({ name: 'Beta' });
+  eng2.addChallenge({ id: 'web-sqli', name: 'SQLi', category: 'web', port: 8082, isDynamicFlag: true });
+  eng2.start({ durationHours: 2, freezeHoursBeforeEnd: 0.5 });
+  eng2.adState.services.push({ id: 'web-svc', name: 'Web', port: 8080 });
+
+  const scoreBefore = tA.score;
+  eng2.runAttackDefenseTick({ slaResults: {} });
+  assert.strictEqual(tA.adSlaScore, 0, 'Missing SLA result must award no SLA points');
+  assert.strictEqual(tA.adDefenseScore, 0, 'Missing SLA result must award no defense points');
+  assert.strictEqual(tA.score, scoreBefore, 'Missing SLA result must not change the score');
+  eng2.runAttackDefenseTick({ slaResults: { [`${tA.id}_web-svc`]: true } });
+  assert.strictEqual(tA.adSlaScore, 5, 'Explicit SLA pass awards 5 SLA points');
+  assert.strictEqual(tA.adDefenseScore, 10, 'Explicit SLA pass awards 10 defense points');
+
+  const realFlag = generateTeamDynamicFlag({ teamId: tA.id, challengeId: 'web-sqli', secretKey: eng2.secretKey });
+  const mid = Math.floor(realFlag.length / 2);
+  const wrongSameLen = realFlag.slice(0, mid) + (realFlag[mid] === 'a' ? 'b' : 'a') + realFlag.slice(mid + 1);
+  assert.strictEqual(wrongSameLen.length, realFlag.length, 'Test precondition: wrong flag must be the same length');
+  const wrongRes = eng2.submitFlag({ teamId: tA.id, challengeId: 'web-sqli', flag: wrongSameLen });
+  assert.strictEqual(wrongRes.success, false);
+  assert.ok(wrongRes.reason.includes('Incorrect flag'), `Equal-length wrong flag must be rejected, got: ${wrongRes.reason}`);
+  const recordedWrong = eng2.submissions[eng2.submissions.length - 1];
+  assert.strictEqual(recordedWrong.isCorrect, false);
+  assert.ok(!('flag' in recordedWrong), 'Submission records must not retain the submitted flag value');
+  const goodRes = eng2.submitFlag({ teamId: tA.id, challengeId: 'web-sqli', flag: realFlag });
+  assert.strictEqual(goodRes.success, true, 'Correct flag must still solve');
+  const recordedGood = eng2.submissions[eng2.submissions.length - 1];
+  assert.strictEqual(recordedGood.isCorrect, true);
+  assert.ok(!('flag' in recordedGood), 'Submission records must not retain even a correct flag value');
+  console.log('✔ Test 16 passed: Missing SLA awards nothing; flags are compared constant-time and never retained.');
+}
+
+// Test 17: R29 — exportState strips live credentials: team tokens and
+// challenge default flags must never reach the persisted state file.
+{
+  const state = engine.exportState();
+  const dumped = JSON.stringify(state);
+  assert.ok(!dumped.includes(team1.token), 'exportState must not contain team tokens');
+  for (const c of engine.challenges.values()) {
+    assert.ok(c.defaultFlag, `Test precondition: challenge ${c.id} carries a defaultFlag`);
+    assert.ok(!dumped.includes(c.defaultFlag), `exportState must not contain defaultFlag for ${c.id}`);
+  }
+  // Stripping is export-only: the live engine still holds its tokens
+  // and flags (getTeam by token and flag verification keep working).
+  assert.ok(team1.token && team1.token.startsWith('tk_'), 'Live engine must keep the team token in memory');
+  assert.ok(engine.challenges.get('web-sqli').defaultFlag, 'Live engine must keep the defaultFlag in memory');
+  console.log('✔ Test 17 passed: exportState strips team tokens and challenge default flags.');
+}
+
 console.log('\n🎉 All Multi-Mode Tournament Engine tests passed successfully!\n');

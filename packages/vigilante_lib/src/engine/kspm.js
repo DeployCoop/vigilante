@@ -267,6 +267,38 @@ export async function generateKspmScorecard(options = {}) {
     // fallback
   }
 
+  // No live data at all: neither live pods nor a saved kube-bench audit.
+  // Report that honestly instead of fabricating a score from sample
+  // workloads and hardcoded CIS counts (38/4/2). A scorecard built on
+  // invented inputs is worse than no scorecard — it presents fiction
+  // as a measured posture. Callers must check grade === 'UNKNOWN'
+  // (and livePods/cisFromAudit) before displaying a score.
+  if (!livePods && !cisFromAudit) {
+    return {
+      generatedAt: new Date().toISOString(),
+      overallScore: null,
+      postureScore: null,
+      grade: 'UNKNOWN',
+      postureTier: 'UNKNOWN',
+      workloadCount: 0,
+      findings: [],
+      topViolations: [],
+      pssScore: null,
+      livePods: false,
+      cisFromAudit: false,
+      summary: {
+        pss: { privileged: 0, baseline: 0, restricted: 0 },
+        cis: { pass: 0, fail: 0, warn: 0, score: null }
+      },
+      recommendations: [
+        'No live cluster data available: connect a cluster or run a kube-bench audit before trusting a posture score.',
+        'Enforce Kubernetes Pod Security Standards (PSS) at Restricted level for non-system workloads.',
+        'Mount all container root filesystems as read-only (readOnlyRootFilesystem: true).',
+        'Drop ALL default Linux capabilities and forbid allowPrivilegeEscalation in securityContext.'
+      ]
+    };
+  }
+
   const cisTotal = Math.max(1, cisPass + cisFail + cisWarn);
   const cisScore = Math.round((cisPass / cisTotal) * 100);
 
@@ -327,14 +359,14 @@ export function generateKspmReport(scorecard) {
   return `# 🛡️ KUBERNETES SECURITY POSTURE MANAGEMENT (KSPM) REPORT
 
 **Generated At**: ${scorecard.generatedAt || new Date().toISOString()}
-**Overall Posture Grade**: **[${grade}]** (${overallScore}/100)
+**Overall Posture Grade**: **[${grade}]** (${overallScore ?? '—'}/100)
 **Workloads Assessed**: ${workloadCount}
 
 ---
 
 ## 1. Executive Summary & Posture Grade
 - **Cluster Posture Grade**: **[${grade}]**
-- **Composite Posture Score**: **${overallScore}/100**
+- **Composite Posture Score**: **${overallScore ?? '—'}/100**
 - **CIS Kubernetes Benchmarks**: ${cis.pass || 0} Passed / ${cis.fail || 0} Failed (${cis.score || 0}% Compliance)
 - **Workload Status**: ${workloadCount} workloads continuously evaluated against Pod Security Standards.
 

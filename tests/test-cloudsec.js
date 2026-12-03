@@ -1,3 +1,4 @@
+import assert from 'node:assert';
 import {
   auditWorkloadIdentity,
   auditCloudStorageExposure,
@@ -89,7 +90,31 @@ async function runTests() {
   }
   console.log('✔ Test 4 passed: Executive Markdown cloud security report generated.');
 
-  console.log('🎉 ALL 4 CLOUD SECURITY TESTS PASSED SUCCESSFULLY!\n');
+  // Test 5: R42 — encryption is fail-closed. Only an explicit, recognized
+  // signal counts as encrypted; empty/unknown configs must flag
+  // STORAGE_UNENCRYPTED instead of being silently cleared.
+  const encBuckets = [
+    { bucketName: 'empty-obj', provider: 'AWS', encryption: {} },
+    { bucketName: 'none-str', provider: 'AWS', encryption: 'none' },
+    { bucketName: 'disabled-str', provider: 'AWS', encryption: 'disabled' },
+    { bucketName: 'unknown-str', provider: 'AWS', encryption: 'rot13' },
+    { bucketName: 'disabled-obj', provider: 'AWS', encryption: { enabled: false } },
+    { bucketName: 'aes256-str', provider: 'AWS', encryption: 'AES256' },
+    { bucketName: 'enabled-obj', provider: 'AWS', encryption: { enabled: true } },
+    { bucketName: 'kms-obj', provider: 'AWS', encryption: { sseAlgorithm: 'aws:kms', kmsKeyId: 'arn:aws:kms:us-east-1:123:key/abc' } },
+    { bucketName: 'sse-field', provider: 'AWS', sse: 'AES256' }
+  ];
+  const encFindings = auditCloudStorageExposure(encBuckets);
+  const unencrypted = encFindings.filter(f => f.type === 'STORAGE_UNENCRYPTED').map(f => f.resourceName).sort();
+  assert.deepStrictEqual(
+    unencrypted,
+    ['disabled-obj', 'disabled-str', 'empty-obj', 'none-str', 'unknown-str'],
+    `Empty/unknown encryption configs must flag STORAGE_UNENCRYPTED, got: ${unencrypted.join(', ')}`
+  );
+  assert.strictEqual(encFindings.length, 5, `Only the 5 unencrypted buckets must flag, got ${encFindings.length} findings`);
+  console.log('✔ Test 5 passed: Encryption check is fail-closed (empty/unknown configs flagged, recognized signals clear).');
+
+  console.log('🎉 ALL 5 CLOUD SECURITY TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

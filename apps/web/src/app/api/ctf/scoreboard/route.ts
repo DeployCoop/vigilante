@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { authorizeRequest } from '@/lib/authz';
 import { getTournamentEngine } from '@/lib/ctf-tournament-server';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -34,6 +34,6 @@ export async function GET(req: Request) {
       svgChart
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }
