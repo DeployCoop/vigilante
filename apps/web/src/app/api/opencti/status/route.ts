@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { checkOpenCtiConnection, readOpenCtiIndicatorCache } from 'vigilante_lib/engine/opencti.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,6 +20,6 @@ export async function GET(req: Request) {
         : null
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

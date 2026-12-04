@@ -43,6 +43,7 @@ import { exportStarterValues, listChartValues } from '../engine/helm.js';
 import { ensureVigilanteConfig, getVigilanteConfigFile, getVigilanteValuesDir, loadConfig } from '../engine/config.js';
 import { deleteInstance, recordNamespaceDeployment, saveInstanceMetadata } from '../engine/instances.js';
 import { globalModuleRegistry } from '../modules/registry.js';
+import { getOpenSearchAdminPasswordFile } from '../modules/opensearch/index.js';
 
 const AppContent = ({
   command = 'up',
@@ -139,6 +140,23 @@ const AppContent = ({
     }
 
     if (isPaletteOpen) {
+      return;
+    }
+
+    // Teardown confirmation (R27): while CONFIRM_DOWN is shown, only an
+    // explicit 'y' destroys the cluster; Escape/n/q cancels back to the
+    // previous view, and every other key is ignored.
+    if (viewState === 'CONFIRM_DOWN') {
+      if (input === 'y' || input === 'Y') {
+        logger.info('UI:ACTION', 'User confirmed [y] -> Executing DOWN workflow');
+        executeDownWorkflow();
+        return;
+      }
+      if (key.escape || input === 'n' || input === 'N' || input === 'q' || input === 'Q') {
+        logger.info('UI:ACTION', 'User cancelled cluster teardown');
+        setViewState(previousViewState || 'DASHBOARD');
+        return;
+      }
       return;
     }
 
@@ -588,9 +606,26 @@ const AppContent = ({
   };
 
   // -------------------------------------------------------------
-  // Command: DOWN
+  // Command: DOWN (confirmation-gated)
   // -------------------------------------------------------------
-  const runDownWorkflow = async () => {
+  // R27: a single stray 'd' keypress used to destroy the cluster with no
+  // confirmation. runDownWorkflow is the single choke point for every
+  // teardown entry (the 'd' key, Command Palette DOWN, NavHub DOWN, and
+  // the interactive `vigilante down` bootstrap), so the confirm gate lives
+  // here. Scripted/non-interactive use skips the gate and proceeds
+  // directly — otherwise it would hang waiting for a keypress that never
+  // comes. The actual teardown body is executeDownWorkflow below.
+  const runDownWorkflow = () => {
+    if (nonInteractive) {
+      executeDownWorkflow();
+      return;
+    }
+    logger.info('WORKFLOW:DOWN', `Teardown of cluster '${clusterName}' requires confirmation`);
+    setPreviousViewState(viewState);
+    setViewState('CONFIRM_DOWN');
+  };
+
+  const executeDownWorkflow = async () => {
     logger.info('WORKFLOW:DOWN', `Starting DOWN teardown workflow for cluster '${clusterName}'`);
     setActiveWorkflow('down');
     setViewState('RUNNING');
@@ -1869,6 +1904,30 @@ const AppContent = ({
         })
       : null,
 
+    // State: Teardown confirmation (R27) — shown instead of destroying
+    // the cluster on a single 'd' keypress.
+    viewState === 'CONFIRM_DOWN'
+      ? React.createElement(
+          Box,
+          { flexDirection: 'column', marginTop: 1, padding: 1, borderStyle: 'round', borderColor: 'red' },
+          React.createElement(
+            Text,
+            { bold: true, color: 'red' },
+            `⚠ DESTROY CLUSTER '${clusterName}' (${clusterProvider.toUpperCase()})?`
+          ),
+          React.createElement(
+            Text,
+            { color: 'yellow' },
+            'This deletes the cluster, removes the /etc/hosts domain mappings, and removes local instance state.'
+          ),
+          React.createElement(
+            Text,
+            { bold: true },
+            'Press [y] to destroy the cluster — [Esc / n / q] to cancel.'
+          )
+        )
+      : null,
+
     // State 7: Success View
     viewState === 'SUCCESS'
       ? React.createElement(
@@ -1896,7 +1955,7 @@ const AppContent = ({
             React.createElement(
               Text,
               { color: 'yellow', marginLeft: 2 },
-              '🔑 Login Credentials: admin / Admin123456! (or admin / admin)'
+              `🔑 Login Credentials: admin / (generated — see ${getOpenSearchAdminPasswordFile()})`
             ),
             React.createElement(
               Box,

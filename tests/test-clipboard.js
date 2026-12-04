@@ -1,5 +1,5 @@
 import { copyToClipboard } from '../src/utils/clipboard.js';
-import { stripAnsi } from '../src/ui/ClipboardManager.js';
+import { stripAnsi, redactSecrets } from '../src/ui/ClipboardManager.js';
 import { execa } from 'execa';
 
 async function runTests() {
@@ -29,6 +29,31 @@ async function runTests() {
   } catch (err) {
     console.log('ℹ wl-paste check skipped or failed:', err.message);
   }
+
+  // Test 4: redactSecrets (R62) — the toast echo must never display a
+  // secret, while non-secret text passes through unchanged.
+  const secretCases = [
+    ['password=hunter2', 'password=[REDACTED]'],
+    ['api_key=sk-live-abcdef', 'api_key=[REDACTED]'],
+    ['AKIAIOSFODNN7EXAMPLE', '[REDACTED AWS KEY]'],
+    ['ghp_abcdefghij1234567890', '[REDACTED TOKEN]'],
+    ['Bearer abcdef123456', 'Bearer [REDACTED]'],
+    ['-----BEGIN RSA PRIVATE KEY-----\nMIIEow==\n-----END RSA PRIVATE KEY-----', '[REDACTED PRIVATE KEY]']
+  ];
+  for (const [input, expected] of secretCases) {
+    const redacted = redactSecrets(input);
+    if (!redacted.includes(expected)) {
+      throw new Error(`redactSecrets failed for ${JSON.stringify(input)}: got ${JSON.stringify(redacted)}, expected to include ${JSON.stringify(expected)}`);
+    }
+    if (redacted.includes('hunter2') || redacted.includes('sk-live-abcdef') || redacted.includes('AKIAIOSFODNN7EXAMPLE') || redacted.includes('ghp_abcdefghij') || redacted.includes('MIIEow')) {
+      throw new Error(`redactSecrets leaked the secret value for ${JSON.stringify(input)}: ${JSON.stringify(redacted)}`);
+    }
+  }
+  const plain = redactSecrets('Cluster: axonwall-k3s, pods: 12 running');
+  if (plain !== 'Cluster: axonwall-k3s, pods: 12 running') {
+    throw new Error(`redactSecrets must leave non-secret text unchanged, got ${JSON.stringify(plain)}`);
+  }
+  console.log('✔ Test 4 passed: redactSecrets redacts passwords, API keys, AWS keys, GitHub tokens, Bearer tokens, and PEM keys in toast text.');
 
   console.log('🎉 All Clipboard tests completed successfully!');
 }

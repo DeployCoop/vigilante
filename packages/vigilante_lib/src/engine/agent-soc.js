@@ -154,10 +154,12 @@ export async function runAgentSocInvestigation(targetOrOptions, options = {}) {
         namespace,
         reason: `Autonomous SOAR Containment: High risk score (${verdict.score}/100) - ${triggerAlert.title || 'Compromise'}`
       });
-      reasoningTrace[4].observation = `Applied isolation NetworkPolicy: ${containment.policyName} (ID: ${containment.containmentId})`;
+      reasoningTrace[4].observation = containment.appliedToCluster
+        ? `Applied isolation NetworkPolicy: ${containment.policyName} (ID: ${containment.containmentId})`
+        : `Staged isolation NetworkPolicy (not applied): ${containment.policyName} (ID: ${containment.containmentId})`;
     } catch (soarErr) {
       containment = await blockIp({ ip: target, reason: 'Automated Agent Containment' });
-      reasoningTrace[4].observation = `Applied firewall IP block: ${target} (ID: ${containment.containmentId})`;
+      reasoningTrace[4].observation = `Staged firewall IP block (not executed): ${target} (ID: ${containment.containmentId})`;
     }
   }
 

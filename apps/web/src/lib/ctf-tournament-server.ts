@@ -126,7 +126,12 @@ export async function persistTournamentState(engine: TournamentEngine): Promise<
     await fs.mkdir(path.dirname(file), { recursive: true });
     const tmp = `${file}.tmp`;
     const state = engine.exportState();
-    await fs.writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
+    // The state file holds team/challenge data and must not be
+    // world-readable: write the temp file at 0600 and chmod it before
+    // the rename (writeFile's mode only applies at creation, and the
+    // tmp file may already exist from an earlier run).
+    await fs.writeFile(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+    await fs.chmod(tmp, 0o600);
     await fs.rename(tmp, file);
   } catch (err: unknown) {
     console.warn('[tournament] Could not persist state:', errorMessage(err));

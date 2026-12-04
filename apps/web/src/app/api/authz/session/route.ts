@@ -5,7 +5,7 @@ import {
   createSession,
   revokeSession,
   syncLdapPrincipal,
-  SESSION_TTL_MS
+  ensureBootstrapOwnerPrincipal
 } from 'vigilante_lib/engine/authz.js';
 import {
   resolveVigilanteLdapConfig,
@@ -16,19 +16,58 @@ import {
   extractSessionId,
   recordAuthEvent,
   resolveAuthzContext,
-  BOOTSTRAP_OWNER_PRINCIPAL
+  sessionCookieOptions,
+  timingSafeEqual
 } from '@/lib/authz';
 import { apiError } from '@/lib/route-error';
 
 export const dynamic = 'force-dynamic';
 
-const SESSION_COOKIE_OPTIONS = {
-  httpOnly: true,
-  sameSite: 'strict' as const,
-  path: '/',
-  secure: false,
-  maxAge: Math.floor(SESSION_TTL_MS / 1000)
-};
+/**
+ * Login rate limit (R24). In-memory, per client IP, failed attempts only.
+ * Best-effort: per process, resets on restart. Successful logins clear the
+ * counter; the check runs before any credential work, so a flood cannot burn
+ * CPU on scrypt even with many principals in the store. Already-authenticated
+ * callers (valid session/token) bypass it — they have already proved identity.
+ */
+const LOGIN_RATE_LIMIT_MAX = 10;
+const LOGIN_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function loginClientId(req: Request): string {
+  const forwarded = req.headers.get('x-forwarded-for');
+  if (forwarded) {
+    const first = forwarded.split(',')[0]?.trim();
+    if (first) return `ip:${first}`;
+  }
+  return 'ip:direct';
+}
+
+function loginAttemptsRemaining(req: Request): number {
+  const id = loginClientId(req);
+  const entry = loginAttempts.get(id);
+  if (!entry) return LOGIN_RATE_LIMIT_MAX;
+  if (Date.now() >= entry.resetAt) {
+    loginAttempts.delete(id);
+    return LOGIN_RATE_LIMIT_MAX;
+  }
+  return Math.max(0, LOGIN_RATE_LIMIT_MAX - entry.count);
+}
+
+function recordFailedLogin(req: Request): void {
+  const id = loginClientId(req);
+  const now = Date.now();
+  const entry = loginAttempts.get(id);
+  if (!entry || now >= entry.resetAt) {
+    loginAttempts.set(id, { count: 1, resetAt: now + LOGIN_RATE_LIMIT_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearFailedLogins(req: Request): void {
+  loginAttempts.delete(loginClientId(req));
+}
 
 /**
  * OpenLDAP { username, password } or Token/Password -> session exchange
@@ -46,6 +85,11 @@ export async function POST(req: Request) {
   let eventType = 'session_created';
 
   if (!who) {
+    if (loginAttemptsRemaining(req) <= 0) {
+      return apiError(429, 'Too many failed login attempts. Try again later.', {
+        reason: 'rate_limited'
+      });
+    }
     const body = await req.json().catch(() => ({}));
     const username =
       typeof body?.username === 'string' && body.username.trim()
@@ -65,6 +109,7 @@ export async function POST(req: Request) {
             autoProvision: ldapCfg.autoProvisionPrincipals
           });
           if (!synced) {
+            recordFailedLogin(req);
             return apiError(403, 'OpenLDAP user is not provisioned in Vigilante.', {
               reason: 'deny_unknown_principal'
             });
@@ -72,8 +117,12 @@ export async function POST(req: Request) {
           who = synced;
           eventType = 'ldap_session_created';
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : 'Principal is disabled';
-          return apiError(403, msg, { reason: 'deny_disabled_principal' });
+          // R58: syncLdapPrincipal's raw error text must not reach the
+          // caller — the 403 carries only the generic wording; the
+          // original error is logged server-side.
+          console.error('[authz/session] syncLdapPrincipal failed:', err);
+          recordFailedLogin(req);
+          return apiError(403, 'Principal is disabled', { reason: 'deny_disabled_principal' });
         }
       } else if (
         ldapCfg.allowLocalBreakGlass &&
@@ -87,6 +136,7 @@ export async function POST(req: Request) {
         // directory users, and the ACCOUNT_LOCKED 403 leaked lock state
         // (and therefore existence) for any guessed username, no
         // password required. The detailed code stays server-side only.
+        recordFailedLogin(req);
         return apiError(401, 'Invalid username or password', {
           reason: 'deny_unauthenticated'
         });
@@ -108,6 +158,7 @@ export async function POST(req: Request) {
         const principal = resolvePrincipalByToken(store, secret);
         if (principal) {
           if (principal.disabled) {
+            recordFailedLogin(req);
             return apiError(403, 'Principal is disabled', { reason: 'deny_disabled_principal' });
           }
           if (!username || principal.name.toLowerCase() === username.toLowerCase()) {
@@ -115,19 +166,25 @@ export async function POST(req: Request) {
           }
         } else if (
           process.env.VIGILANTE_API_TOKEN &&
-          secret === process.env.VIGILANTE_API_TOKEN
+          timingSafeEqual(secret, process.env.VIGILANTE_API_TOKEN)
         ) {
-          who = BOOTSTRAP_OWNER_PRINCIPAL;
+          // R26: the bootstrap owner must exist in the store for
+          // createSession() to accept it (the old code set the synthetic
+          // principal and createSession threw "Principal not found" → 500).
+          // Materialize it on first bootstrap-token use; no-op once present.
+          who = await ensureBootstrapOwnerPrincipal();
         }
       }
     }
   }
 
   if (!who) {
+    recordFailedLogin(req);
     return apiError(401, 'Invalid token or password', { reason: 'deny_unauthenticated' });
   }
 
   const { sessionToken } = await createSession(who.id);
+  clearFailedLogins(req);
   recordAuthEvent(req, eventType, who.id);
 
   const res = NextResponse.json({
@@ -141,7 +198,7 @@ export async function POST(req: Request) {
       ...(Array.isArray(who.ldapGroups) ? { ldapGroups: who.ldapGroups } : {})
     }
   });
-  res.cookies.set(SESSION_COOKIE_NAME, sessionToken, SESSION_COOKIE_OPTIONS);
+  res.cookies.set(SESSION_COOKIE_NAME, sessionToken, sessionCookieOptions(req));
   return res;
 }
 
@@ -155,6 +212,6 @@ export async function DELETE(req: Request) {
     recordAuthEvent(req, 'session_revoked', null);
   }
   const res = NextResponse.json({ success: true, ok: true });
-  res.cookies.set(SESSION_COOKIE_NAME, '', { ...SESSION_COOKIE_OPTIONS, maxAge: 0 });
+  res.cookies.set(SESSION_COOKIE_NAME, '', { ...sessionCookieOptions(req), maxAge: 0 });
   return res;
 }

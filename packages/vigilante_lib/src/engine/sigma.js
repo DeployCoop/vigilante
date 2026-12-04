@@ -216,6 +216,77 @@ function transpileSelection(selection) {
 }
 
 /**
+ * Escape a string for safe use inside a RegExp. Selection names are
+ * rule-supplied data: an unescaped name (e.g. containing '.' or '+')
+ * would change what the substitution regex matches — or throw.
+ */
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Validate a SIGMA condition against an allowlist grammar before it is
+ * substituted into SQL. After operator normalization the condition may
+ * contain only: parentheses, AND/OR/NOT, `1 of <pattern>` / `all of
+ * <pattern>`, and the names of selections defined in the rule. Anything
+ * else — a semicolon, a quoted string, a comparison, an undefined
+ * selection, an `of` pattern matching no selection — is rejected rather
+ * than interpolated into the WHERE clause. Unmatched `of` patterns used
+ * to silently expand to `1=1` (match everything); that fail-open is now
+ * a hard error instead.
+ * @param {string} condition Normalized condition string
+ * @param {Object} selectionClauses Map of defined selection name -> SQL
+ */
+function validateSigmaCondition(condition, selectionClauses) {
+  const names = Object.keys(selectionClauses);
+  const text = condition.trim();
+  if (!text) {
+    throw new Error('Invalid SIGMA condition: condition is empty');
+  }
+  const tokenRe = /\s*(?:(\()|(\))|(\bAND\b)|(\bOR\b)|(\bNOT\b)|((?:1|all)\s+of\s+(?:selection\*|[A-Za-z_][A-Za-z0-9_]*))|([A-Za-z_][A-Za-z0-9_]*))/gyi;
+  let depth = 0;
+  let lastIndex = 0;
+  tokenRe.lastIndex = 0;
+  while (lastIndex < text.length) {
+    tokenRe.lastIndex = lastIndex;
+    const m = tokenRe.exec(text);
+    if (!m || m.index !== lastIndex) {
+      throw new Error(`Invalid SIGMA condition: unexpected token near '${text.slice(lastIndex, lastIndex + 20)}'`);
+    }
+    lastIndex = tokenRe.lastIndex;
+    if (m[1]) {
+      depth++;
+    } else if (m[2]) {
+      depth--;
+      if (depth < 0) {
+        throw new Error('Invalid SIGMA condition: unbalanced parentheses');
+      }
+    } else if (m[6]) {
+      // `1 of <pattern>` / `all of <pattern>`: the pattern must match at
+      // least one defined selection (prefix match, same rule the
+      // expansion below uses) — otherwise the old code expanded it to
+      // `1=1` and the rule matched every row.
+      const pattern = m[6].replace(/^(?:1|all)\s+of\s+/i, '');
+      const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : pattern;
+      if (!names.some(k => k.startsWith(prefix))) {
+        throw new Error(`Invalid SIGMA condition: '${m[6]}' matches no defined selection`);
+      }
+    } else if (m[7]) {
+      if (!Object.prototype.hasOwnProperty.call(selectionClauses, m[7])) {
+        throw new Error(`Invalid SIGMA condition: unknown selection '${m[7]}'`);
+      }
+    }
+    // m[3]/m[4]/m[5] are AND/OR/NOT: always allowed.
+  }
+  if (depth !== 0) {
+    throw new Error('Invalid SIGMA condition: unbalanced parentheses');
+  }
+  if (names.length === 0 && text.length > 0) {
+    throw new Error('Invalid SIGMA condition: rule defines no selections');
+  }
+}
+
+/**
  * Transpile a complete SIGMA rule into an ANSI SQL query over security_events
  * @param {Object|string} ruleInput
  * @param {Object} [options={}]
@@ -250,6 +321,12 @@ export function transpileSigmaToSql(ruleInput, options = {}) {
     .replace(/\bor\b/gi, 'OR')
     .replace(/\bnot\b/gi, 'NOT');
 
+  // The condition is rule-supplied data and is interpolated into the SQL
+  // WHERE clause: validate its grammar (selection names + AND/OR/NOT +
+  // `1 of`/`all of` only) before any substitution happens, so a hostile
+  // condition can never reach the query.
+  validateSigmaCondition(sqlCondition, selectionClauses);
+
   // Handle "1 of <pattern>" / "all of <pattern>": the captured pattern
   // decides which named selections participate (prefix match; a trailing
   // '*' is optional). Previously the pattern was discarded and EVERY
@@ -269,9 +346,12 @@ export function transpileSigmaToSql(ruleInput, options = {}) {
   expandOfPattern('1', 'OR');
   expandOfPattern('all', 'AND');
 
-  // Replace discrete named selections
+  // Replace discrete named selections. Selection names are rule-supplied,
+  // so the name is escaped before it becomes a RegExp: an unescaped name
+  // could throw, match the wrong text, or (with a crafted name) turn the
+  // substitution into a ReDoS vector.
   for (const [name, clause] of Object.entries(selectionClauses)) {
-    const regex = new RegExp(`\\b${name}\\b`, 'g');
+    const regex = new RegExp(`\\b${escapeRegExp(name)}\\b`, 'g');
     sqlCondition = sqlCondition.replace(regex, `(${clause})`);
   }
 

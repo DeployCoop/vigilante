@@ -97,7 +97,7 @@ export const CHALLENGE_TEMPLATES = [
       ports: [31337],
       command: ['sh', '-c'],
       args: [
-        'while true; do echo -e "=== kCTF nsjail Protected Sandbox ===\\nTarget: echo service\\nFlag is stored in memory\\nInput: " | nc -lp 31337 -e sh -c \'echo "FLAG: VIGILANTE{kctf_nsj41l_pwn_fl4g_c4ptur3d}"\'; done'
+        'while true; do echo -e "=== kCTF nsjail Protected Sandbox ===\\nTarget: echo service\\nFlag is stored in memory\\nInput: " | nc -lp 31337 -e sh -c \'echo "Connected. The flag is revealed only after solving the challenge."\'; done'
       ]
     }
   },
@@ -117,7 +117,7 @@ export const CHALLENGE_TEMPLATES = [
       ports: [31338],
       command: ['sh', '-c'],
       args: [
-        'while true; do echo -e "=== ROP & Stack Smashing Arena ===\\nBuffer: 64 bytes\\nReturn address hijackable\\nInput: " | nc -lp 31338 -e sh -c \'echo "FLAG: VIGILANTE{r3t_2_w1n_c4ll_ch41n}"\'; done'
+        'while true; do echo -e "=== ROP & Stack Smashing Arena ===\\nBuffer: 64 bytes\\nReturn address hijackable\\nInput: " | nc -lp 31338 -e sh -c \'echo "Connected. The flag is revealed only after solving the challenge."\'; done'
       ]
     }
   },
@@ -137,7 +137,7 @@ export const CHALLENGE_TEMPLATES = [
       ports: [31339],
       command: ['sh', '-c'],
       args: [
-        'while true; do echo -e "=== Heap Allocation Console ===\\nCommands: [1] Alloc [2] Free [3] View [4] Exit\\nChoice: " | nc -lp 31339 -e sh -c \'echo "FLAG: VIGILANTE{tcache_p01s0n_pr1m1t1v3}"\'; done'
+        'while true; do echo -e "=== Heap Allocation Console ===\\nCommands: [1] Alloc [2] Free [3] View [4] Exit\\nChoice: " | nc -lp 31339 -e sh -c \'echo "Connected. The flag is revealed only after solving the challenge."\'; done'
       ]
     }
   },
@@ -159,7 +159,7 @@ export const CHALLENGE_TEMPLATES = [
       ports: [20001],
       command: ['sh', '-c'],
       args: [
-        'while true; do echo -e "=== RSA Parity Oracle ===\\nN = 0xd4729f...\\ne = 65537\\nCiphertext: 0x48a...\\nSend c mod N: " | nc -lp 20001 -e sh -c \'echo "PARITY: EVEN | FLAG: VIGILANTE{lsb_0r4cl3_b1n4ry_s34rch}"\'; done'
+        'while true; do echo -e "=== RSA Parity Oracle ===\\nN = 0xd4729f...\\ne = 65537\\nCiphertext: 0x48a...\\nSend c mod N: " | nc -lp 20001 -e sh -c \'echo "PARITY: EVEN"\'; done'
       ]
     }
   },
@@ -179,7 +179,7 @@ export const CHALLENGE_TEMPLATES = [
       ports: [20002],
       command: ['sh', '-c'],
       args: [
-        'while true; do echo -e "=== Keystream Reuse Service ===\\nCT1: 1f0e4b78...\\nCT2: 1201407a...\\nSend candidate: " | nc -lp 20002 -e sh -c \'echo "FLAG: VIGILANTE{m4ny_t1m3_p4d_x0r_cr4ck}"\'; done'
+        'while true; do echo -e "=== Keystream Reuse Service ===\\nCT1: 1f0e4b78...\\nCT2: 1201407a...\\nSend candidate: " | nc -lp 20002 -e sh -c \'echo "Connected. The flag is revealed only after solving the challenge."\'; done'
       ]
     }
   },
@@ -281,7 +281,7 @@ export const CHALLENGE_TEMPLATES = [
       ports: [13337],
       command: ['sh', '-c'],
       args: [
-        'while true; do echo -e "=== Python Restricted Sandbox ===\\nBuiltins removed\\nTry to read /flag.txt\\n>>> " | nc -lp 13337 -e sh -c \'echo "FLAG: VIGILANTE{pyth0n_subcl4ss3s_3sc4p3}"\'; done'
+        'while true; do echo -e "=== Python Restricted Sandbox ===\\nBuiltins removed\\nTry to read /flag.txt\\n>>> " | nc -lp 13337 -e sh -c \'echo "Connected. The flag is revealed only after solving the challenge."\'; done'
       ]
     }
   },
@@ -301,7 +301,7 @@ export const CHALLENGE_TEMPLATES = [
       ports: [13338],
       command: ['sh', '-c'],
       args: [
-        'while true; do echo -e "=== Restricted Bash Jail ===\\nNo spaces, slashes or wildcards\\n$ " | nc -lp 13338 -e sh -c \'echo "FLAG: VIGILANTE{b4sh_p4r4m3t3r_3xp4ns10n}"\'; done'
+        'while true; do echo -e "=== Restricted Bash Jail ===\\nNo spaces, slashes or wildcards\\n$ " | nc -lp 13338 -e sh -c \'echo "Connected. The flag is revealed only after solving the challenge."\'; done'
       ]
     }
   }
@@ -498,12 +498,14 @@ export async function spinUpChallenge({
       onLog(`[kctf] Successfully deployed challenge '${name}'! Port: ${port} | Category: ${tpl.category}`);
     }
 
+    // The flag is deliberately NOT returned: it belongs only in the
+    // applied cluster manifest (see redactSandboxRecord). A spawn/list
+    // response is readable by other teams and by MCP clients.
     return {
       success: true,
       name,
       category: customCategory || tpl.category,
       port,
-      flag,
       powDifficultySeconds,
       namespace,
       clusterName,
@@ -576,15 +578,13 @@ export async function listActiveChallenges({
       const isReady = pod?.status?.containerStatuses?.every(c => c.ready) || false;
       const restarts = pod?.status?.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0;
 
-      // Extract flag if set in env
-      const containerEnv = pod?.spec?.containers?.[0]?.env || [];
-      const flagEnv = containerEnv.find(e => e.name === 'CTF_FLAG' || e.name === 'FLAG');
-      const flag = flagEnv ? flagEnv.value : 'Protected in container';
-
       const connCommand = category === 'web' || port === 80 || port === 8080 || port === 8081 || port === 8082
         ? `http://${domain}:${port}`
         : `nc ${domain} ${port}`;
 
+      // No flag here: the pod env holds CTF_FLAG/FLAG, and a list response
+      // is readable by other teams and by MCP clients. The flag belongs
+      // only in the applied cluster manifest (see redactSandboxRecord).
       challenges.push({
         name: chalName,
         category,
@@ -595,7 +595,6 @@ export async function listActiveChallenges({
         status: isReady ? 'Ready' : deployed ? podPhase : 'Paused',
         podName: pod?.metadata?.name || null,
         restarts,
-        flag,
         connectionString: connCommand,
         createdAt: item.metadata?.creationTimestamp || new Date().toISOString()
       });
@@ -604,7 +603,9 @@ export async function listActiveChallenges({
     logger.debug('KCTF:LIST', `Failed to query cluster challenges: ${err.message}`);
   }
 
-  // If no challenges found or cluster offline, return templates as potential/sample list
+  // If no challenges found or cluster offline, return templates as potential/sample list.
+  // No flag here either: the template defaultFlag is the static fallback
+  // answer, and a list response is readable by other teams and MCP clients.
   if (challenges.length === 0) {
     return CHALLENGE_TEMPLATES.slice(0, 2).map(t => ({
       name: t.id,
@@ -616,7 +617,6 @@ export async function listActiveChallenges({
       status: 'Template Ready',
       podName: null,
       restarts: 0,
-      flag: t.defaultFlag,
       connectionString: t.category === 'web' ? `http://${domain}:${t.port}` : `nc ${domain} ${t.port}`,
       createdAt: new Date().toISOString()
     }));

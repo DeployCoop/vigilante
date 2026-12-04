@@ -4,7 +4,7 @@ import { loadConfig } from 'vigilante_lib/engine/config.js';
 import { resolveKubeContext } from 'vigilante_lib/engine/cluster.js';
 import { execa } from 'execa';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { errorMessage, publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -73,7 +73,7 @@ export async function GET(request: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: errorMessage(err),
+        error: publicErrorMessage(err),
         pods: [],
         namespaces: []
       },

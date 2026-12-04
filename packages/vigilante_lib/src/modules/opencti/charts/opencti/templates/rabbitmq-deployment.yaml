@@ -41,10 +41,32 @@ spec:
             - name: data
               mountPath: /var/lib/rabbitmq
             {{- end }}
+            # TLS for the management listener (R37): leaf certs from the
+            # internal TLS Secret, config from the rabbitmq-config
+            # ConfigMap. The image reads /etc/rabbitmq/rabbitmq.conf by
+            # default, so the single-file subPath mount is enough.
+            - name: internal-tls
+              mountPath: /etc/rabbitmq/certs
+              readOnly: true
+            - name: rabbitmq-config
+              mountPath: /etc/rabbitmq/rabbitmq.conf
+              subPath: rabbitmq.conf
+              readOnly: true
           resources:
             {{- toYaml .Values.rabbitmq.resources | nindent 12 }}
-      {{- if .Values.rabbitmq.persistence.enabled }}
       volumes:
+        - name: internal-tls
+          secret:
+            secretName: opencti-internal-tls
+            items:
+              - key: rabbitmq.crt
+                path: tls.crt
+              - key: rabbitmq.key
+                path: tls.key
+        - name: rabbitmq-config
+          configMap:
+            name: {{ include "opencti.fullname" . }}-rabbitmq-config
+      {{- if .Values.rabbitmq.persistence.enabled }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "opencti.fullname" . }}-rabbitmq

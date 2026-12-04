@@ -271,4 +271,47 @@ console.log('🧪 Testing AI Security Analyst Engine (Ollama/Claude/GPT/Gemini).
   console.log(`✔ Test 12 passed: chatOllama aborted a runaway stream at the ${MAX_STREAM_CONTENT_CHARS}-char cap.`);
 }
 
+// Test 13: R34 — capped reader parses small bodies, aborts past the
+// cap, and falls back to the plain read for body-less doubles.
+{
+  const { readCappedJson, readCappedText, MAX_LLM_RESPONSE_BYTES } = await import('../src/engine/llm.js');
+  assert.strictEqual(MAX_LLM_RESPONSE_BYTES, 10 * 1024 * 1024);
+  const small = new Response(JSON.stringify({ version: '1.2.3' }), { status: 200 });
+  const parsed = await readCappedJson(small);
+  assert.strictEqual(parsed.version, '1.2.3');
+  const big = new Response('x'.repeat(100), { status: 200 });
+  await assert.rejects(readCappedText(big, { maxBytes: 10 }), /exceeded the 10-byte cap/);
+  const mock = { body: null, text: async () => 'fallback-text' };
+  assert.strictEqual(await readCappedText(mock), 'fallback-text');
+  console.log('✔ Test 13 passed: capped reader parses small bodies, aborts past the cap, and falls back for body-less doubles.');
+}
+
+// Test 14: R36 — chatGemini sends the API key via the x-goog-api-key
+// header (never in the URL) and URL-encodes the model into the path.
+{
+  const { chatGemini } = await import('../src/engine/llm.js');
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = null;
+  let capturedHeaders = null;
+  globalThis.fetch = async (url, init) => {
+    capturedUrl = String(url);
+    capturedHeaders = init?.headers || {};
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'hello from gemini' }] } }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  };
+  try {
+    const content = await chatGemini({ apiKey: 'test-key-123', model: 'my model/x', messages: [{ role: 'user', content: 'hi' }] });
+    assert.strictEqual(content, 'hello from gemini');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.ok(capturedUrl.includes('models/my%20model%2Fx:generateContent'), `model must be URL-encoded in the path, got: ${capturedUrl}`);
+  assert.ok(!capturedUrl.includes('?key='), `API key must not appear in the URL query string: ${capturedUrl}`);
+  assert.ok(!capturedUrl.includes('test-key-123'), 'API key must not appear anywhere in the URL');
+  assert.strictEqual(capturedHeaders['x-goog-api-key'], 'test-key-123');
+  console.log('✔ Test 14 passed: chatGemini sends the API key via x-goog-api-key header with an encoded model path.');
+}
+
 console.log('🎉 All AI Security Analyst Engine tests passed successfully!');

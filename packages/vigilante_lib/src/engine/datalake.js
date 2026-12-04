@@ -29,6 +29,10 @@ try {
 
 let dbInstance = null;
 let activeBackend = 'sqlite';
+// Path of the database file the writer handle opened (set by initDataLake);
+// the read-only query handle below opens the same file separately.
+let dbPathUsed = null;
+let readOnlyDbInstance = null;
 
 /**
  * Attempt to load the official DuckDB driver if installed
@@ -91,6 +95,8 @@ export function initDataLake(customPathOrOptions = '', options = {}) {
     const ext = (duckdbPkg && (preferredBackend === 'duckdb' || preferredBackend === 'official')) ? 'duckdb' : 'db';
     dbPath = path.join(lakeDir, `events.${ext}`);
   }
+
+  dbPathUsed = dbPath;
 
   // Official DuckDB Adapter (when installed and requested)
   if (duckdbPkg && (preferredBackend === 'duckdb' || preferredBackend === 'official')) {
@@ -178,6 +184,14 @@ export function initDataLake(customPathOrOptions = '', options = {}) {
  * Close Data Lake database instance (useful for clean test teardowns)
  */
 export function closeDataLake() {
+  if (readOnlyDbInstance) {
+    try {
+      readOnlyDbInstance.close();
+    } catch {
+      // Ignore
+    }
+    readOnlyDbInstance = null;
+  }
   if (dbInstance) {
     try {
       dbInstance.close();
@@ -187,6 +201,168 @@ export function closeDataLake() {
     dbInstance = null;
     activeBackend = 'sqlite';
   }
+}
+
+// Statement keywords that must never appear as bare words in a read-only
+// query. A single SELECT cannot contain them as statements, but rejecting
+// them outright also closes PRAGMA/ATTACH smuggling and multi-statement
+// tricks smuggled past a naive leading-keyword check.
+const READ_ONLY_FORBIDDEN_KEYWORDS = new Set([
+  'insert', 'update', 'delete', 'drop', 'create', 'alter', 'pragma',
+  'attach', 'detach', 'vacuum', 'analyze', 'reindex', 'replace',
+  'truncate', 'grant', 'revoke', 'call', 'exec', 'execute',
+  'savepoint', 'release', 'begin', 'commit', 'rollback', 'transaction',
+  // WITH opens data-modifying CTEs (WITH ... INSERT/UPDATE/DELETE) in
+  // SQLite, so CTEs are rejected outright: the leading keyword must be
+  // a plain SELECT.
+  'with'
+]);
+
+// Functions that read or write files — or load code — from inside a SELECT.
+// SQLite ships readfile()/writefile()/load_extension(); DuckDB adds its
+// read_* file readers and glob(). None of them belong in an analytical
+// query over the security_events table.
+const READ_ONLY_FORBIDDEN_FUNCTIONS = new Set([
+  'readfile', 'writefile', 'load_extension',
+  'read_csv', 'read_csv_auto', 'read_parquet', 'read_json', 'read_json_auto',
+  'read_ndjson', 'read_text', 'read_blob', 'st_read', 'glob'
+]);
+
+/**
+ * Scan SQL once, tracking quoted strings and comments, and return the bare
+ * words found outside strings/comments (with whether each is immediately
+ * followed by '(') plus the comment-stripped SQL. Quoted text is never
+ * treated as code: a search for the literal 'DROP TABLE' must not trip
+ * the validator, and a '--' inside a string must not start a comment.
+ * @param {string} sql
+ * @returns {{ words: Array<{ word: string, isCall: boolean }>, stripped: string }}
+ */
+function scanSqlWords(sql) {
+  const words = [];
+  let stripped = '';
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql[i];
+    // Single-quoted string literal ('' is an escaped quote). The literal
+    // is replaced by an empty placeholder in the stripped text, so a ';'
+    // inside a searched value (e.g. WHERE x = 'a;b') cannot trip the
+    // multi-statement check.
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < n) {
+        if (sql[j] === "'") {
+          if (sql[j + 1] === "'") { j += 2; continue; }
+          break;
+        }
+        j++;
+      }
+      stripped += "''";
+      i = Math.min(j + 1, n);
+      continue;
+    }
+    // Double-quoted / backtick / bracket-quoted identifier (same
+    // placeholder treatment as string literals).
+    if (ch === '"' || ch === '`') {
+      let j = i + 1;
+      while (j < n && sql[j] !== ch) j++;
+      stripped += ch + ch;
+      i = Math.min(j + 1, n);
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      while (j < n && sql[j] !== ']') j++;
+      stripped += '[]';
+      i = Math.min(j + 1, n);
+      continue;
+    }
+    // Line comment -- to end of line.
+    if (ch === '-' && sql[i + 1] === '-') {
+      let j = i + 2;
+      while (j < n && sql[j] !== '\n') j++;
+      stripped += ' ';
+      i = j;
+      continue;
+    }
+    // Block comment /* ... */ (unterminated is a syntax error: fail closed).
+    if (ch === '/' && sql[i + 1] === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      if (end === -1) {
+        throw new Error('Rejected SQL: unterminated block comment');
+      }
+      stripped += ' ';
+      i = end + 2;
+      continue;
+    }
+    // Bare word (identifier or keyword).
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
+      const word = sql.slice(i, j);
+      let k = j;
+      while (k < n && /\s/.test(sql[k])) k++;
+      words.push({ word, isCall: sql[k] === '(' });
+      stripped += word;
+      i = j;
+      continue;
+    }
+    stripped += ch;
+    i++;
+  }
+  return { words, stripped };
+}
+
+/**
+ * Reject anything but a single SELECT statement. Leading-keyword allowlist
+ * (SELECT only), comments stripped first, at most one trailing semicolon,
+ * no statement keywords and no file-reading/file-writing functions anywhere
+ * outside string literals. Throws on anything else — fail closed.
+ * @param {string} sql
+ */
+export function validateReadOnlySql(sql) {
+  if (typeof sql !== 'string' || !sql.trim()) {
+    throw new Error('Rejected SQL: query must be a non-empty string');
+  }
+  const { words, stripped } = scanSqlWords(sql);
+  if (words.length === 0 || words[0].word.toLowerCase() !== 'select') {
+    throw new Error('Rejected SQL: only a single SELECT statement is allowed');
+  }
+  // At most one semicolon, and only as the final character.
+  const trimmed = stripped.trim();
+  const body = trimmed.endsWith(';') ? trimmed.slice(0, -1) : trimmed;
+  if (body.includes(';')) {
+    throw new Error('Rejected SQL: multiple statements are not allowed');
+  }
+  for (const { word, isCall } of words) {
+    const lower = word.toLowerCase();
+    if (READ_ONLY_FORBIDDEN_KEYWORDS.has(lower)) {
+      throw new Error(`Rejected SQL: keyword '${word}' is not allowed in a read-only query`);
+    }
+    if (isCall && READ_ONLY_FORBIDDEN_FUNCTIONS.has(lower)) {
+      throw new Error(`Rejected SQL: function '${word}' is not allowed in a read-only query`);
+    }
+  }
+}
+
+/**
+ * Read-only handle over the same database file, opened as a separate
+ * connection with `PRAGMA query_only = ON` so even a validator bypass
+ * cannot mutate the lake. The writer handle stays write-capable for
+ * ingestion. DuckDB has no equivalent switch in the legacy driver, so
+ * that backend relies on the SELECT-only validator (documented).
+ * @returns {Object} Database handle with a prepare() method
+ */
+function getReadOnlyDataLake() {
+  const db = initDataLake();
+  if (db.backend === 'duckdb') {
+    return db;
+  }
+  if (!readOnlyDbInstance) {
+    readOnlyDbInstance = new DatabaseSync(dbPathUsed);
+    readOnlyDbInstance.exec('PRAGMA query_only = ON');
+  }
+  return readOnlyDbInstance;
 }
 
 /**
@@ -236,13 +412,18 @@ export function ingestSecurityEvents(eventType, events = []) {
 }
 
 /**
- * Execute an analytical SQL query across Data Lake events
- * @param {string} sql 
+ * Execute an analytical SQL query across Data Lake events. Read-only by
+ * construction: the SQL must pass validateReadOnlySql (single SELECT, no
+ * statement keywords, no file-access functions) and runs on a separate
+ * connection with `PRAGMA query_only = ON` (SQLite backend). Bound
+ * parameters are passed through to the prepared statement unchanged.
+ * @param {string} sql
  * @param {Array<any>} [params=[]]
  * @returns {Array<Object>} Row results
  */
 export async function queryDataLake(sql, params = []) {
-  const db = initDataLake();
+  validateReadOnlySql(sql);
+  const db = getReadOnlyDataLake();
   const stmt = db.prepare(sql);
   // Awaited uniformly: the SQLite backend resolves synchronously, the
   // DuckDB backend returns a Promise.

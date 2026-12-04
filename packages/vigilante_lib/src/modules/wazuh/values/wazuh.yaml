@@ -5,21 +5,24 @@
 #   ./values/wazuh/wazuh.yaml
 #   or by passing --values <file>
 #
-# Lab credentials (upstream Wazuh single-node demo users):
-#   Dashboard / indexer admin : admin / SecretPassword
-#   Dashboard service user    : kibanaserver / kibanaserver
-#   Wazuh API                 : wazuh-wui / MyS3cr37P450r.*-
-# Indexer password hashes are shipped in the chart. Changing indexerPassword
-# or dashboardPassword here also requires new bcrypt hashes.
+# Credentials: there are NO defaults in this file anymore. Set all three
+# passwords in your override values file (or --set) before installing:
+#   credentials.indexerPassword / dashboardPassword / apiPassword
+# The indexer and dashboard passwords MUST match the bcrypt hashes in the
+# chart's files/internal_users.yml — regenerate the hashes when you change
+# a password (see README: `htpasswd -bnBC 12 "" '<password>'`, or the
+# Wazuh securityadmin flow). The API password is applied by the manager
+# at boot and needs no hash; install() generates one and stores it under
+# the vigilante config dir if you do not set it.
 # ==============================================================================
 
 credentials:
   indexerUsername: admin
-  indexerPassword: SecretPassword
+  indexerPassword: ""
   dashboardUsername: kibanaserver
-  dashboardPassword: kibanaserver
+  dashboardPassword: ""
   apiUsername: wazuh-wui
-  apiPassword: "MyS3cr37P450r.*-"
+  apiPassword: ""
 
 ingress:
   enabled: true

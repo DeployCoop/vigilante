@@ -159,6 +159,240 @@ import {
 } from '../engine/redairange.js';
 
 /**
+ * Destructive MCP tools (R02): tools that change the state of the cluster,
+ * a workload, a module, the network, or an external system, or that perform
+ * active probing, scanning, or capture against a target. The MCP server
+ * runs on bare stdio with no authentication, so any attached LLM —
+ * including a prompt-injected one — can call any tool. These tools
+ * therefore require an explicit `confirm: true` argument (see
+ * requireDestructiveConfirmation): the confirmation is the authorization
+ * step for a transport that has no identity to check against. This is
+ * deliberately NOT token authn — there is no principal on a stdio channel
+ * to authenticate, and inventing one would be theater.
+ *
+ * Criteria: mutates cluster/modules/workloads, triggers SOAR containment
+ * or canary/honeynet deployment, takes a forensic snapshot of a live
+ * container, performs active scans/captures, runs a simulation that
+ * touches the cluster, replays traffic, or writes to / ingests data into
+ * an external system. Pure reads, pure computation, and local
+ * report/diff generation are excluded — e.g. submit_ctf_flag only attests
+ * verification (no score change), auto_remediate_finding only returns a
+ * diff (the MCP path never applies it), and append_audit_ledger is
+ * append-only audit traffic.
+ */
+const DESTRUCTIVE_TOOLS = new Set([
+  // Cluster / module / challenge mutation
+  'uninstall_module', 'reset_module', 'spin_up_challenge',
+  'spawn_ctf_sandbox', 'delete_ctf_challenge', 'bridge_redairange_to_ctf',
+  // SOAR containment, canaries, honeynet, live snapshots
+  'isolate_workload', 'release_isolation', 'investigate_incident',
+  'deploy_canary_asset', 'deploy_ransomware_canaries',
+  'start_canary_webhook_listener', 'deploy_honeynet_mesh',
+  'plant_deception_breadcrumbs', 'capture_container_snapshot',
+  // Active scans and capture
+  'run_nmap_scan', 'run_oob_scan', 'run_recon_scan', 'run_nuclei_scan',
+  'run_trivy_audit', 'run_kube_audit', 'run_netexec_audit', 'run_zap_scan',
+  'run_openvas_scan', 'run_triage_capture',
+  // Simulations that touch the cluster, traffic replay
+  'run_threat_simulation', 'run_dynamic_adversary_simulation', 'replay_pcap',
+  // Writes to external systems / data ingestion
+  'broadcast_mesh_threat', 'opencti_create_indicator', 'opencti_push_stix',
+  'ingest_bloodhound_data'
+]);
+
+const CONFIRM_ARG_DESCRIPTION = 'Required for this destructive action: set to true to confirm you intend to run it.';
+
+/**
+ * Mark destructive tools in the ListTools response: each gains a `confirm`
+ * boolean in its inputSchema and a note in its description, so clients
+ * learn the requirement from the tool listing itself.
+ */
+function annotateDestructiveTools(tools) {
+  return tools.map((tool) => {
+    if (!DESTRUCTIVE_TOOLS.has(tool.name)) return tool;
+    return {
+      ...tool,
+      description: `${tool.description} [Destructive action — requires confirm: true.]`,
+      inputSchema: {
+        ...tool.inputSchema,
+        properties: {
+          ...(tool.inputSchema?.properties || {}),
+          confirm: { type: 'boolean', description: CONFIRM_ARG_DESCRIPTION }
+        }
+      }
+    };
+  });
+}
+
+/**
+ * Enforce the confirmation gate at the top of the tool dispatcher. Returns
+ * an MCP error result when a destructive tool is called without
+ * `confirm: true`, or null when the call may proceed.
+ */
+function requireDestructiveConfirmation(name, args) {
+  if (!DESTRUCTIVE_TOOLS.has(name)) return null;
+  if (args && args.confirm === true) return null;
+  return {
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        success: false,
+        tool: name,
+        error: `Tool '${name}' is a destructive action and requires explicit confirmation: call it again with confirm: true.`
+      }, null, 2)
+    }],
+    isError: true
+  };
+}
+
+/**
+ * Split a custom-args string into argv tokens (minimal shell-word
+ * splitting: single/double quotes group, backslash escapes the next
+ * character). The MCP schema declares customArgs as a string, but the
+ * engines spread it into execa argv — without this step the string is
+ * char-spread (garbled). Normalization and the allowlist below must
+ * always land together: normalizing without the allowlist would turn a
+ * garbled string into cleanly injected argv.
+ */
+function splitShellWords(value) {
+  const tokens = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let hasToken = false;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (ch === '\\' && !inSingle && i + 1 < value.length) {
+      current += value[i + 1];
+      i++;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) { inSingle = !inSingle; hasToken = true; continue; }
+    if (ch === '"' && !inSingle) { inDouble = !inDouble; hasToken = true; continue; }
+    if (!inSingle && !inDouble && /\s/.test(ch)) {
+      if (hasToken) { tokens.push(current); current = ''; hasToken = false; }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (inSingle || inDouble) {
+    throw new Error('Custom args contain an unterminated quote');
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+// Per-tool allowlists for scanner custom args (R17). Small by design:
+// timing, scan type, version detection, port selection, verbosity, and
+// no-DNS/no-ping flags. Anything else — in particular output flags (-o*),
+// script execution (--script, -sC, -A), input files (-iL), and target-like
+// bare tokens — is rejected. The engine crew is adding its own allowlist
+// in nmap.js/oobscan.js; this dispatcher layer is defense in depth for
+// the MCP path, and it must never be bypassed by passing an array: arrays
+// are validated with the same rules.
+const NMAP_CUSTOM_ARGS = {
+  flags: new Set([
+    '-T0', '-T1', '-T2', '-T3', '-T4', '-T5',
+    '-sV', '-sS', '-sT', '-sU', '-sA', '-Pn', '-n', '-v', '-vv', '-vvv'
+  ]),
+  // Value-taking flags (keys only — the value shapes are enforced by
+  // validateCustomArgsValue below; '-p' needs a port-list shape + range
+  // check, handled by isValidPortList).
+  valueFlags: {
+    '-p': 'portList',
+    '--top-ports': /^\d+$/,
+    '--max-retries': /^\d+$/,
+    '--host-timeout': /^\d+[smh]$/,
+    '--min-rate': /^\d+$/,
+    '--max-rate': /^\d+$/
+  }
+};
+const OOBSCAN_CUSTOM_ARGS = {
+  flags: new Set(['-v', '-vv', '-no-logins', '-ipmi-full']),
+  valueFlags: {}
+};
+
+function isValidPortList(value) {
+  if (!/^(\d+(-\d+)?)(,(\d+(-\d+)?))*$/.test(value)) return false;
+  for (const part of value.split(',')) {
+    const [lo, hi] = part.split('-').map(Number);
+    if (lo < 1 || lo > 65535) return false;
+    if (hi !== undefined && (hi < 1 || hi > 65535 || hi < lo)) return false;
+  }
+  return true;
+}
+
+function validateCustomArgsValue(flag, value, toolName) {
+  if (flag === '-p') return isValidPortList(value);
+  if (flag === '--top-ports') return /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65535;
+  if (flag === '--max-retries') return /^\d+$/.test(value) && Number(value) <= 100;
+  if (flag === '--min-rate' || flag === '--max-rate') return /^\d+$/.test(value) && Number(value) >= 1;
+  if (flag === '--host-timeout') return /^\d+[smh]$/.test(value);
+  throw new Error(`Custom args rejected for ${toolName}: unknown value flag '${flag}'`);
+}
+
+/**
+ * Validate custom scanner args against the per-tool allowlist. Throws on
+ * the first disallowed token. Bare tokens that are not a value consumed by
+ * a value-taking flag are target-like and are rejected.
+ */
+function validateCustomArgs(tokens, toolName) {
+  const spec = toolName === 'run_oob_scan' ? OOBSCAN_CUSTOM_ARGS : NMAP_CUSTOM_ARGS;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (spec.flags.has(tok)) continue;
+    // Attached short-option value: -p80, -p443.
+    if (/^-p\d/.test(tok)) {
+      if (!isValidPortList(tok.slice(2))) {
+        throw new Error(`Custom args rejected for ${toolName}: '${tok}' is not a valid port list`);
+      }
+      continue;
+    }
+    // --flag=value form.
+    const eq = tok.indexOf('=');
+    if (eq > 0) {
+      const flag = tok.slice(0, eq);
+      const val = tok.slice(eq + 1);
+      if (Object.prototype.hasOwnProperty.call(spec.valueFlags, flag) && validateCustomArgsValue(flag, val, toolName)) continue;
+      throw new Error(`Custom args rejected for ${toolName}: '${tok}' is not an allowed argument`);
+    }
+    // Value-taking flag: consume and validate the next token.
+    if (Object.prototype.hasOwnProperty.call(spec.valueFlags, tok)) {
+      const val = tokens[i + 1];
+      if (val === undefined || !validateCustomArgsValue(tok, val, toolName)) {
+        throw new Error(`Custom args rejected for ${toolName}: '${tok}' requires a valid value`);
+      }
+      i++;
+      continue;
+    }
+    throw new Error(`Custom args rejected for ${toolName}: '${tok}' is not in the allowed custom-args set (output, script, input-file, and target arguments are never allowed)`);
+  }
+  return tokens;
+}
+
+/**
+ * Normalize a customArgs value (string or array) into a validated argv
+ * token array. Normalization and allowlisting happen together, here.
+ */
+function normalizeCustomArgs(value, toolName) {
+  if (value === undefined || value === null || value === '') return [];
+  let tokens;
+  if (typeof value === 'string') {
+    tokens = splitShellWords(value);
+  } else if (Array.isArray(value)) {
+    if (!value.every(t => typeof t === 'string')) {
+      throw new Error(`Custom args for ${toolName} must be a string or an array of strings`);
+    }
+    tokens = [...value];
+  } else {
+    throw new Error(`Custom args for ${toolName} must be a string or an array of strings`);
+  }
+  return validateCustomArgs(tokens, toolName);
+}
+
+/**
  * Creates and configures the Vigilante MCP Server
  */
 export function createVigilanteMcpServer() {
@@ -818,20 +1052,33 @@ export function createVigilanteMcpServer() {
     }
 
     // OOB RAKP Hashes (vigilante://oob/hashes)
+    // R52: hash values are never returned — metadata only (count plus
+    // per-hash ip/host/username/cipher). Hashcat input comes from the
+    // explicit export_rakp_hashes tool.
     if (uri === 'vigilante://oob/hashes') {
       const scans = await listSavedOobScans();
-      const allHashes = [];
-      for (const s of scans) {
-        if (s.rakpHashes && s.rakpHashes.length > 0) {
-          allHashes.push(...s.rakpHashes.map(h => h.hashcatLine));
-        }
-      }
+      const perScan = scans.map((s) => ({
+        filename: s.filename,
+        totalRakpHashes: s.totalRakpHashes || 0,
+        hashes: (s.bmcs || []).flatMap((b) => (b.rakp || []).map((r) => ({
+          ip: b.ip,
+          host: b.host,
+          username: r.user,
+          cipher: r.cipher,
+          hashPresent: r.hashPresent
+        })))
+      }));
+      const total = perScan.reduce((n, s) => n + s.totalRakpHashes, 0);
       return {
         contents: [
           {
             uri,
-            mimeType: 'text/plain',
-            text: allHashes.join('\n')
+            mimeType: 'application/json',
+            text: JSON.stringify({
+              total,
+              note: 'Hash values are never returned by this resource. Use the export_rakp_hashes tool for hashcat input.',
+              scans: perScan
+            }, null, 2)
           }
         ]
       };
@@ -861,7 +1108,7 @@ export function createVigilanteMcpServer() {
   // -------------------------------------------------------------
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
-      tools: [
+      tools: annotateDestructiveTools([
         {
           name: 'list_hosts',
           description: 'Query discovered network hosts across Nmap XML scans with optional filtering by IP, CIDR subnet, open port, service name, or state (up/down).',
@@ -1002,7 +1249,7 @@ export function createVigilanteMcpServer() {
               },
               customArgs: {
                 type: 'string',
-                description: 'Custom Nmap command-line arguments when using profile="custom"'
+                description: 'Custom Nmap command-line arguments when using profile="custom". Accepts a string (shell-word split) or an array; only a small allowlist is accepted (timing -T0..-T5, scan types -sS/-sT/-sU/-sA, -sV, port selection -p/--top-ports, --max-retries, --host-timeout, --min-rate/--max-rate, -Pn, -n, -v). Output (-o*), script (--script, -sC, -A), input-file (-iL), and target arguments are rejected.'
               }
             },
             required: ['target']
@@ -1727,7 +1974,7 @@ export function createVigilanteMcpServer() {
               },
               customArgs: {
                 type: 'string',
-                description: 'Additional custom CLI arguments to pass to oobscan'
+                description: 'Additional custom CLI arguments to pass to oobscan. Accepts a string (shell-word split) or an array; only -v, -vv, -no-logins, and -ipmi-full are accepted. Output (-o), script, input-file, and target arguments are rejected.'
               },
               disableLogins: {
                 type: 'boolean',
@@ -2193,7 +2440,7 @@ export function createVigilanteMcpServer() {
         },
         {
           name: 'query_security_datalake',
-          description: 'Execute high-performance analytical SQL query across ingested security telemetry events (Falco, Zeek, Suricata, Audit).',
+          description: 'Execute a read-only analytical SQL query across ingested security telemetry events (Falco, Zeek, Suricata, Audit). Only a single SELECT is executed: INSERT/UPDATE/DELETE/DDL, multi-statement queries, and file-access functions (readfile/writefile, DuckDB read_* readers) are rejected by the engine, and queries run on a read-only database connection.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -2412,7 +2659,7 @@ export function createVigilanteMcpServer() {
         },
         {
           name: 'broadcast_mesh_threat',
-          description: 'Cryptographically sign and broadcast a threat indicator across multi-cluster defense federation mesh.',
+          description: 'Cryptographically sign a threat indicator for the multi-cluster defense federation mesh. LOCAL-ONLY: the federation has no peer transport, so nothing is transmitted — the call records the envelope locally and reports NOT_SENT per peer.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -2708,7 +2955,7 @@ export function createVigilanteMcpServer() {
         },
         {
           name: 'export_rfc3161_evidence_pack',
-          description: 'Export ISO/IEC 27037 and RFC 3161 compliant court-admissible forensic evidence bundle with offline verifiers.',
+          description: 'Export an HMAC tamper-evidence forensic bundle with offline verifiers. NOTE: this is a self-signed HMAC bundle, NOT an RFC 3161 timestamp token and NOT court-admissible timestamping; the "RFC 3161" wording is retained in the tool name for compatibility.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -2858,7 +3105,7 @@ export function createVigilanteMcpServer() {
             required: ['scenarioId']
           }
         }
-      ]
+      ])
     };
   });
 
@@ -2867,6 +3114,12 @@ export function createVigilanteMcpServer() {
   // -------------------------------------------------------------
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args = {} } = request.params;
+
+    // R02: destructive tools require an explicit `confirm: true`
+    // argument. The MCP transport is bare stdio with no identity, so
+    // confirmation — not a token check — is the authorization step here.
+    const confirmationError = requireDestructiveConfirmation(name, args);
+    if (confirmationError) return confirmationError;
 
     // Tool: list_hosts
     if (name === 'list_hosts') {
@@ -3117,10 +3370,14 @@ export function createVigilanteMcpServer() {
     // Tool: run_nmap_scan
     if (name === 'run_nmap_scan') {
       const { target, profile = 'quick', customArgs = '' } = args;
+      // R17: normalize the custom-args string into argv tokens AND validate
+      // them against the allowlist, together, here in the dispatcher — the
+      // engine spreads customArgs into execa argv, so an unvalidated string
+      // would be cleanly injected once normalized.
       const scanRes = await runNmapScan({
         target,
         profile,
-        customArgs
+        customArgs: normalizeCustomArgs(customArgs, 'run_nmap_scan')
       });
 
       // Parse output XML if generated
@@ -3891,10 +4148,12 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
       if (!target) {
         throw new Error("Argument 'target' is required.");
       }
+      // R17: normalize + allowlist custom args in the dispatcher (see
+      // run_nmap_scan above); the engine spreads them into execa argv.
       const scanResult = await runOobScan({
         target,
         profile,
-        customArgs,
+        customArgs: normalizeCustomArgs(customArgs, 'run_oob_scan'),
         disableLogins,
         ipmiFull
       });
@@ -4395,6 +4654,12 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: run_sigma_threat_hunt
     if (name === 'run_sigma_threat_hunt') {
       const { rule, targetBackend = 'sqlite' } = args;
+      // R11: fail closed at the MCP boundary — runSigmaThreatHunt swallows
+      // per-rule errors into an empty result (by design, so one bad rule
+      // cannot kill a bulk hunt), so a hostile condition would silently
+      // return no matches instead of an error. Transpiling first surfaces
+      // the condition validator's rejection to the caller.
+      transpileSigmaToSql(rule, targetBackend);
       const hunt = await runSigmaThreatHunt(rule, null, targetBackend);
       return {
         content: [{ type: 'text', text: JSON.stringify(hunt, null, 2) }]

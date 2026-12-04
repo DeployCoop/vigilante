@@ -140,6 +140,103 @@ export function generateToken() {
   return `${TOKEN_PREFIX}${crypto.randomBytes(32).toString('base64url')}`;
 }
 
+export const BOOTSTRAP_OWNER_ID = 'bootstrap-owner';
+
+/**
+ * Constant-time string comparison (no exception on length mismatch).
+ */
+function timingSafeEqualString(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// ---------------------------------------------------------------------------
+// Loopback bootstrap token (R03)
+// ---------------------------------------------------------------------------
+// The web loopback bootstrap (POST /api/authz/init on an empty store) is
+// gated by a one-time proof: the server mints a random token while the store
+// is empty and logs it prominently once, or uses an operator-configured
+// VIGILANTE_BOOTSTRAP_TOKEN (never logged). The token is honored only while
+// the store is empty — the init route gates on that — so it expires the
+// moment the first owner exists; consumeBootstrapToken() clears the minted
+// token after a successful init as belt-and-braces. The CLI
+// (`vigilante authz init`) runs on the host itself and is not gated by this
+// token; only the web loopback path is.
+let bootstrapToken = null;
+let bootstrapTokenLogged = false;
+
+export function getBootstrapToken() {
+  const envToken = process.env.VIGILANTE_BOOTSTRAP_TOKEN;
+  if (envToken && envToken.trim()) {
+    return { token: envToken.trim(), generated: false };
+  }
+  if (!bootstrapToken) {
+    bootstrapToken = crypto.randomBytes(32).toString('base64url');
+    if (!bootstrapTokenLogged) {
+      bootstrapTokenLogged = true;
+      console.warn(
+        '[authz] BOOTSTRAP TOKEN (single-use, authz store is empty): ' +
+          bootstrapToken +
+          ' — present it as bootstrapToken to POST /api/authz/init from the local board. ' +
+          'It expires once the first owner is created; do not share it.'
+      );
+    }
+  }
+  return { token: bootstrapToken, generated: true };
+}
+
+export function verifyBootstrapToken(candidate) {
+  if (!candidate || typeof candidate !== 'string') return false;
+  const { token } = getBootstrapToken();
+  return timingSafeEqualString(candidate, token);
+}
+
+/**
+ * Clear the minted bootstrap token (after a successful init). An
+ * operator-configured VIGILANTE_BOOTSTRAP_TOKEN is configuration, not a
+ * minted secret, so there is nothing to clear for it.
+ */
+export function consumeBootstrapToken() {
+  bootstrapToken = null;
+}
+
+/**
+ * Materialize the synthetic bootstrap-owner principal (R26) so the
+ * VIGILANTE_API_TOKEN break-glass path can create a real session: the
+ * principal must exist in the store for createSession() and decide() to
+ * accept it. No tokenHash is set — the API token itself is the credential,
+ * checked explicitly by callers. Safe to call repeatedly: returns the
+ * existing principal when present.
+ */
+export async function ensureBootstrapOwnerPrincipal(filePath = getVigilanteAuthzFile()) {
+  const loaded = loadAuthzStore(filePath);
+  if (loaded.state !== 'ready' || !loaded.store) {
+    throw new Error('Authz store not ready to create bootstrap owner');
+  }
+  const store = loaded.store;
+  const existing = store.principals.find(p => p.id === BOOTSTRAP_OWNER_ID);
+  if (existing) return existing;
+
+  const now = new Date().toISOString();
+  const principal = {
+    id: BOOTSTRAP_OWNER_ID,
+    name: 'Bootstrap Owner (VIGILANTE_API_TOKEN)',
+    kind: 'service',
+    role: 'owner',
+    disabled: false,
+    grants: [],
+    revocations: [],
+    createdAt: now,
+    updatedAt: now
+  };
+  store.principals.push(principal);
+  await saveAuthzStore(store, filePath);
+  return principal;
+}
+
 /**
  * Hash token using SHA-256
  */
@@ -191,21 +288,31 @@ export function verifyPasswordOrToken(secret, tokenHash) {
 }
 
 /**
- * Resolve principal by API token or password with constant-time sweep
+ * Resolve principal by API token or password.
+ *
+ * Cost note (R24): sha256 token hashes compare directly — one hash of the
+ * presented secret, no per-principal crypto. Only scrypt password hashes
+ * need the expensive loop, and only over scrypt-hashed principals.
+ * Ordering caveat: if the same secret were stored for two principals, one
+ * as a sha256 token and one as a scrypt password, the sha256 principal wins
+ * regardless of store order (previously the earliest in store order won).
+ * Duplicate secrets across principals are a misconfiguration; the common
+ * cases (distinct token / distinct password) are unaffected.
  */
 export function resolvePrincipalByToken(store, rawSecret) {
   if (!rawSecret || !store || !Array.isArray(store.principals)) {
     return null;
   }
-  let matched = null;
+  const computed = hashToken(rawSecret);
   for (const p of store.principals) {
-    if (!p.tokenHash) continue;
-    const ok = verifyPasswordOrToken(rawSecret, p.tokenHash);
-    if (ok && !matched) {
-      matched = p;
-    }
+    if (!p.tokenHash || !p.tokenHash.startsWith('sha256:')) continue;
+    if (timingSafeEqualString(computed, p.tokenHash)) return p;
   }
-  return matched;
+  for (const p of store.principals) {
+    if (!p.tokenHash || !p.tokenHash.startsWith('scrypt:')) continue;
+    if (verifyPasswordOrToken(rawSecret, p.tokenHash)) return p;
+  }
+  return null;
 }
 
 /**
@@ -215,6 +322,7 @@ let cachedStore = null;
 let cachedMtimeMs = 0;
 let cachedSize = 0;
 let cachedFilePath = '';
+let warnedAuthzDisabled = false;
 
 export function invalidateAuthzCache() {
   cachedStore = null;
@@ -230,6 +338,17 @@ export function invalidateAuthzCache() {
 export function loadAuthzStore(filePath = getVigilanteAuthzFile(), { forceReload = false } = {}) {
   const envDisabled = process.env.VIGILANTE_AUTHZ === 'off' || process.env.VIGILANTE_AUTHZ === '0';
   if (envDisabled) {
+    // R22: the off switch must never be silent. Warn prominently once per
+    // process; the web layer additionally audits every allow_disabled
+    // decision (see shouldAudit in apps/web/src/lib/authz.ts).
+    if (!warnedAuthzDisabled) {
+      warnedAuthzDisabled = true;
+      console.warn(
+        '[authz] SECURITY WARNING: VIGILANTE_AUTHZ=off — authorization is DISABLED. ' +
+          'Every request is allowed without authentication. ' +
+          'Remove VIGILANTE_AUTHZ=off to re-enable authorization.'
+      );
+    }
     return { state: 'disabled', store: { version: 1, principals: [], sessions: [] } };
   }
 
@@ -770,8 +889,13 @@ export function matchesGrantContext(grantContext, reqContext = {}) {
  * 6. Disabled principal -> deny_disabled_principal
  * 7. Explicit revocation -> deny_revoked
  * 8. Owner role -> allow_owner
+ * 8b. Scoped grants govern -> if the principal holds any explicit grant for
+ *     this permission with a non-empty scope, role defaults do NOT apply:
+ *     the scope decides (allow_explicit_grant / deny_scope). A missing or
+ *     empty target denies (deny_scope) — the route cannot prove the resource
+ *     is in scope.
  * 9. Role default permissions -> allow_role_default
- * 10. Explicit grant with scope and context -> allow_explicit_grant (or deny_context/deny_scope)
+ * 10. Explicit grant (unscoped) -> allow_explicit_grant (or deny_context)
  * 11. Fallback -> deny_missing_grant
  */
 export function decide(loadedStore, principal, permission, target = {}, opts = {}) {
@@ -795,6 +919,12 @@ export function decide(loadedStore, principal, permission, target = {}, opts = {
   const isEmpty = store.principals.length === 0;
 
   // 3 & 4. Uninitialized store
+  // NOTE (R03): this loopback allowance is a bootstrap *signal* only — it
+  // lets the UI discover that the store is empty. Creating the first owner
+  // is gated separately by the one-time bootstrap token in POST
+  // /api/authz/init (see getBootstrapToken/verifyBootstrapToken); decide()
+  // itself cannot check that proof because it never sees the presented
+  // token. The allowance ends the moment the store is non-empty.
   if (isEmpty) {
     if (reqContext.source === 'loopback' || opts.isLoopback) {
       return { allowed: true, reason: 'allow_local_board' };
@@ -825,6 +955,38 @@ export function decide(loadedStore, principal, permission, target = {}, opts = {
     return { allowed: true, reason: 'allow_owner', principalId: principal.id };
   }
 
+  // 8b. Scoped grants govern this permission (R09): if the principal holds
+  // any explicit grant for this permission with a non-empty scope, the scope
+  // decides — role defaults must not rescue a resource outside the grant.
+  // Previously step 9 returned allow_role_default before scopes were ever
+  // consulted, so a scoped grant provided no isolation at all.
+  if (Array.isArray(principal.grants)) {
+    const scopedGrants = principal.grants.filter(
+      g => g.permission === permission && g.scope && Object.keys(g.scope).length > 0
+    );
+    if (scopedGrants.length > 0) {
+      if (!target || Object.keys(target).length === 0) {
+        return { allowed: false, reason: 'deny_scope', principalId: principal.id };
+      }
+      for (const grant of scopedGrants) {
+        if (!matchesGrantContext(grant.context, reqContext)) {
+          return { allowed: false, reason: 'deny_context', principalId: principal.id };
+        }
+        let scopeMatches = true;
+        for (const [k, v] of Object.entries(grant.scope)) {
+          if (target[k] !== v) {
+            scopeMatches = false;
+            break;
+          }
+        }
+        if (scopeMatches) {
+          return { allowed: true, reason: 'allow_explicit_grant', principalId: principal.id };
+        }
+      }
+      return { allowed: false, reason: 'deny_scope', principalId: principal.id };
+    }
+  }
+
   // Check CASL subject and action
   const subject = PERMISSION_SUBJECT[permission];
   const [, action] = permission.split(':');
@@ -849,7 +1011,10 @@ export function decide(loadedStore, principal, permission, target = {}, opts = {
       if (grant.scope && Object.keys(grant.scope).length > 0) {
         let scopeMatches = true;
         for (const [k, v] of Object.entries(grant.scope)) {
-          if (target[k] !== undefined && target[k] !== v) {
+          // Strict: a target that does not carry the scoped key cannot
+          // match it. (Previously `target[k] !== undefined &&` made a
+          // missing key count as a match — vacuous scoping.)
+          if (target[k] !== v) {
             scopeMatches = false;
             break;
           }

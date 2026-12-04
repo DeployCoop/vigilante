@@ -60,13 +60,37 @@ async function runTests() {
   assert(pssRestricted.violations.length === 0, 'Restricted pod must have 0 violations');
   console.log(`✔ Test 1b passed: Hardened workload identified as [${pssRestricted.level}] with 0 violations.`);
 
-  // Test 2: Generate KSPM Scorecard
-  const scorecard = await generateKspmScorecard();
+  // Test 2: Generate KSPM Scorecard (explicit live pods: the no-arg call
+  // is now the UNKNOWN path, covered by Test 5, so the numeric path is
+  // exercised with pods supplied directly).
+  const scorecard = await generateKspmScorecard({
+    pods: [
+      {
+        name: 'secure-api-pod',
+        namespace: 'production',
+        spec: {
+          containers: [{
+            name: 'api',
+            securityContext: { privileged: false, runAsNonRoot: true, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] } }
+          }]
+        }
+      },
+      {
+        name: 'privileged-debug-pod',
+        namespace: 'kube-system',
+        spec: {
+          hostPID: true,
+          containers: [{ name: 'debug', securityContext: { privileged: true, allowPrivilegeEscalation: true } }]
+        }
+      }
+    ]
+  });
   assert(scorecard && typeof scorecard.overallScore === 'number');
   assert(scorecard.overallScore >= 0 && scorecard.overallScore <= 100);
   assert(typeof scorecard.grade === 'string');
   assert(Array.isArray(scorecard.findings));
   assert(scorecard.workloadCount > 0);
+  assert.strictEqual(scorecard.livePods, true, 'Explicitly supplied pods are live data');
   assert(scorecard.summary && typeof scorecard.summary.pss === 'object');
   console.log(`✔ Test 2 passed: Scorecard generated: Grade [${scorecard.grade}] (${scorecard.overallScore}/100) across ${scorecard.workloadCount} workloads.`);
 
@@ -85,7 +109,26 @@ async function runTests() {
   assert(saved.scorecard.overallScore === scorecard.overallScore);
   console.log(`✔ Test 4 passed: KSPM report signed and persisted (${saved.reportId}).`);
 
-  console.log('🎉 ALL 4 KSPM POSTURE TESTS PASSED SUCCESSFULLY!\n');
+  // Test 5: R57 — with no live pods and no saved kube-bench audit, the
+  // scorecard reports UNKNOWN with no fabricated score (not sample
+  // workloads and hardcoded CIS counts). Requires the same environment
+  // as the rest of this suite: no live cluster, no saved audits.
+  const unknown = await generateKspmScorecard();
+  assert.strictEqual(unknown.grade, 'UNKNOWN', `No-data scorecard must be UNKNOWN, got ${unknown.grade}`);
+  assert.strictEqual(unknown.livePods, false);
+  assert.strictEqual(unknown.cisFromAudit, false);
+  assert.strictEqual(unknown.overallScore, null, 'No-data scorecard must not fabricate a score');
+  assert.strictEqual(unknown.postureScore, null);
+  assert.strictEqual(unknown.workloadCount, 0);
+  assert.deepStrictEqual(unknown.findings, []);
+  assert.strictEqual(unknown.summary.cis.pass, 0);
+  assert.strictEqual(unknown.summary.cis.score, null);
+  const unknownMd = generateKspmReport(unknown);
+  assert.ok(unknownMd.includes('[UNKNOWN]'), 'UNKNOWN report must label the grade');
+  assert.ok(!unknownMd.includes('null/100'), 'UNKNOWN report must not print a null score');
+  console.log('✔ Test 5 passed: No-data scorecard reports UNKNOWN with no fabricated score.');
+
+  console.log('🎉 ALL 5 KSPM POSTURE TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

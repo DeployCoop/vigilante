@@ -8,11 +8,11 @@ This document details all 12 modular security packages supported by **Vigilante*
 
 | Module Name | Category | Primary Function | Default Ingress URL | Default Credentials |
 | :--- | :--- | :--- | :--- | :--- |
-| **`vigil-soc`** | AI SOC | AI-Native SOC Investigation & Multi-Agent Triage | `https://vigil.vigilante.local` | `admin` / `admin` |
+| **`vigil-soc`** | AI SOC | AI-Native SOC Investigation & Multi-Agent Triage | `https://vigil.vigilante.local` | `admin` / (see module values) |
 | **`vigil-local`** | Local SOC | Lightweight Local Agent Sandbox for Developers | `https://local.vigilante.local` | None |
-| **`opensearch`** | SIEM / Log | OpenSearch SIEM Analytics & Dashboards | `https://siem.vigilante.local` | `admin` / `Admin123456!` |
-| **`wazuh`** | XDR / SIEM | Wazuh Endpoint Security, Indexer & Manager | `https://wazuh.vigilante.local` | `admin` / `SecretPassword` |
-| **`bloodhound`**| Attack Graph| BloodHound CE + Neo4j Active Directory/K8s Paths| `https://bloodhound.vigilante.local` | `admin` / `BloodHound123!` |
+| **`opensearch`** | SIEM / Log | OpenSearch SIEM Analytics & Dashboards | `https://siem.vigilante.local` | `admin` / generated at install |
+| **`wazuh`** | XDR / SIEM | Wazuh Endpoint Security, Indexer & Manager | `https://wazuh.vigilante.local` | `admin` / operator-supplied |
+| **`bloodhound`**| Attack Graph| BloodHound CE + Neo4j Active Directory/K8s Paths| `https://bloodhound.vigilante.local` | `admin` / set in module values |
 | **`falco`** | Runtime | eBPF Kernel Threat Detection & Container Escapes | In-Cluster DaemonSet | N/A |
 | **`suricata`** | Network IDS | High-Speed Deep Packet Inspection & Threat Rules| In-Cluster DaemonSet / Ingress | N/A |
 | **`zeek`** | Network Meta| Deep Network Protocol Parsing & Forensic Logging | In-Cluster DaemonSet | N/A |
@@ -45,7 +45,7 @@ This document details all 12 modular security packages supported by **Vigilante*
   - OpenSearch Dashboards pre-configured with security analytics indices and SIGMA detection rule collections.
   - Automated threat ingestion pipeline mapped to SIEM indices.
 - **Ingress**: `https://siem.vigilante.local`
-- **Default Credentials**: `admin` / `Admin123456!`
+- **Credentials**: `admin` / generated at install (stored in `$XDG_CONFIG_HOME/vigilante/opensearch/admin-password`, mode 0600; never printed)
 
 ---
 
@@ -57,10 +57,10 @@ This document details all 12 modular security packages supported by **Vigilante*
   - **Wazuh Dashboard**: Kibana-based web console for threat exploration.
   - Agent event port `1514/TCP`, enrollment port `1515/TCP`, and Manager API port `55000/TCP`.
 - **Ingress**: `https://wazuh.vigilante.local`
-- **Default Credentials**:
-  - Dashboard: `admin` / `SecretPassword`
-  - Internal Service Account: `kibanaserver` / `kibanaserver`
-  - Manager API: `wazuh-wui` / `MyS3cr37P450r.*-`
+- **Credentials** (no defaults — set in your values override before installing):
+  - Dashboard: `admin` / `<your password>`
+  - Internal Service Account: `kibanaserver` / `<your password>`
+  - Manager API: `wazuh-wui` / `<your password>` (install generates one at `$XDG_CONFIG_HOME/vigilante/wazuh/api-password` if you do not set it)
 
 ---
 
@@ -71,7 +71,7 @@ This document details all 12 modular security packages supported by **Vigilante*
   - Embedded Neo4j graph database instance storing Active Directory and Kubernetes RBAC attack paths.
   - Pre-wired collector endpoints for SharpHound and AzureHound ingest.
 - **Ingress**: `https://bloodhound.vigilante.local`
-- **Default Credentials**: `admin` / `BloodHound123!`
+- **Credentials**: set in the module values (`values/bloodhound.yaml`) — change the shipped defaults before use.
 
 ---
 

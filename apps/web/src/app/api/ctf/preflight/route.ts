@@ -5,7 +5,7 @@ import { resolveCtfFlagSecret } from 'vigilante_lib/engine/config.js';
 import { listK3dClusters, detectK3sAvailability } from 'vigilante_lib/engine/cluster.js';
 import { listActiveSandboxes } from 'vigilante_lib/engine/kctf.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -127,6 +127,6 @@ export async function GET(req: NextRequest) {
       }
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

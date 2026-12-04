@@ -165,20 +165,30 @@ export async function triggerRansomwareContainment(podName, namespace = 'default
     logger.error('RANSOMWARE', `Freeze pod failed: ${err.message}`);
   }
 
-  // 2. Isolate pod network to prevent C2 key exchange and lateral propagation
+  // 2. Isolate pod network to prevent C2 key exchange and lateral propagation.
+  // An emergency response must actually attempt the apply (R01): the old
+  // default was apply: false, so the "emergency" path only ever staged a
+  // NetworkPolicy while reporting success. When the apply fails (no
+  // cluster, kubectl error) isolatePod degrades honestly to a STAGED
+  // record — the failure is visible in isolateApplied / isolateResult
+  // instead of silently swallowed.
   let isolateResult = null;
   try {
     isolateResult = await soar.isolatePod(podName, namespace, {
       reason: 'Active Ransomware Encryption & Data Encrypted for Impact (T1486)',
-      apply: options.apply !== undefined ? options.apply : false
+      apply: options.apply !== undefined ? options.apply : true
     });
   } catch (err) {
     logger.error('RANSOMWARE', `Isolate pod failed: ${err.message}`);
   }
 
-  // Success means both containment actions actually completed. The
-  // previous implementation returned containmentSuccess: true even when
-  // both SOAR calls had thrown and their results were nulled by the
+  // containmentSuccess means both SOAR actions were recorded without
+  // error. It does NOT mean the threat is contained: freezePod has no
+  // live freeze mechanism and isolatePod only applies when the kubectl
+  // apply succeeds. Callers must check isolateApplied (and the
+  // freezeResult/isolateResult statuses) to know what actually happened.
+  // The previous implementation returned containmentSuccess: true even
+  // when both SOAR calls had thrown and their results were nulled by the
   // catches above.
   const containmentFailures = [];
   if (!freezeResult) containmentFailures.push('freeze');
@@ -187,6 +197,11 @@ export async function triggerRansomwareContainment(podName, namespace = 'default
   return {
     containmentSuccess: containmentFailures.length === 0,
     containmentFailures,
+    // Honest applied state (R01): true only when the isolation
+    // NetworkPolicy was actually applied to the cluster. freezeApplied is
+    // always false today — freezePod stages only.
+    isolateApplied: isolateResult ? isolateResult.appliedToCluster === true : false,
+    freezeApplied: freezeResult ? freezeResult.appliedToCluster === true : false,
     podName,
     namespace,
     pid,

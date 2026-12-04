@@ -136,6 +136,41 @@ uid:u::::1786891612::0DED6E1DEDE5B9A8DA46AA8889DACEC57C52DDF7::Vigilante Securit
     }
     console.log(`✔ Test 7 passed: saveTriageBundle and listHostEvidence signed and tracked ${signedArtifacts.length} artifacts.`);
 
+    // Test 8: R47 — a configured keyId enables signing even when
+    // `enabled` is false (configuring a key is the opt-in); the
+    // playbook used to claim every artifact is signed while this
+    // configuration silently signed nothing.
+    const config8 = loadConfig();
+    config8.gpg = {
+      enabled: false,
+      keyId: 'ir@vigilante.local',
+      autoSign: true,
+      detached: true,
+      gnupgHome: tempGnuPg
+    };
+    await saveConfig(config8);
+    const savedKeyOnly = await saveEvidenceFile('10.0.1.0/24', '10.0.1.6', 'mtr.txt', '1. gateway 0.5ms\n2. target 1.2ms');
+    if (!savedKeyOnly.isSigned || !savedKeyOnly.signaturePath) {
+      throw new Error(`saveEvidenceFile with a configured keyId did not sign: ${JSON.stringify(savedKeyOnly)}`);
+    }
+    console.log('✔ Test 8 passed: A configured keyId enables signing even with enabled:false.');
+
+    // Test 9: R47 — with no keyId and enabled:false, signing stays off.
+    const config9 = loadConfig();
+    config9.gpg = {
+      enabled: false,
+      keyId: '',
+      autoSign: true,
+      detached: true,
+      gnupgHome: tempGnuPg
+    };
+    await saveConfig(config9);
+    const savedOff = await saveEvidenceFile('10.0.1.0/24', '10.0.1.7', 'mtr.txt', '1. gateway 0.5ms\n2. target 1.2ms');
+    if (savedOff.isSigned) {
+      throw new Error(`saveEvidenceFile with no keyId and enabled:false must not sign: ${JSON.stringify(savedOff)}`);
+    }
+    console.log('✔ Test 9 passed: No keyId and enabled:false leaves signing off.');
+
     console.log('🎉 All GPG Digital Signatures & Evidence Non-Repudiation tests passed successfully!');
   } finally {
     try {

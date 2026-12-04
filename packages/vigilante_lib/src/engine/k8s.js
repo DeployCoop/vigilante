@@ -33,7 +33,13 @@ export function getKubeExecutionEnv() {
 }
 
 /**
- * Apply Kubernetes manifest YAML with validation fallback and transient error retries
+ * Apply Kubernetes manifest YAML with transient error retries.
+ * Client-side OpenAPI schema validation stays ON (kubectl default):
+ * `--validate=false` was previously passed unconditionally, which let
+ * malformed manifests (e.g. field typos) slip through uncaught before
+ * apply. A warming-up API server that cannot serve the OpenAPI schema
+ * yet fails with "failed to download openapi", which the retry loop
+ * below already treats as transient.
  * @param {string} yamlContent - YAML string to apply via stdin
  * @param {Object} [options] - Options
  * @param {number} [options.maxRetries=6] - Maximum retry attempts
@@ -49,7 +55,6 @@ export async function safeKubectlApply(yamlContent, options = {}) {
     try {
       const { stdout } = await execa('kubectl', [
         'apply',
-        '--validate=false',
         '-f', '-'
       ], {
         input: yamlContent,
@@ -120,7 +125,7 @@ export async function ensureNamespace(namespace = 'default', options = {}) {
       return;
     }
 
-    // Fallback: apply via dry-run YAML with retries and --validate=false
+    // Fallback: apply via dry-run YAML with retries (validation stays on)
     try {
       const { stdout } = await execa('kubectl', [
         'create', 'namespace', namespace,
@@ -151,7 +156,7 @@ export async function waitForApiServerReady(clusterName = 'axonwall-k3s', timeou
       const { stdout } = await execa('kubectl', [
         'get', '--raw', '/readyz',
         '--request-timeout=3s'
-      ], { env: kubeEnv });
+      ], { env: kubeEnv, timeout: KUBECTL_TIMEOUT_MS });
       if (stdout && stdout.trim() === 'ok') {
         logger.info('K8S:READY', `Kubernetes API server '${clusterName}' /readyz returned ok.`);
         return true;
@@ -164,7 +169,7 @@ export async function waitForApiServerReady(clusterName = 'axonwall-k3s', timeou
       const { stdout } = await execa('kubectl', [
         'get', 'namespaces',
         '--request-timeout=3s'
-      ], { env: kubeEnv });
+      ], { env: kubeEnv, timeout: KUBECTL_TIMEOUT_MS });
       if (stdout && stdout.includes('default')) {
         logger.info('K8S:READY', `Kubernetes API server '${clusterName}' listed namespaces successfully.`);
         return true;

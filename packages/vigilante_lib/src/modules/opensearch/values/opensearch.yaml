@@ -7,8 +7,9 @@
 
 singleNode: true
 
+# R04: data must survive a pod restart.
 persistence:
-  enabled: false
+  enabled: true
 
 resources:
   requests:
@@ -23,12 +24,15 @@ opensearchJavaOpts: "-Xms512m -Xmx1024m"
 securityConfig:
   action:
     auto_create_indices: true
-  enabled: false
+  enabled: true
 
+# R04: the security plugin is ON. The demo config MUST install on first
+# boot (DISABLE_INSTALL_DEMO_CONFIG "false") — it is what creates the
+# admin user whose password OPENSEARCH_INITIAL_ADMIN_PASSWORD overrides.
+# There is no OPENSEARCH_INITIAL_ADMIN_PASSWORD here: install() generates
+# a random one and passes it via a generated override values file.
 extraEnvs:
   - name: DISABLE_SECURITY_PLUGIN
-    value: "true"
+    value: "false"
   - name: DISABLE_INSTALL_DEMO_CONFIG
-    value: "true"
-  - name: OPENSEARCH_INITIAL_ADMIN_PASSWORD
-    value: "Admin123456!"
+    value: "false"

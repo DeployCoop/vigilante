@@ -2,9 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { CHALLENGE_TEMPLATES, CHALLENGE_CATEGORIES } from 'vigilante_lib/engine/kctf.js';
 import { AI_CTF_CATEGORY, buildAiCtfChallengeCatalog } from 'vigilante_lib/engine/redairange.js';
 import { requireCtfFlagSecret } from 'vigilante_lib/engine/config.js';
-import { authorizeRequest, resolveAuthzContext } from '@/lib/authz';
+import { authorizeRequest, checkPermission, resolveAuthzContext } from '@/lib/authz';
 import { getTournamentEngine, persistTournamentState, type ChallengeTemplateView } from '@/lib/ctf-tournament-server';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,7 +17,25 @@ export async function GET(req: NextRequest) {
     const teamId = searchParams.get('teamId') || null;
 
     const engine = await getTournamentEngine();
-    const team = teamId ? (engine.teams.get(teamId) || Array.from(engine.teams.values()).find(t => t.name.toLowerCase() === teamId.toLowerCase())) : null;
+    // A ?teamId= parameter exposes that team's solved state. It may only
+    // name the caller's own team (principal id) or be used by a caller
+    // holding ctf:manage; anything else is another team's state.
+    let team = null;
+    if (teamId) {
+      const candidate = engine.teams.get(teamId) || Array.from(engine.teams.values()).find(t => t.name.toLowerCase() === teamId.toLowerCase()) || null;
+      const authContext = await resolveAuthzContext(req);
+      const isOwnTeam = authContext.principal !== null && teamId === authContext.principal.id;
+      if (candidate && !isOwnTeam) {
+        const manage = await checkPermission(req, 'ctf:manage');
+        if (!manage.allowed) {
+          return NextResponse.json(
+            { success: false, error: 'Cannot view another team\'s solved state' },
+            { status: 403 }
+          );
+        }
+      }
+      team = candidate;
+    }
 
     const combinedTemplates: ChallengeTemplateView[] = [
       ...CHALLENGE_TEMPLATES,
@@ -65,19 +83,22 @@ export async function GET(req: NextRequest) {
       }
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }
 
 export async function POST(req: NextRequest) {
-  const denied = await authorizeRequest(req, 'ctf:read');
+  // Score-mutating: submission requires ctf:manage, not the read
+  // permission every viewer holds.
+  const denied = await authorizeRequest(req, 'ctf:manage');
   if (denied) return denied;
 
   try {
     const authContext = await resolveAuthzContext(req);
     const body = await req.json().catch(() => ({}));
     const { challengeId, flag } = body;
-    let { teamId, teamName } = body;
+    const requestedTeamId = typeof body.teamId === 'string' ? body.teamId.trim() : '';
+    const requestedTeamName = typeof body.teamName === 'string' ? body.teamName.trim() : '';
 
     if (!challengeId || !flag) {
       return NextResponse.json(
@@ -91,29 +112,41 @@ export async function POST(req: NextRequest) {
       ctfSecret = requireCtfFlagSecret();
     } catch (secretErr: unknown) {
       return NextResponse.json(
-        { success: false, error: errorMessage(secretErr) },
+        { success: false, error: publicErrorMessage(secretErr, 'CTF flag secret is not configured') },
         { status: 503 }
       );
     }
 
-    // Default team identity to auth principal if available, or fallback
-    if (!teamId && authContext.principal) {
-      teamId = authContext.principal.id;
-      teamName = teamName || authContext.principal.name;
-    }
+    // The submitting team is derived from the authenticated principal:
+    // when the caller names no team, they submit as themselves — never
+    // as a shared 'web-operative' identity, and never as another team
+    // minted on the spot. (Submitting for a different team at all
+    // requires ctf:manage, enforced by the authorizeRequest above, so
+    // no second permission check is needed here.)
+    let teamId = requestedTeamId || authContext.principal?.id || '';
     if (!teamId) {
-      teamId = 'web-operative';
-      teamName = teamName || 'Web Operative';
+      // No principal and no requested team: only possible with authz
+      // disabled, where there is no identity to derive from.
+      if (authContext.loaded.state === 'disabled') {
+        teamId = 'web-operative';
+      } else {
+        return NextResponse.json(
+          { success: false, error: 'Authentication required to submit a flag' },
+          { status: 401 }
+        );
+      }
     }
 
     const engine = await getTournamentEngine();
     engine.secretKey = ctfSecret;
 
-    // Ensure team exists
+    // The team must already exist: an unknown teamId is never
+    // auto-created (that let any caller mint teams and submit as them).
     let team = engine.teams.get(teamId);
     if (!team) {
+      const nameKey = (requestedTeamName || teamId).toLowerCase();
       for (const t of engine.teams.values()) {
-        if (t.name.toLowerCase() === (teamName || teamId).toLowerCase()) {
+        if (t.name.toLowerCase() === nameKey) {
           team = t;
           break;
         }
@@ -121,26 +154,10 @@ export async function POST(req: NextRequest) {
     }
 
     if (!team) {
-      const cleanName = (teamName || teamId).trim();
-      team = {
-        id: teamId,
-        name: cleanName,
-        email: null,
-        members: [],
-        token: 'tk_' + Math.random().toString(36).substring(2, 10),
-        score: 0,
-        jeopardyScore: 0,
-        adAttackScore: 0,
-        adDefenseScore: 0,
-        adSlaScore: 0,
-        kothScore: 0,
-        lastSolveTimestamp: 0,
-        solves: [],
-        submissionsCount: 0,
-        instanceCount: 0,
-        registeredAt: new Date().toISOString()
-      };
-      engine.teams.set(team.id, team);
+      return NextResponse.json(
+        { success: false, error: 'Team not found — register the team before submitting a flag' },
+        { status: 404 }
+      );
     }
 
     const result = engine.submitFlag({
@@ -160,6 +177,6 @@ export async function POST(req: NextRequest) {
       challengeId
     }, { status: result.success ? 200 : 400 });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

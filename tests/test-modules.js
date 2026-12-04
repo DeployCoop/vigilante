@@ -203,17 +203,67 @@ async function runTests() {
   if (!openctiChartYaml.includes('version: 0.1.0') || !openctiChartYaml.includes('appVersion: 7.261127.0')) {
     throw new Error('opencti Chart.yaml must specify version 0.1.0 and appVersion 7.261127.0');
   }
+  // R44: the module version tracks the chart version — the install passes
+  // --version <this.version>, so a drift here would fail the install.
+  if (opencti.version !== '0.1.0') {
+    throw new Error(`opencti module version must track Chart.yaml version 0.1.0, got: ${opencti.version}`);
+  }
+  if (openctiRuntime.s3Image !== 'pgsty/silo:RELEASE.2026-11-12T00-00-00Z') {
+    throw new Error(`opencti s3Image must pin RELEASE.2026-11-12T00-00-00Z, got: ${openctiRuntime.s3Image}`);
+  }
   const platformTemplate = await fs.readFile(path.resolve('src/modules/opencti/charts/opencti/templates/platform-deployment.yaml'), 'utf8');
-  for (const needle of ['ELASTICSEARCH__ENGINE_CLIENT', 'ELASTICSEARCH__URL', 'APP__ADMIN__TOKEN', 'RABBITMQ__HOSTNAME', 'MINIO__ENDPOINT']) {
+  for (const needle of ['ELASTICSEARCH__ENGINE_CLIENT', 'ELASTICSEARCH__URL', 'APP__ADMIN__TOKEN', 'RABBITMQ__HOSTNAME', 'MINIO__ENDPOINT', 'REDIS__PASSWORD', 'MINIO__USE_SSL', 'RABBITMQ__MANAGEMENT_SSL', 'NODE_EXTRA_CA_CERTS', 'internal-tls-ca']) {
     if (!platformTemplate.includes(needle)) {
       throw new Error(`platform-deployment.yaml must set ${needle}`);
     }
   }
+  for (const [name, re] of [['MINIO__USE_SSL', /MINIO__USE_SSL[\s\S]{0,80}value: "true"/], ['RABBITMQ__MANAGEMENT_SSL', /RABBITMQ__MANAGEMENT_SSL[\s\S]{0,80}value: "true"/]]) {
+    if (!re.test(platformTemplate)) {
+      throw new Error(`platform-deployment.yaml must enable TLS for ${name} (value: "true")`);
+    }
+  }
   const secretTemplate = await fs.readFile(path.resolve('src/modules/opencti/charts/opencti/templates/secret.yaml'), 'utf8');
-  for (const needle of ['secrets.adminPassword', 'secrets.adminToken', 'secrets.rabbitmqPassword', 'secrets.minioPassword']) {
+  for (const needle of ['secrets.adminPassword', 'secrets.adminToken', 'secrets.rabbitmqPassword', 'secrets.minioPassword', 'secrets.redisPassword']) {
     if (!secretTemplate.includes(needle) || !secretTemplate.includes('required')) {
       throw new Error(`secret.yaml must require ${needle} instead of shipping a default`);
     }
+  }
+  // R37: Redis requires a password, MinIO serves HTTPS, RabbitMQ's
+  // management listener is TLS with certs + config mounted.
+  const redisTemplate = await fs.readFile(path.resolve('src/modules/opencti/charts/opencti/templates/redis-deployment.yaml'), 'utf8');
+  if (!redisTemplate.includes('--requirepass') || !redisTemplate.includes('$(REDIS_PASSWORD)') || !redisTemplate.includes('REDIS_PASSWORD')) {
+    throw new Error('redis-deployment.yaml must run redis-server --requirepass "$(REDIS_PASSWORD)" from the credentials Secret');
+  }
+  const minioTemplate = await fs.readFile(path.resolve('src/modules/opencti/charts/opencti/templates/minio-deployment.yaml'), 'utf8');
+  if (!minioTemplate.includes('--certs-dir') || !minioTemplate.includes('internal-tls') || !minioTemplate.includes('public.crt')) {
+    throw new Error('minio-deployment.yaml must serve TLS via --certs-dir with the internal TLS Secret mounted as public.crt/private.key');
+  }
+  const rabbitmqTemplate = await fs.readFile(path.resolve('src/modules/opencti/charts/opencti/templates/rabbitmq-deployment.yaml'), 'utf8');
+  if (!rabbitmqTemplate.includes('rabbitmq-config') || !rabbitmqTemplate.includes('internal-tls') || !rabbitmqTemplate.includes('rabbitmq.conf')) {
+    throw new Error('rabbitmq-deployment.yaml must mount the rabbitmq-config ConfigMap and the internal TLS Secret');
+  }
+  const tlsSecretTemplate = await fs.readFile(path.resolve('src/modules/opencti/charts/opencti/templates/tls-secret.yaml'), 'utf8');
+  for (const needle of ['genCA', 'genSignedCert', 'lookup', 'opencti-internal-tls', 'ca.crt']) {
+    if (!tlsSecretTemplate.includes(needle)) {
+      throw new Error(`tls-secret.yaml must contain ${needle} (self-signed CA, reused on upgrade via lookup)`);
+    }
+  }
+  const rabbitmqConfig = await fs.readFile(path.resolve('src/modules/opencti/charts/opencti/templates/rabbitmq-config.yaml'), 'utf8');
+  if (!rabbitmqConfig.includes('management.listener.ssl = true')) {
+    throw new Error('rabbitmq-config.yaml must enable TLS on the management listener');
+  }
+  const chartValues = await fs.readFile(path.resolve('src/modules/opencti/charts/opencti/values.yaml'), 'utf8');
+  if (chartValues.includes('tag: "latest"') || !chartValues.includes('tag: "RELEASE.2026-11-12T00-00-00Z"')) {
+    throw new Error('values.yaml must pin the MinIO image tag (no :latest)');
+  }
+  // R05/R44: secrets travel via a 0600 --values file, never --set, and the
+  // install pins the chart version.
+  const moduleSource = await fs.readFile(path.resolve('src/modules/opencti/index.js'), 'utf8');
+  if (moduleSource.includes("secrets.adminPassword=") || moduleSource.includes("secrets.adminToken=")) {
+    throw new Error('opencti module must not pass credentials via --set');
+  }
+  if (!moduleSource.includes("'--values'") || !moduleSource.includes("'--version'")) {
+    throw new Error('opencti module must pass secrets via --values and pin the chart with --version');
   }
   const workerTemplate = await fs.readFile(path.resolve('src/modules/opencti/charts/opencti/templates/worker-deployment.yaml'), 'utf8');
   if (!workerTemplate.includes('OPENCTI_URL') || !workerTemplate.includes('OPENCTI_TOKEN')) {

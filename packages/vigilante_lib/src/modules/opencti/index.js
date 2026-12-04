@@ -1,5 +1,7 @@
 import { execa } from 'execa';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BaseModule } from '../base.js';
@@ -14,21 +16,25 @@ const __dirname = path.dirname(__filename);
 const SECRET_NAME = 'opencti-credentials';
 
 /**
- * Resolve the four OpenCTI credentials for an install.
+ * Resolve the five OpenCTI credentials for an install.
  *
  * Precedence: explicit options win; otherwise reuse the existing
  * `opencti-credentials` Secret when it is complete; otherwise generate
  * fresh values. An existing but incomplete Secret fails closed instead of
  * silently rotating credentials (a re-install must not lock the operator
- * out of the platform). Generated credentials are reported once via onLog
- * — the admin token is what the engine/CLI/MCP use as $OPENCTI_TOKEN.
+ * out of the platform). Generated credentials are NEVER printed: the old
+ * code logged the admin password and token via onLog (RosieVilla R05) —
+ * they now live only in the Secret, retrievable with kubectl (see the
+ * install log line). The admin token is what the engine/CLI/MCP use as
+ * $OPENCTI_TOKEN.
  */
 async function resolveOpenCtiCredentials({ namespace, clusterName, provider, options = {}, onLog = null }) {
   const provided = {
     adminPassword: options.adminPassword || null,
     adminToken: options.adminToken || null,
     rabbitmqPassword: options.rabbitmqPassword || null,
-    minioPassword: options.minioPassword || null
+    minioPassword: options.minioPassword || null,
+    redisPassword: options.redisPassword || null
   };
   if (Object.values(provided).every(Boolean)) {
     return { ...provided, generated: false };
@@ -48,7 +54,8 @@ async function resolveOpenCtiCredentials({ namespace, clusterName, provider, opt
       adminPassword: provided.adminPassword || fromSecret('OPENCTI_ADMIN_PASSWORD'),
       adminToken: provided.adminToken || fromSecret('OPENCTI_ADMIN_TOKEN'),
       rabbitmqPassword: provided.rabbitmqPassword || fromSecret('RABBITMQ_PASSWORD'),
-      minioPassword: provided.minioPassword || fromSecret('MINIO_ROOT_PASSWORD')
+      minioPassword: provided.minioPassword || fromSecret('MINIO_ROOT_PASSWORD'),
+      redisPassword: provided.redisPassword || fromSecret('REDIS_PASSWORD')
     };
     if (Object.values(reused).every(Boolean)) {
       if (onLog) onLog(`[opencti] Reusing existing credentials from Secret '${SECRET_NAME}' in namespace '${namespace}'.`);
@@ -56,7 +63,7 @@ async function resolveOpenCtiCredentials({ namespace, clusterName, provider, opt
     }
     throw new Error(
       `OpenCTI Secret '${SECRET_NAME}' in namespace '${namespace}' exists but is missing credentials; ` +
-      'delete it or pass adminPassword, adminToken, rabbitmqPassword, and minioPassword via options to regenerate'
+      'delete it or pass adminPassword, adminToken, rabbitmqPassword, minioPassword, and redisPassword via options to regenerate'
     );
   } catch (err) {
     const msg = `${err?.stderr || ''} ${err?.message || ''}`;
@@ -65,13 +72,12 @@ async function resolveOpenCtiCredentials({ namespace, clusterName, provider, opt
         adminPassword: provided.adminPassword || crypto.randomBytes(18).toString('base64url'),
         adminToken: provided.adminToken || crypto.randomUUID(),
         rabbitmqPassword: provided.rabbitmqPassword || crypto.randomBytes(18).toString('base64url'),
-        minioPassword: provided.minioPassword || crypto.randomBytes(18).toString('base64url')
+        minioPassword: provided.minioPassword || crypto.randomBytes(18).toString('base64url'),
+        redisPassword: provided.redisPassword || crypto.randomBytes(18).toString('base64url')
       };
       if (onLog) {
-        onLog('[opencti] Generated fresh credentials (shown once — store them now):');
-        onLog('[opencti]   Admin email:    admin@vigilante.local');
-        onLog(`[opencti]   Admin password: ${generated.adminPassword}`);
-        onLog(`[opencti]   Admin token:    ${generated.adminToken}  (use as $OPENCTI_TOKEN)`);
+        onLog('[opencti] Generated fresh credentials and stored them in the opencti-credentials Secret (values are never printed).');
+        onLog(`[opencti] Retrieve the admin token with: kubectl get secret ${SECRET_NAME} -n ${namespace} -o jsonpath='{.data.OPENCTI_ADMIN_TOKEN}' | base64 -d`);
       }
       return { ...generated, generated: true };
     }
@@ -104,7 +110,7 @@ export class OpenCtiModule extends BaseModule {
       workerImage: 'opencti/worker:7.261127.0',
       redisImage: 'redis:8.10.1',
       rabbitmqImage: 'rabbitmq:4.3-management',
-      s3Image: 'pgsty/silo:latest',
+      s3Image: 'pgsty/silo:RELEASE.2026-11-12T00-00-00Z',
       platformPort: 8080,
       searchEngine: 'opensearch (module dependency; engine_client=opensearch)',
       searchUrl: 'http://opensearch-cluster-master.default.svc.cluster.local:9200',
@@ -171,25 +177,49 @@ export class OpenCtiModule extends BaseModule {
       onLog
     });
 
+    // Secrets travel via a 0600 --values file, never --set (RosieVilla
+    // R05): --set values are visible in `ps` and land in the exec log and
+    // error messages. The file is removed in the finally below whether
+    // the install succeeds or fails. YAML double-quoted strings accept
+    // JSON escaping, so JSON.stringify is a safe quoter for any value.
+    const secretsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-opencti-secrets-'));
+    const secretsFile = path.join(secretsDir, 'secrets.yaml');
+    await fs.writeFile(
+      secretsFile,
+      [
+        'secrets:',
+        `  adminPassword: ${JSON.stringify(credentials.adminPassword)}`,
+        `  adminToken: ${JSON.stringify(credentials.adminToken)}`,
+        `  rabbitmqPassword: ${JSON.stringify(credentials.rabbitmqPassword)}`,
+        `  minioPassword: ${JSON.stringify(credentials.minioPassword)}`,
+        `  redisPassword: ${JSON.stringify(credentials.redisPassword)}`
+      ].join('\n') + '\n',
+      { mode: 0o600 }
+    );
+
+    // --version pins the chart (R44): the module version tracks the chart
+    // version (both 0.1.0; test-modules.js Test 10 locks the invariant).
     const helmArgs = [
       'upgrade', '--install', '--wait', '--timeout', options?.timeout || '15m',
+      '--version', this.version,
       releaseName, chartPath,
       '--namespace', targetNamespace,
       ...valuesArgs,
+      '--values', secretsFile,
       '--set', `ingress.hosts[0].host=${ingressHost}`,
       '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`,
-      '--set', `secrets.adminPassword=${credentials.adminPassword}`,
-      '--set', `secrets.adminToken=${credentials.adminToken}`,
-      '--set', `secrets.rabbitmqPassword=${credentials.rabbitmqPassword}`,
-      '--set', `secrets.minioPassword=${credentials.minioPassword}`
+      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
     ];
 
-    await execStream('helm', helmArgs, { onLog, env: getKubeExecutionEnv() });
+    try {
+      await execStream('helm', helmArgs, { onLog, env: getKubeExecutionEnv() });
+    } finally {
+      await fs.rm(secretsDir, { recursive: true, force: true });
+    }
 
     if (onLog) {
       onLog(`[opencti] Successfully deployed OpenCTI in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
-      onLog('[opencti] The admin token printed above is the $OPENCTI_TOKEN for `vigilante opencti` / the MCP tools / the web portal.');
+      onLog(`[opencti] The admin token lives in Secret '${SECRET_NAME}' in namespace '${targetNamespace}' — use it as $OPENCTI_TOKEN for \`vigilante opencti\` / the MCP tools / the web portal.`);
     }
   }
 

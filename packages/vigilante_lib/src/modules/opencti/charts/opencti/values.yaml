@@ -1,7 +1,8 @@
 # Default values for the OpenCTI Helm chart.
 # Deployed by the vigilante opencti module (modules/opencti/index.js), which
-# passes the secrets via --set (generated or operator-provided) and the
-# ingress host/TLS secret via --set. Search runs on the OpenSearch module:
+# passes the secrets via a 0600 --values file (never --set: --set values
+# are visible in ps and land in logs) and the ingress host/TLS secret via
+# --set. Search runs on the OpenSearch module:
 # ELASTICSEARCH__ENGINE_CLIENT=opensearch against the repo's opensearch
 # install (security plugin disabled there, so no search credentials).
 
@@ -88,13 +89,14 @@ rabbitmq:
 
 # ----------------------------------------------------------------------------
 # S3-compatible storage (bundled; file attachments).
-# Image tracks the official OpenCTI compose (pgsty/silo); pin it via
-# minio.image.tag if the deployment needs a fixed build.
+# Image tracks the official OpenCTI compose (pgsty/silo), pinned to the
+# 2026-11-12 release (R44) — :latest is not reproducible. The tag exists
+# on Docker Hub (amd64 + arm64); bump it deliberately with the release.
 # ----------------------------------------------------------------------------
 minio:
   image:
     repository: pgsty/silo
-    tag: "latest"
+    tag: "RELEASE.2026-11-12T00-00-00Z"
     pullPolicy: IfNotPresent
   rootUser: opencti
   persistence:
@@ -119,14 +121,15 @@ opensearch:
   url: http://opensearch-cluster-master.default.svc.cluster.local:9200
 
 # ----------------------------------------------------------------------------
-# Secrets — every value is required; the module passes them via --set.
-# Never commit real values here.
+# Secrets — every value is required; the module passes them via a 0600
+# --values file. Never commit real values here.
 # ----------------------------------------------------------------------------
 secrets:
   adminPassword: ""
   adminToken: ""
   rabbitmqPassword: ""
   minioPassword: ""
+  redisPassword: ""
 
 # ----------------------------------------------------------------------------
 # Ingress (mkcert TLS secret injected by the module)

@@ -171,10 +171,17 @@ export function verifyThreatRecord(signedRecord, publicKeyPem = null) {
 }
 
 /**
- * Broadcasts a signed threat record to connected peer nodes in the defense mesh.
+ * Records a signed threat record for broadcast to connected peer nodes.
+ * LOCAL-ONLY STUB: the federation has no peer transport — no HTTP client,
+ * no peer endpoint, no delivery acknowledgement anywhere in the codebase.
+ * Previous versions reported `DELIVERED` per peer with zero network calls.
+ * This version reports honestly: nothing is sent, the envelope is recorded
+ * locally only, and every peer entry is `NOT_SENT`. Callers must not treat
+ * this as delivery. Real per-peer delivery requires a peer transport to be
+ * built first; until then the honest status is NOT_SENT.
  * @param {Object} signedRecord - Envelope returned from signThreatRecord
  * @param {Array<string|Object>} peersList - List of peer node addresses / configs
- * @returns {Object} Broadcast result
+ * @returns {Object} Broadcast result (delivery: 'local-only', sentTo: 0)
  */
 export function broadcastThreatIndicator(signedRecord, peersList = []) {
   const broadcastId = `bc-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
@@ -184,27 +191,82 @@ export function broadcastThreatIndicator(signedRecord, peersList = []) {
     const peerName = typeof peer === 'string' ? peer : (peer.name || peer.nodeId || 'peer');
     delivered.push({
       peer: peerName,
-      status: 'DELIVERED',
-      deliveredAt: new Date().toISOString()
+      status: 'NOT_SENT',
+      reason: 'Federation broadcast is local-only: no peer transport is implemented, so no network call was made.'
     });
   }
 
-  logger.info('FEDERATION', `Broadcast ${broadcastId} dispatched to ${peersList.length} peer nodes.`);
+  logger.info('FEDERATION', `Broadcast ${broadcastId} recorded locally only (no peer transport): ${peersList.length} peer(s) NOT sent.`);
 
   return {
     broadcastId,
     threatIndicator: signedRecord.payload?.indicator || 'unknown',
-    sentTo: peersList.length,
+    delivery: 'local-only',
+    sentTo: 0,
     delivered,
     timestamp: new Date().toISOString()
   };
 }
 
+// Maximum age of a federated record at ingest: older envelopes are
+// replays or stale shares, not live intelligence. Clock skew allowance
+// covers peers whose clocks run slightly ahead of ours.
+export const FEDERATION_MAX_RECORD_AGE_MS = 15 * 60 * 1000;
+const FEDERATION_CLOCK_SKEW_MS = 60 * 1000;
+
+// Signatures of records already ingested, in arrival order (oldest first).
+// Bounded FIFO: a replay cache that grows without limit is itself a
+// memory-exhaustion vector. The persisted threats store is checked as
+// well, so a restart does not reopen the replay window.
+const MAX_SEEN_SIGNATURES = 5000;
+const seenFederatedSignatures = new Map();
+
+function markThreatRecordSeen(signedRecord) {
+  const sig = signedRecord?.signature;
+  if (!sig || typeof sig !== 'string') return;
+  if (seenFederatedSignatures.size >= MAX_SEEN_SIGNATURES) {
+    seenFederatedSignatures.delete(seenFederatedSignatures.keys().next().value);
+  }
+  seenFederatedSignatures.set(sig, Date.now());
+}
+
+async function isReplayedThreatRecord(signedRecord, threatsDir) {
+  const sig = signedRecord?.signature;
+  if (!sig || typeof sig !== 'string') return false;
+  if (seenFederatedSignatures.has(sig)) return true;
+  // Durable check: a signature already persisted in the threats store
+  // (survives restarts). Corrupt store files are skipped, never fatal:
+  // a damaged archive must not block legitimate ingest.
+  try {
+    const files = await fs.readdir(threatsDir);
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        const stored = JSON.parse(await fs.readFile(path.join(threatsDir, file), 'utf8'));
+        if (stored?.signedRecord?.signature === sig) return true;
+      } catch {
+        // Skip unreadable store files.
+      }
+    }
+  } catch {
+    // Threats dir unreadable: the in-memory check above still applies.
+  }
+  return false;
+}
+
 /**
  * Ingests a federated threat record: verifies cryptographic signature,
- * automatically executes local SOAR IP containment, and triggers a retrospective Data Lake hunt.
+ * enforces timestamp freshness, rejects replays, automatically executes
+ * local SOAR IP containment, and triggers a retrospective Data Lake hunt.
+ * Verification is mandatory and cannot be disabled. The verification key
+ * must come from the operator's trusted peer allowlist
+ * (`options.trustedPeerKeys`, an array of PEM public keys — the signature
+ * must verify against one of them); when no allowlist is configured, the
+ * single caller-supplied `options.publicKeyPem` is the allowlist of one
+ * (the pre-existing trust model: the local operator supplies the key).
+ * The envelope-embedded key is never trusted.
  * @param {Object} signedRecord - Inbound envelope
- * @param {Object} options - { verifySignature: boolean, publicKeyPem: string, runHunt: boolean }
+ * @param {Object} options - { publicKeyPem: string, trustedPeerKeys: string[], runHunt: boolean }
  * @returns {Promise<Object>} Ingestion outcome & containment details
  */
 export async function ingestFederatedThreatRecord(signedRecord, options = {}) {
@@ -213,20 +275,65 @@ export async function ingestFederatedThreatRecord(signedRecord, options = {}) {
   const threatsDir = path.join(federationDir, 'threats');
   await fs.mkdir(threatsDir, { recursive: true });
 
-  // 1. Verify signature
-  if (options.verifySignature !== false) {
+  // 1. Verify signature — mandatory, no escape hatch. The
+  // `verifySignature: false` option used to skip this step entirely;
+  // it is now rejected outright.
+  if (options.verifySignature === false) {
+    throw new Error('Federated threat record rejected: signature verification cannot be disabled');
+  }
+  const allowlist = Array.isArray(options.trustedPeerKeys)
+    ? options.trustedPeerKeys.filter(k => typeof k === 'string' && k.length > 0)
+    : null;
+  if (allowlist && allowlist.length > 0) {
+    // The signature must verify against a key in the operator's
+    // allowlist. Trying each entry is safe: a wrong key returns
+    // valid:false rather than throwing.
+    let verified = false;
+    for (const key of allowlist) {
+      if (verifyThreatRecord(signedRecord, key).valid) {
+        verified = true;
+        break;
+      }
+    }
+    if (!verified) {
+      throw new Error('Federated threat record rejected: signature did not verify against any trusted peer key');
+    }
+  } else {
     const verification = verifyThreatRecord(signedRecord, options.publicKeyPem);
     if (!verification.valid) {
       throw new Error(`Federated threat record rejected: ${verification.error}`);
     }
   }
 
+  // 2. Timestamp freshness, checked on the now-authenticated timestamp
+  // (a tampered timestamp breaks the signature above, so it cannot be
+  // forged to look fresh).
+  const recordTime = Date.parse(signedRecord?.timestamp);
+  if (!signedRecord?.timestamp || Number.isNaN(recordTime)) {
+    throw new Error('Federated threat record rejected: missing or unparseable timestamp');
+  }
+  const ageMs = Date.now() - recordTime;
+  if (ageMs > FEDERATION_MAX_RECORD_AGE_MS) {
+    throw new Error(`Federated threat record rejected: record is stale (${Math.round(ageMs / 1000)}s old, max ${FEDERATION_MAX_RECORD_AGE_MS / 1000}s)`);
+  }
+  if (ageMs < -FEDERATION_CLOCK_SKEW_MS) {
+    throw new Error('Federated threat record rejected: timestamp is in the future');
+  }
+
+  // 3. Replay check, before any SOAR action runs: a replayed record must
+  // not re-trigger containment. The record is marked seen here, before
+  // the SOAR block below, so a concurrent duplicate cannot slip through.
+  if (await isReplayedThreatRecord(signedRecord, threatsDir)) {
+    throw new Error('Federated threat record rejected: duplicate record (replay)');
+  }
+  markThreatRecordSeen(signedRecord);
+
   const payload = signedRecord.payload;
   const actionsTaken = [];
   const indicator = payload.indicator || payload.ip || payload.target;
   const isIp = payload.type === 'IP' || payload.indicatorType === 'IP' || (indicator && /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(indicator));
 
-  // 2. Automated SOAR containment (IP Block)
+  // 4. Automated SOAR containment (IP Block)
   if (isIp && indicator) {
     const blockResult = await soar.blockIp({
       ip: indicator,
@@ -236,11 +343,12 @@ export async function ingestFederatedThreatRecord(signedRecord, options = {}) {
       action: 'SOAR_BLOCK_IP',
       target: indicator,
       containmentId: blockResult.id || blockResult.containmentId,
-      status: 'BLOCKED'
+      status: blockResult.status || 'STAGED',
+      appliedToCluster: blockResult.appliedToCluster === true
     });
   }
 
-  // 3. Automated Retrospective Data Lake Hunt
+  // 5. Automated Retrospective Data Lake Hunt
   let huntMatches = [];
   if (options.runHunt !== false && indicator) {
     try {
@@ -255,7 +363,7 @@ export async function ingestFederatedThreatRecord(signedRecord, options = {}) {
     }
   }
 
-  // 4. Persist to federation store
+  // 6. Persist to federation store
   const recordId = `fed-threat-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const storedRecord = {
     recordId,

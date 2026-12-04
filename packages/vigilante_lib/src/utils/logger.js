@@ -32,8 +32,17 @@ export function writeDebugLog(level, tag, message, details = null) {
 
     entry += '\n';
 
-    // Synchronous append so logs are never lost on immediate exit or crash
-    fs.appendFileSync(LOG_FILE_PATH, entry, 'utf8');
+    // Synchronous append so logs are never lost on immediate exit or crash.
+    // The log carries command lines and error text (R05): it is created
+    // 0600, and a pre-existing world-readable copy is tightened on write
+    // so credentials can no longer sit in a world-readable file.
+    fs.appendFileSync(LOG_FILE_PATH, entry, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.chmodSync(LOG_FILE_PATH, 0o600);
+    } catch {
+      // Best effort only (e.g. a root-owned log): the content redaction in
+      // utils/exec.js is the primary control; the mode is defense in depth.
+    }
   } catch {
     // Fail-safe: silently continue if logging fails
   }

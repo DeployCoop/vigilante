@@ -52,7 +52,7 @@ spec:
             - name: INDEXER_USERNAME
               value: {{ .Values.credentials.indexerUsername | quote }}
             - name: INDEXER_PASSWORD
-              value: {{ .Values.credentials.indexerPassword | quote }}
+              value: {{ required "credentials.indexerPassword is required: set it in your values override (and the matching bcrypt hash in files/internal_users.yml)" .Values.credentials.indexerPassword | quote }}
             - name: FILEBEAT_SSL_VERIFICATION_MODE
               value: full
             - name: SSL_CERTIFICATE_AUTHORITIES
@@ -64,7 +64,7 @@ spec:
             - name: API_USERNAME
               value: {{ .Values.credentials.apiUsername | quote }}
             - name: API_PASSWORD
-              value: {{ .Values.credentials.apiPassword | quote }}
+              value: {{ required "credentials.apiPassword is required: set it in your values override (install generates one when unset)" .Values.credentials.apiPassword | quote }}
           ports:
             - name: events
               containerPort: 1514

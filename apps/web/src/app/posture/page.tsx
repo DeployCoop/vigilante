@@ -195,14 +195,18 @@ export default function PosturePage() {
             </div>
           </div>
 
-          {/* Provenance: the scorecard falls back to sample workloads
-              and default CIS counts when the cluster or saved audits
-              are unavailable, so label sample data as such instead
-              of presenting it as a live score. */}
+          {/* Provenance: with no live pods and no saved audit the
+              scorecard is UNKNOWN — no score is computed at all, so
+              say so instead of claiming sample workloads or default
+              CIS counts. The non-UNKNOWN cases keep their honest
+              labels: live pods vs sample workloads, saved audit vs
+              CIS defaults. */}
           <p className="text-[11px] text-slate-500 font-mono">
             {loading
               ? 'Loading scorecard…'
-              : `Source: ${scorecard?.livePods ? 'live cluster pods' : 'sample workloads — cluster unreachable'} · CIS: ${scorecard?.cisFromAudit ? 'saved kube-bench audit' : 'defaults — no saved audit'}${scorecard?.generatedAt ? ` · Generated ${new Date(scorecard.generatedAt).toLocaleString()}` : ''}`}
+              : scorecard?.grade === 'UNKNOWN'
+                ? `Source: no live data — connect a cluster or run a kube-bench audit${scorecard?.generatedAt ? ` · Generated ${new Date(scorecard.generatedAt).toLocaleString()}` : ''}`
+                : `Source: ${scorecard?.livePods ? 'live cluster pods' : 'sample workloads — cluster unreachable'} · CIS: ${scorecard?.cisFromAudit ? 'saved kube-bench audit' : 'defaults — no saved audit'}${scorecard?.generatedAt ? ` · Generated ${new Date(scorecard.generatedAt).toLocaleString()}` : ''}`}
           </p>
 
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden">
