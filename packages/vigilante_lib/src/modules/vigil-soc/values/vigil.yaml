@@ -114,5 +114,5 @@ ingress:
         - "vigil.{{DOMAIN}}"
 
 secrets:
-  anthropicApiKey: "dummy-key-for-local-dev"
-  postgresPassword: "vigil_dev_password_123"
+  anthropicApiKey: ""  # Set a real key to enable Anthropic-backed features; empty omits the key.
+  postgresPassword: ""  # Generated at install by the vigil-soc module; never ship a default here.

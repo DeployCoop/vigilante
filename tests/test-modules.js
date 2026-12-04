@@ -1,7 +1,21 @@
 import path from 'node:path';
+import os from 'node:os';
 import fs from 'node:fs/promises';
+import { load as yamlLoad } from 'js-yaml';
 import { ModuleRegistry, globalModuleRegistry } from '../src/modules/registry.js';
 import { getDomainHosts } from '../src/engine/hosts.js';
+import {
+  resolveBloodhoundPostgresPassword,
+  resolveBloodhoundNeo4jPassword,
+  resolveBloodhoundAdminPassword,
+  getBloodhoundPostgresPasswordFile,
+  getBloodhoundNeo4jPasswordFile,
+  getBloodhoundAdminPasswordFile
+} from '../src/modules/bloodhound/index.js';
+import {
+  resolveVigilSocPostgresPassword,
+  getVigilPostgresPasswordFile
+} from '../src/modules/vigil-soc/index.js';
 
 async function runTests() {
   console.log('🧪 Testing Modules System & Dependency Resolver...');
@@ -283,6 +297,183 @@ async function runTests() {
     throw new Error(`opencti status with no cluster must be Not Installed, got: ${JSON.stringify(noCluster.status)}`);
   }
   console.log('✔ Test 10 passed: opencti module registered (opensearch dependency), chart pins 7.261127.0, secrets required, endpoints + honest no-cluster status.');
+
+  // Test 11: bloodhound passwords are generated at install, never
+  // published; vigil-soc pgAdmin ships no default and fails closed.
+  const bloodhoundChartValues = yamlLoad(await fs.readFile(
+    path.resolve('src/modules/bloodhound/charts/bloodhound/values.yaml'), 'utf8'));
+  const bloodhoundChartRaw = await fs.readFile(
+    path.resolve('src/modules/bloodhound/charts/bloodhound/values.yaml'), 'utf8');
+  for (const section of ['postgres', 'neo4j', 'admin']) {
+    if (bloodhoundChartValues[section].password !== '') {
+      throw new Error(`bloodhound chart values must leave ${section}.password empty, got: ${JSON.stringify(bloodhoundChartValues[section].password)}`);
+    }
+  }
+  for (const published of ['BloodHoundPostgresSecret123!', 'BloodHoundAdminSecret123!']) {
+    if (bloodhoundChartRaw.includes(published)) {
+      throw new Error(`bloodhound chart values.yaml must not contain the published password ${published}`);
+    }
+  }
+  const bloodhoundModuleValues = yamlLoad(await fs.readFile(
+    path.resolve('src/modules/bloodhound/values/bloodhound.yaml'), 'utf8'));
+  const bloodhoundModuleRaw = await fs.readFile(
+    path.resolve('src/modules/bloodhound/values/bloodhound.yaml'), 'utf8');
+  if (bloodhoundModuleValues.neo4j.password !== '') {
+    throw new Error('bloodhound module values must leave neo4j.password empty');
+  }
+  if (bloodhoundModuleRaw.includes('CustomNeo4jSecurePassword!')) {
+    throw new Error('bloodhound module values must not contain the published Neo4j password');
+  }
+  const bloodhoundExampleRaw = await fs.readFile(
+    path.resolve('values.example/bloodhound/bloodhound.yaml'), 'utf8');
+  if (bloodhoundExampleRaw.includes('CustomNeo4jSecurePassword!')) {
+    throw new Error('bloodhound example values must not contain the published Neo4j password');
+  }
+  // Every template consumption of the three passwords must fail loudly
+  // when the value is missing.
+  const bloodhoundAppTemplate = await fs.readFile(path.resolve('src/modules/bloodhound/charts/bloodhound/templates/app-deployment.yaml'), 'utf8');
+  for (const needle of [
+    'required "postgres.password is required',
+    'required "neo4j.password is required',
+    'required "admin.password is required'
+  ]) {
+    if (!bloodhoundAppTemplate.includes(needle)) {
+      throw new Error(`app-deployment.yaml must require ${needle}`);
+    }
+  }
+  const bloodhoundNeo4jTemplate = await fs.readFile(path.resolve('src/modules/bloodhound/charts/bloodhound/templates/neo4j-deployment.yaml'), 'utf8');
+  if (!bloodhoundNeo4jTemplate.includes('required "neo4j.password is required')) {
+    throw new Error('neo4j-deployment.yaml must require neo4j.password');
+  }
+  const bloodhoundPostgresTemplate = await fs.readFile(path.resolve('src/modules/bloodhound/charts/bloodhound/templates/postgres-statefulset.yaml'), 'utf8');
+  if (!bloodhoundPostgresTemplate.includes('required "postgres.password is required')) {
+    throw new Error('postgres-statefulset.yaml must require postgres.password');
+  }
+  // The module must pass the passwords via a generated --values file,
+  // never --set (visible in ps / exec logs).
+  const bloodhoundSource = await fs.readFile(path.resolve('src/modules/bloodhound/index.js'), 'utf8');
+  for (const leak of ['postgres.password=', 'neo4j.password=', 'admin.password=']) {
+    if (bloodhoundSource.includes(leak)) {
+      throw new Error(`bloodhound module must not pass passwords via --set (${leak})`);
+    }
+  }
+  if (!bloodhoundSource.includes("'--values'") || !bloodhoundSource.includes('resolveBloodhoundPostgresPassword()') || !bloodhoundSource.includes('resolveBloodhoundNeo4jPassword()') || !bloodhoundSource.includes('resolveBloodhoundAdminPassword()')) {
+    throw new Error('bloodhound module must resolve all three passwords and pass them via a generated --values file');
+  }
+  // The three generated passwords are independent, URL-safe (they land
+  // in connection strings), persisted 0600, and reused.
+  const tempXdg = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-test-bloodhound-pw-'));
+  const oldXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = tempXdg;
+  try {
+    const pgPw = await resolveBloodhoundPostgresPassword();
+    const neo4jPw = await resolveBloodhoundNeo4jPassword();
+    const adminPw = await resolveBloodhoundAdminPassword();
+    for (const [name, pw] of [['postgres', pgPw], ['neo4j', neo4jPw], ['admin', adminPw]]) {
+      if (pw.length !== 32 || !/^[A-Za-z0-9_-]+$/.test(pw)) {
+        throw new Error(`bloodhound ${name} password must be 32 URL-safe chars, got: ${JSON.stringify(pw)}`);
+      }
+    }
+    if (pgPw === neo4jPw || pgPw === adminPw || neo4jPw === adminPw) {
+      throw new Error('bloodhound passwords must be independent, not shared');
+    }
+    for (const [name, file] of [['postgres', getBloodhoundPostgresPasswordFile()], ['neo4j', getBloodhoundNeo4jPasswordFile()], ['admin', getBloodhoundAdminPasswordFile()]]) {
+      const stat = await fs.stat(file);
+      if ((stat.mode & 0o777) !== 0o600) {
+        throw new Error(`bloodhound ${name} password file must be 0600, got ${(stat.mode & 0o777).toString(8)}`);
+      }
+    }
+    if ((await resolveBloodhoundPostgresPassword()) !== pgPw || (await resolveBloodhoundNeo4jPassword()) !== neo4jPw || (await resolveBloodhoundAdminPassword()) !== adminPw) {
+      throw new Error('bloodhound password resolves must return the persisted passwords');
+    }
+  } finally {
+    if (oldXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldXdg;
+    await fs.rm(tempXdg, { recursive: true, force: true });
+  }
+  // Vigil-soc pgAdmin: disabled by default, no default password, and the
+  // template already fails loudly when it is enabled without one.
+  const vigilValues = yamlLoad(await fs.readFile(
+    path.resolve('src/modules/vigil-soc/charts/vigil/values.yaml'), 'utf8'));
+  if (vigilValues.pgadmin.enabled !== false) {
+    throw new Error('pgAdmin must stay disabled by default');
+  }
+  if (vigilValues.pgadmin.auth.password !== '') {
+    throw new Error('pgAdmin must ship no default password');
+  }
+  const vigilRaw = await fs.readFile(path.resolve('src/modules/vigil-soc/charts/vigil/values.yaml'), 'utf8');
+  if (vigilRaw.includes('password: "admin"')) {
+    throw new Error('vigil values.yaml must not contain the published pgAdmin password');
+  }
+  const pgadminTemplate = await fs.readFile(path.resolve('src/modules/vigil-soc/charts/vigil/templates/pgadmin-deployment.yaml'), 'utf8');
+  if (!pgadminTemplate.includes('required "pgadmin.auth.password or pgadmin.auth.existingSecret is required"')) {
+    throw new Error('pgadmin-deployment.yaml must require pgadmin.auth.password when no existingSecret is set');
+  }
+  console.log('✔ Test 11 passed: bloodhound passwords generated (independent, URL-safe, 0600, reused) via --values file, templates require them; pgAdmin disabled with no default, fails closed when enabled.');
+
+  // Test 12: vigil-soc Postgres password is generated at install, never
+  // published; Splunk ships no default and fails closed when enabled.
+  const vigilChartValues = yamlLoad(await fs.readFile(
+    path.resolve('src/modules/vigil-soc/charts/vigil/values.yaml'), 'utf8'));
+  if (vigilChartValues.secrets.postgresPassword !== '') {
+    throw new Error('vigil chart values must leave secrets.postgresPassword empty');
+  }
+  if (vigilChartValues.splunk.auth.password !== '') {
+    throw new Error('vigil chart values must leave splunk.auth.password empty');
+  }
+  const vigilChartRaw = await fs.readFile(path.resolve('src/modules/vigil-soc/charts/vigil/values.yaml'), 'utf8');
+  if (vigilChartRaw.includes('change-me-before-production')) {
+    throw new Error('vigil chart values.yaml must not contain the published Postgres password');
+  }
+  const vigilModuleValues = yamlLoad(await fs.readFile(
+    path.resolve('src/modules/vigil-soc/values/vigil.yaml'), 'utf8'));
+  if (vigilModuleValues.secrets.postgresPassword !== '') {
+    throw new Error('vigil module values must leave secrets.postgresPassword empty');
+  }
+  if (vigilModuleValues.secrets.anthropicApiKey !== '') {
+    throw new Error('vigil module values must leave secrets.anthropicApiKey empty');
+  }
+  const vigilModuleRaw = await fs.readFile(path.resolve('src/modules/vigil-soc/values/vigil.yaml'), 'utf8');
+  for (const published of ['vigil_dev_password_123', 'dummy-key-for-local-dev']) {
+    if (vigilModuleRaw.includes(published)) {
+      throw new Error(`vigil module values must not contain ${published}`);
+    }
+  }
+  // The Splunk template already fails loudly when enabled without a
+  // password or an existingSecret.
+  const splunkTemplate = await fs.readFile(path.resolve('src/modules/vigil-soc/charts/vigil/templates/splunk-statefulset.yaml'), 'utf8');
+  if (!splunkTemplate.includes('required "splunk.auth.password or splunk.auth.existingSecret is required"')) {
+    throw new Error('splunk-statefulset.yaml must require splunk.auth.password when no existingSecret is set');
+  }
+  // The module must pass the password via a generated --values file,
+  // never --set.
+  const vigilSource = await fs.readFile(path.resolve('src/modules/vigil-soc/index.js'), 'utf8');
+  if (vigilSource.includes('postgresPassword=')) {
+    throw new Error('vigil-soc module must not pass the password via --set');
+  }
+  if (!vigilSource.includes("'--values'") || !vigilSource.includes('resolveVigilSocPostgresPassword()')) {
+    throw new Error('vigil-soc module must resolve the Postgres password and pass it via a generated --values file');
+  }
+  // The generated password is URL-safe, persisted 0600, and reused.
+  const tempXdgVigil = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-test-vigil-pw-'));
+  const oldXdgVigil = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = tempXdgVigil;
+  try {
+    const pw = await resolveVigilSocPostgresPassword();
+    if (pw.length !== 32 || !/^[A-Za-z0-9_-]+$/.test(pw)) {
+      throw new Error(`vigil postgres password must be 32 URL-safe chars, got: ${JSON.stringify(pw)}`);
+    }
+    const stat = await fs.stat(getVigilPostgresPasswordFile());
+    if ((stat.mode & 0o777) !== 0o600) {
+      throw new Error(`vigil postgres password file must be 0600, got ${(stat.mode & 0o777).toString(8)}`);
+    }
+    if ((await resolveVigilSocPostgresPassword()) !== pw) {
+      throw new Error('vigil postgres password resolve must return the persisted password');
+    }
+  } finally {
+    if (oldXdgVigil === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldXdgVigil;
+    await fs.rm(tempXdgVigil, { recursive: true, force: true });
+  }
+  console.log('✔ Test 12 passed: vigil-soc Postgres password generated (URL-safe, 0600, reused) via --values file; Splunk ships no default and fails closed when enabled; no dummy API key.');
 
   console.log('🎉 All Modules tests passed successfully!');
 }

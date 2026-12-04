@@ -12,7 +12,7 @@ This document details all 12 modular security packages supported by **Vigilante*
 | **`vigil-local`** | Local SOC | Lightweight Local Agent Sandbox for Developers | `https://local.vigilante.local` | None |
 | **`opensearch`** | SIEM / Log | OpenSearch SIEM Analytics & Dashboards | `https://siem.vigilante.local` | `admin` / generated at install |
 | **`wazuh`** | XDR / SIEM | Wazuh Endpoint Security, Indexer & Manager | `https://wazuh.vigilante.local` | `admin` / operator-supplied |
-| **`bloodhound`**| Attack Graph| BloodHound CE + Neo4j Active Directory/K8s Paths| `https://bloodhound.vigilante.local` | `admin` / set in module values |
+| **`bloodhound`**| Attack Graph| BloodHound CE + Neo4j Active Directory/K8s Paths| `https://bloodhound.vigilante.local` | `admin` / generated at install |
 | **`falco`** | Runtime | eBPF Kernel Threat Detection & Container Escapes | In-Cluster DaemonSet | N/A |
 | **`suricata`** | Network IDS | High-Speed Deep Packet Inspection & Threat Rules| In-Cluster DaemonSet / Ingress | N/A |
 | **`zeek`** | Network Meta| Deep Network Protocol Parsing & Forensic Logging | In-Cluster DaemonSet | N/A |
@@ -71,7 +71,7 @@ This document details all 12 modular security packages supported by **Vigilante*
   - Embedded Neo4j graph database instance storing Active Directory and Kubernetes RBAC attack paths.
   - Pre-wired collector endpoints for SharpHound and AzureHound ingest.
 - **Ingress**: `https://bloodhound.vigilante.local`
-- **Credentials**: set in the module values (`values/bloodhound.yaml`) — change the shipped defaults before use.
+- **Credentials**: `admin` / generated at install (stored in `$XDG_CONFIG_HOME/vigilante/bloodhound/admin-password`, mode 0600; never printed)
 
 ---
 

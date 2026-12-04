@@ -594,7 +594,7 @@ secrets:
 
   # DB password. Materialized as POSTGRES_PASSWORD; db-init and app pods
   # consume the discrete POSTGRES_* parts, not an assembled DSN.
-  postgresPassword: "change-me-before-production"
+  postgresPassword: ""  # Generated at install by the vigil-soc module (stored 0600, reused on reinstall); empty here so a missing password fails closed via the template required.
 
   # Required when DEV_MODE=false (see env.example). Generate with:
   #   python -c "import secrets; print(secrets.token_urlsafe(64))"
@@ -921,7 +921,7 @@ splunk:
   auth:
     # Pre-created Secret with key SPLUNK_PASSWORD — overrides .password
     existingSecret: ""
-    password: "changeme123"
+    password: ""  # No shipped default — supply a password or an existingSecret when enabling Splunk; the template requires one.
   # Optional HEC token (empty = Splunk generates one)
   hecToken: ""
   persistence:
@@ -944,7 +944,11 @@ pgadmin:
   auth:
     email: "admin@vigil.local"
     existingSecret: ""
-    password: "admin"
+    # No default: enabling pgAdmin without a password (or an
+    # existingSecret) fails loudly — the pgadmin Secret template
+    # requires pgadmin.auth.password. Set it in your values override
+    # when you enable pgAdmin.
+    password: ""
   resources:
     requests:
       cpu: 100m

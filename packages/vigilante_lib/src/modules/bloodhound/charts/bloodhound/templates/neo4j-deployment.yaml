@@ -25,7 +25,7 @@ spec:
           image: "{{ .Values.neo4j.image.repository }}:{{ .Values.neo4j.image.tag }}"
           env:
             - name: NEO4J_AUTH
-              value: "neo4j/{{ .Values.neo4j.password }}"
+              value: "neo4j/{{ required "neo4j.password is required: set it in your values override (install generates one when unset)" .Values.neo4j.password }}"
           ports:
             - name: bolt
               containerPort: 7687
