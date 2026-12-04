@@ -13,6 +13,7 @@ import {
   loadTournamentEngineFromDisk,
   getTournamentStateFile
 } from '../src/engine/tournament-state.js';
+import { loadHuntManifest } from '../src/engine/hunt.js';
 import { KCTFView } from '../src/ui/KCTFView.js';
 
 console.log('🧪 Testing persisted tournament state loader (live scoreboard data)...');
@@ -116,6 +117,31 @@ const appInstance = render(React.createElement(KCTFView, { domain: 'vigilante.lo
 assert.ok(appInstance);
 appInstance.unmount();
 console.log('✔ Test 6 passed: KCTFView renders headless with persisted tournament state present.');
+
+// Test 7: Hunt findings seed into the loader's engine, so the restored
+// solve matrix includes hunt columns and saved hunt solves restore.
+const huntWriter = new TournamentEngine({
+  id: 'vigilante-kctf-arena',
+  title: 'Vigilante kCTF Cyber Range Tournament',
+  secretKey: 'test-scoreboard-secret'
+});
+const huntManifest = await loadHuntManifest('poisoned-calendar');
+huntWriter.registerHunt(huntManifest);
+huntWriter.start({ durationHours: 4, freezeHoursBeforeEnd: 1 });
+const huntTeam = huntWriter.registerTeam({ name: 'HuntTeam', email: 'h@example.com' });
+const huntSolve = huntWriter.submitHuntAnswer({ teamId: huntTeam.id, huntId: 'poisoned-calendar', findingId: 'rogue-agent', answer: '  MEETBOT ' });
+assert.strictEqual(huntSolve.success, true, 'Fixture hunt answer must score');
+assert.strictEqual(huntSolve.points, 110, 'First-blood hunt finding earns 100 + 10%');
+await fs.writeFile(getTournamentStateFile(), JSON.stringify(huntWriter.exportState(), null, 2), 'utf8');
+const huntLoaded = await loadTournamentEngineFromDisk();
+assert.ok(huntLoaded, 'Persisted hunt state must load');
+const huntMatrix = huntLoaded.getSolveMatrix();
+const huntRow = huntMatrix.matrix.find(r => r.teamName === 'HuntTeam');
+assert.ok(huntRow, 'Hunt team must appear in the matrix');
+assert.strictEqual(huntRow.challenges['hunt-poisoned-calendar-rogue-agent'].solved, true, 'Matrix must show the real hunt solve');
+assert.strictEqual(huntRow.challenges['hunt-poisoned-calendar-rogue-agent'].points, 110, 'Matrix must carry the real hunt points');
+assert.strictEqual(huntLoaded.getLeaderboard()[0].totalScore, 110, 'Leaderboard must carry the real hunt total');
+console.log('✔ Test 7 passed: hunt findings seed into the loader and restore with live solves.');
 
 await fs.rm(tempConfigDir, { recursive: true, force: true });
 console.log('✅ All tournament-state loader tests passed!');

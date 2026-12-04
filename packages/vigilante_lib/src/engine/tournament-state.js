@@ -3,6 +3,7 @@ import path from 'node:path';
 import { TournamentEngine, TOURNAMENT_STATES } from './tournament.js';
 import { CHALLENGE_TEMPLATES } from './kctf.js';
 import { buildAiCtfChallengeCatalog } from './redairange.js';
+import { listHunts, loadHuntManifest } from './hunt.js';
 import { getVigilanteConfigDir } from './config.js';
 
 /**
@@ -55,6 +56,28 @@ function seedChallenges(engine) {
   }
 }
 
+async function seedHunts(engine) {
+  // Same registration the web layer performs at engine creation
+  // (ctf-tournament-server.ts): every finding becomes a tournament
+  // challenge, so the restored solve matrix includes hunt columns and
+  // saved hunt solve counts restore by id. One broken hunt must not
+  // hide the rest — listHunts already skips corrupt manifests, and a
+  // manifest that cannot load is skipped here.
+  let metas;
+  try {
+    metas = await listHunts();
+  } catch {
+    return;
+  }
+  for (const meta of metas) {
+    try {
+      engine.registerHunt(await loadHuntManifest(meta.id));
+    } catch {
+      // Skip a hunt whose manifest cannot load; templates still seed.
+    }
+  }
+}
+
 export async function loadTournamentEngineFromDisk() {
   let raw;
   try {
@@ -78,6 +101,7 @@ export async function loadTournamentEngineFromDisk() {
     title: typeof saved.title === 'string' ? saved.title : 'Vigilante kCTF Cyber Range Tournament'
   });
   seedChallenges(engine);
+  await seedHunts(engine);
 
   if (Object.values(TOURNAMENT_STATES).includes(saved.state)) {
     engine.state = saved.state;
