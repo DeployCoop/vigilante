@@ -41,8 +41,11 @@ async function resolveOpenCtiCredentials({ namespace, clusterName, provider, opt
   }
 
   const kubeEnv = getKubeExecutionEnv();
-  const ctxArgs = await getClusterContextArgs(clusterName, provider);
   try {
+    // Resolve inside the try: a context failure must not fall through to
+    // generating fresh credentials (that would orphan a live Secret).
+    // Non-NotFound errors rethrow below, so install fails loudly.
+    const ctxArgs = await getClusterContextArgs(clusterName, provider);
     const { stdout } = await execa(
       'kubectl',
       ['get', 'secret', SECRET_NAME, '-n', namespace, '-o', 'json', ...ctxArgs],
@@ -237,7 +240,10 @@ export class OpenCtiModule extends BaseModule {
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'opencti';
     const releaseName = isStandardNs ? 'opencti' : `${targetNamespace}-opencti`;
     const kubeEnv = getKubeExecutionEnv();
-    const ctxArgs = await getClusterContextArgs(clusterName, provider);
+    // Resolve lazily inside the PVC try: a context failure must not throw
+    // out of best-effort uninstall. ctxArgs stays [] then, and the kubectl
+    // calls below fail the same way and are ignored, as before.
+    let ctxArgs = [];
 
     if (onLog) onLog(`[opencti] Uninstalling OpenCTI from namespace '${targetNamespace}'...`);
     try {
@@ -247,6 +253,7 @@ export class OpenCtiModule extends BaseModule {
     }
 
     try {
+      ctxArgs = await getClusterContextArgs(clusterName, provider);
       await execa(
         'kubectl',
         [
@@ -282,9 +289,11 @@ export class OpenCtiModule extends BaseModule {
   async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null } = {}) {
     const targetNamespace = namespace || this.namespace;
     const kubeEnv = getKubeExecutionEnv();
-    const ctxArgs = await getClusterContextArgs(clusterName, provider);
 
     try {
+      // Resolve inside the try so a context failure returns Not Installed
+      // (the catch below) instead of throwing out of a status call.
+      const ctxArgs = await getClusterContextArgs(clusterName, provider);
       const { stdout: podsJson } = await execa(
         'kubectl',
         [
