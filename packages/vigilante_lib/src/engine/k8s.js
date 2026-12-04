@@ -211,7 +211,12 @@ export async function getClusterContextArgs(clusterName = 'axonwall-k3s', provid
     if (contexts.includes('k3s')) return ['--context', 'k3s'];
     if (contexts.includes('default')) return ['--context', 'default'];
     return [];
-  } catch {
-    return [];
+  } catch (err) {
+    // M2: a failed context lookup must ERROR, never silently return []
+    // (ambient current context). A bad KUBECONFIG used to make every
+    // caller read whatever cluster happened to be current, with no
+    // error flag. Callers that need a degraded result catch this
+    // themselves; nothing here guesses a context.
+    throw new Error(`Unable to resolve kubectl context for cluster '${clusterName}': ${err.message}`);
   }
 }

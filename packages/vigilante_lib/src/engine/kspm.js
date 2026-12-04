@@ -177,9 +177,14 @@ export function evaluatePodSecurityStandards(podOrPods = []) {
 export async function generateKspmScorecard(options = {}) {
   await ensureVigilanteConfig();
 
-  // 1. Gather live or mock pods
+  // 1. Gather live or mock pods. A failed query is a fact, not an empty
+  // cluster: it must never fall through to the baseline sample workloads
+  // below (M5). Track it so the scorecard can say the query failed
+  // instead of presenting sample-derived numbers as a result.
   let workloadPods = options.pods || null;
   let livePods = Boolean(options.pods);
+  let podsQueryFailed = false;
+  let podsQueryError = null;
   if (!workloadPods) {
     try {
       const widePods = await getPodsWide(options.namespace || null);
@@ -194,8 +199,9 @@ export async function generateKspmScorecard(options = {}) {
           }
         }));
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      podsQueryFailed = true;
+      podsQueryError = err.message;
     }
   }
 
@@ -267,6 +273,43 @@ export async function generateKspmScorecard(options = {}) {
     // fallback
   }
 
+  const cisTotal = Math.max(1, cisPass + cisFail + cisWarn);
+  const cisScore = Math.round((cisPass / cisTotal) * 100);
+
+  // The pod query failed: no PSS input exists, so no overall score can
+  // be computed. Report UNKNOWN (not a sample-derived scorecard) and
+  // keep the real CIS counts only when they came from a saved audit —
+  // the 38/4/2 defaults are not measurements.
+  if (podsQueryFailed) {
+    return {
+      generatedAt: new Date().toISOString(),
+      overallScore: null,
+      postureScore: null,
+      grade: 'UNKNOWN',
+      postureTier: 'UNKNOWN',
+      workloadCount: 0,
+      findings: [],
+      topViolations: [],
+      pssScore: null,
+      livePods: false,
+      cisFromAudit,
+      podsQueryFailed: true,
+      error: `Pod query failed: ${podsQueryError}`,
+      summary: {
+        pss: { privileged: 0, baseline: 0, restricted: 0 },
+        cis: cisFromAudit
+          ? { pass: cisPass, fail: cisFail, warn: cisWarn, score: cisScore }
+          : { pass: 0, fail: 0, warn: 0, score: null }
+      },
+      recommendations: [
+        'Pod query failed: could not list cluster pods, so no Pod Security Standards score can be computed. Fix cluster access and re-run before trusting a posture score.',
+        'Enforce Kubernetes Pod Security Standards (PSS) at Restricted level for non-system workloads.',
+        'Mount all container root filesystems as read-only (readOnlyRootFilesystem: true).',
+        'Drop ALL default Linux capabilities and forbid allowPrivilegeEscalation in securityContext.'
+      ]
+    };
+  }
+
   // No live data at all: neither live pods nor a saved kube-bench audit.
   // Report that honestly instead of fabricating a score from sample
   // workloads and hardcoded CIS counts (38/4/2). A scorecard built on
@@ -286,6 +329,7 @@ export async function generateKspmScorecard(options = {}) {
       pssScore: null,
       livePods: false,
       cisFromAudit: false,
+      podsQueryFailed: false,
       summary: {
         pss: { privileged: 0, baseline: 0, restricted: 0 },
         cis: { pass: 0, fail: 0, warn: 0, score: null }
@@ -298,9 +342,6 @@ export async function generateKspmScorecard(options = {}) {
       ]
     };
   }
-
-  const cisTotal = Math.max(1, cisPass + cisFail + cisWarn);
-  const cisScore = Math.round((cisPass / cisTotal) * 100);
 
   // 4. Calculate Overall Posture Score & Letter Grade
   const overallScore = Math.round((cisScore * 0.5) + (pssResult.pssScore * 0.5));
@@ -330,6 +371,7 @@ export async function generateKspmScorecard(options = {}) {
     // percentages instead. Callers can now label sample data as such.
     livePods,
     cisFromAudit,
+    podsQueryFailed: false,
     summary: {
       pss: pssResult.summary || { privileged: 1, baseline: 2, restricted: workloadPods.length - 3 },
       cis: { pass: cisPass, fail: cisFail, warn: cisWarn, score: cisScore }
@@ -351,6 +393,9 @@ export function generateKspmReport(scorecard) {
   const { grade, overallScore, workloadCount, findings = [], summary = {} } = scorecard;
   const pss = summary.pss || {};
   const cis = summary.cis || {};
+  const queryNote = scorecard.podsQueryFailed
+    ? `\n**Pod Query**: FAILED — ${scorecard.error || 'could not list cluster pods'}\n`
+    : '';
 
   const findingRows = findings.map((f, idx) => {
     return `| ${idx + 1} | \`${f.resource}\` | \`${f.ruleId}\` | **${f.severity}** | ${f.title} | ${f.remediation} |`;
@@ -360,7 +405,7 @@ export function generateKspmReport(scorecard) {
 
 **Generated At**: ${scorecard.generatedAt || new Date().toISOString()}
 **Overall Posture Grade**: **[${grade}]** (${overallScore ?? '—'}/100)
-**Workloads Assessed**: ${workloadCount}
+**Workloads Assessed**: ${workloadCount}${queryNote}
 
 ---
 

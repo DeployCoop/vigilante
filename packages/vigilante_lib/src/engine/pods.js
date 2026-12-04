@@ -96,6 +96,9 @@ export function computePodStatus(pod) {
  * @param {string} [options.clusterName]
  * @param {string} [options.namespace]
  * @returns {Promise<Array<Object>>}
+ * @throws {Error} When the kubectl query fails. A failed query is not an
+ * empty cluster: callers must distinguish the throw from a genuinely
+ * empty (zero-pod) result instead of treating [] as "no pods".
  */
 export async function getPodsWide({ clusterName = 'vigilante-dev', namespace = null } = {}) {
   const args = ['get', 'pods'];
@@ -105,16 +108,19 @@ export async function getPodsWide({ clusterName = 'vigilante-dev', namespace = n
     args.push('-A');
   }
 
-  if (clusterName) {
-    const targetCtx = await resolveKubeContext(clusterName);
-    if (targetCtx) {
-      args.push('--context', targetCtx);
-    }
-  }
-
   args.push('--request-timeout=4s', '-o', 'json');
 
   try {
+    // Context resolution is part of the query: a failure to resolve the
+    // cluster context is a query failure, not a reason to silently
+    // report zero pods (and not a reason to query the ambient context).
+    if (clusterName) {
+      const targetCtx = await resolveKubeContext(clusterName);
+      if (targetCtx) {
+        args.push('--context', targetCtx);
+      }
+    }
+
     const { stdout } = await execa('kubectl', args);
     const parsed = JSON.parse(stdout || '{"items":[]}');
     const items = parsed.items || [];
@@ -154,7 +160,7 @@ export async function getPodsWide({ clusterName = 'vigilante-dev', namespace = n
     });
   } catch (err) {
     logger.debug('PODS:GET', `kubectl get pods query failed: ${err.message}`);
-    return [];
+    throw new Error(`kubectl get pods query failed: ${err.message}`);
   }
 }
 
@@ -209,22 +215,35 @@ export function watchPodsWide({
 
   async function poll() {
     if (!active) return;
+    let pods;
     try {
-      const pods = await getPodsWide({ clusterName, namespace });
-      if (active && onUpdate) {
-        if (!lastPods || !arePodsEqual(lastPods, pods)) {
-          lastPods = pods;
-          onUpdate(pods);
-        }
-      }
+      pods = await getPodsWide({ clusterName, namespace });
     } catch (err) {
+      // Cluster/query errors reach onError. Previously unreachable: the
+      // old getPodsWide never threw, so this branch only ever saw
+      // onUpdate throws, misreported as poll errors.
       if (active && onError) {
         onError(err);
       }
-    } finally {
       if (active) {
         timerId = setTimeout(poll, intervalMs);
       }
+      return;
+    }
+    if (active && onUpdate) {
+      if (!lastPods || !arePodsEqual(lastPods, pods)) {
+        lastPods = pods;
+        try {
+          onUpdate(pods);
+        } catch (err) {
+          // A throwing onUpdate callback is the caller's bug, not a poll
+          // error: log it, do not report it via onError, keep polling.
+          logger.warn('PODS:WATCH', `onUpdate callback threw: ${err.message}`);
+        }
+      }
+    }
+    if (active) {
+      timerId = setTimeout(poll, intervalMs);
     }
   }
 

@@ -1,3 +1,4 @@
+import assert from 'node:assert';
 import {
   formatAge,
   computePodStatus,
@@ -84,12 +85,27 @@ async function runTests() {
   }
   console.log('✔ Test 2 passed: computePodStatus accurately reflects kubectl pod states.');
 
-  // Test 3: getPodsWide schema verification (handles both active cluster and offline fallback)
-  const pods = await getPodsWide({ clusterName: 'vigilante-dev' });
-  if (!Array.isArray(pods)) {
-    throw new Error('getPodsWide should return an Array');
+  // Test 3: getPodsWide distinguishes a failed query from an empty result
+  // (M5): it throws on a kubectl failure instead of returning a silent [].
+  // With a live cluster it returns the pod array; without one it throws
+  // an informative error. Either way it must never silently report zero.
+  let podsResult;
+  let podsError = null;
+  try {
+    podsResult = await getPodsWide({ clusterName: 'vigilante-dev' });
+  } catch (err) {
+    podsError = err;
   }
-  console.log(`✔ Test 3 passed: getPodsWide returned valid array (${pods.length} pods detected).`);
+  if (podsError) {
+    assert.ok(
+      /kubectl get pods query failed/.test(podsError.message),
+      `getPodsWide failure must name the query, got: ${podsError.message}`
+    );
+    console.log(`✔ Test 3 passed: getPodsWide throws an informative error without a cluster (${podsError.message}).`);
+  } else {
+    assert.ok(Array.isArray(podsResult), 'getPodsWide should return an Array');
+    console.log(`✔ Test 3 passed: getPodsWide returned valid array (${podsResult.length} pods detected).`);
+  }
 
   // Test 4: arePodsEqual diffing
   const listA = [{ namespace: 'ns', name: 'p1', ready: '1/1', status: 'Running', restarts: 0, age: '1m', ip: '1.2.3.4', node: 'n1' }];
@@ -125,6 +141,31 @@ async function runTests() {
   openPodShellInteractive({ namespace: null, podName: null });
   openInSystemPager(null, 'test.txt');
   console.log('✔ Test 6 passed: Interactive pod action helpers handle edge cases safely.');
+
+  // Test 7: watchPodsWide routes cluster errors to onError (M5) and never
+  // delivers an empty update for a dead cluster. With a live cluster it
+  // delivers real updates instead.
+  const watchErrors = [];
+  let watchUpdates = 0;
+  const stopWatch2 = watchPodsWide({
+    clusterName: 'vigilante-dev',
+    intervalMs: 100,
+    onUpdate: () => { watchUpdates += 1; },
+    onError: (err) => { watchErrors.push(err); }
+  });
+  await new Promise(r => setTimeout(r, 350));
+  stopWatch2();
+  if (watchErrors.length > 0) {
+    assert.ok(
+      /kubectl get pods query failed/.test(watchErrors[0].message),
+      `watchPodsWide onError must carry the query failure, got: ${watchErrors[0].message}`
+    );
+    assert.strictEqual(watchUpdates, 0, 'A failed poll must not deliver an empty update');
+    console.log(`✔ Test 7 passed: watchPodsWide reports the cluster error via onError (${watchErrors[0].message}).`);
+  } else {
+    assert.ok(watchUpdates > 0, 'With a live cluster the watcher must deliver updates');
+    console.log('✔ Test 7 passed: watchPodsWide delivers live updates with no cluster error.');
+  }
 
   console.log('🎉 All Pods Engine tests passed successfully!');
 }

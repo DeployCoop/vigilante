@@ -112,6 +112,21 @@ async function runTests() {
   await fs.rm(testDir, { recursive: true, force: true });
   console.log(`✔ Test 5 passed: plantBreadcrumbs generated realistic AWS, Kubeconfig, and bash lures.`);
 
+  // Test 6: stop() resolves promptly with a silent client connected (H3).
+  // Before the fix, server.close() waited forever: the SSH handler sends a
+  // banner and awaits data, so a client that connects and stays silent held
+  // its socket open and stop() never resolved.
+  const hangDecoy = await startDecoyService(DECOY_TYPES.SSH, 0, { onAlert: () => {} });
+  const silentClient = net.createConnection({ port: hangDecoy.port });
+  await new Promise((resolve) => silentClient.once('data', resolve)); // banner received, client stays silent
+  const stopDone = await Promise.race([
+    hangDecoy.stop().then(() => 'stopped'),
+    new Promise((resolve) => setTimeout(() => resolve('TIMEOUT'), 10000))
+  ]);
+  assert.strictEqual(stopDone, 'stopped', 'stop() must resolve promptly with a silent client connected');
+  silentClient.destroy();
+  console.log(`✔ Test 6 passed: stop() resolved promptly with a silent client connected (H3).`);
+
   console.log('🎉 All Dynamic Ephemeral Honeynet & Breadcrumb Mesh tests passed successfully!');
 }
 

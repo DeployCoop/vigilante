@@ -122,6 +122,15 @@ export async function startDecoyService(serviceType, port = 0, options = {}) {
     });
   }
 
+  // Track open sockets so stop() can close them: server.close() alone waits
+  // for every connection to end, and a silent client holds its socket open
+  // forever (SSH banner sent, awaiting data) — that is the H3 hang.
+  const sockets = new Set();
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+
   await new Promise((resolve, reject) => {
     server.listen(port, () => {
       allocatedPort = server.address().port;
@@ -135,7 +144,20 @@ export async function startDecoyService(serviceType, port = 0, options = {}) {
     type,
     port: allocatedPort,
     server,
-    stop: () => new Promise(res => server.close(res))
+    stop: () => new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      const timer = setTimeout(() => {
+        // Last resort: force-close anything still holding the server open.
+        try { server.closeAllConnections?.(); } catch {}
+        for (const socket of sockets) { try { socket.destroy(); } catch {} }
+        finish();
+      }, 5000);
+      if (typeof timer.unref === 'function') timer.unref();
+      try { server.closeAllConnections?.(); } catch {}
+      for (const socket of sockets) { try { socket.destroy(); } catch {} }
+      server.close(() => { clearTimeout(timer); finish(); });
+    })
   };
 }
 

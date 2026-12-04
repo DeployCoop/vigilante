@@ -14,7 +14,9 @@ import {
   createCluster,
   deleteCluster,
   listClusters,
+  createK3sCluster,
   createK3dCluster,
+  getClusterInfo,
   K3D_NODE_IMAGE,
   KUBECTL_TIMEOUT_MS
 } from '../packages/vigilante_lib/src/engine/cluster.js';
@@ -25,6 +27,92 @@ import {
   listInstances,
   deleteInstance
 } from '../packages/vigilante_lib/src/engine/instances.js';
+
+// Fake kubectl/k3d binaries for the M1/M2/M3 tests. The kubectl script
+// dispatches on argv and reads its behavior from FAKE_* env vars:
+//   FAKE_CONTEXTS        newline-separated names for `config get-contexts -o name`
+//   FAKE_CURRENT_CONTEXT value for `config current-context`
+//   FAKE_NODES_JSON      JSON for `get nodes ... -o json`
+//   FAKE_WAIT_OK=1       `kubectl wait` succeeds (otherwise fails)
+//   FAKE_READY_OK=1      /readyz returns ok and `get namespaces` lists default
+const FAKE_KUBECTL_SCRIPT = `#!/bin/sh
+case "$*" in
+  "config get-contexts"*) printf '%s\\n' "$FAKE_CONTEXTS" ;;
+  "config current-context"*) printf '%s\\n' "$FAKE_CURRENT_CONTEXT" ;;
+  "config use-context"*) exit 0 ;;
+  "wait --for=condition=Ready"*) if [ "$FAKE_WAIT_OK" = "1" ]; then exit 0; else exit 1; fi ;;
+  "get --raw /readyz"*) if [ "$FAKE_READY_OK" = "1" ]; then printf 'ok'; else exit 1; fi ;;
+  "get namespaces"*) if [ "$FAKE_READY_OK" = "1" ]; then printf 'NAME\\ndefault\\n'; else exit 1; fi ;;
+  "get nodes"*) printf '%s' "$FAKE_NODES_JSON" ;;
+  *) exit 1 ;;
+esac
+`;
+
+const FAKE_KUBECTL_FAILING = `#!/bin/sh
+exit 1
+`;
+
+const FAKE_K3D_SCRIPT = `#!/bin/sh
+case "$*" in
+  "cluster list -o json") printf '[]' ;;
+  "cluster create"*) exit 0 ;;
+  "cluster start"*) exit 0 ;;
+  *) exit 1 ;;
+esac
+`;
+
+// One k3s node, as `kubectl get nodes -o json` would return it.
+const FAKE_K3S_NODES_JSON = JSON.stringify({ items: [{
+  metadata: { name: 'node1', labels: { 'node-role.kubernetes.io/control-plane': '' } },
+  status: {
+    conditions: [{ type: 'Ready', status: 'True' }],
+    nodeInfo: { kubeletVersion: 'v1.32.3+k3s1' }
+  }
+}] });
+
+// Run fn with fake kubectl/k3d binaries first on PATH and the given
+// FAKE_* env vars set. KUBECONFIG and VIGILANTE_CLUSTER_NAME are cleared
+// for the duration (a stale value would change resolution) and PATH/env
+// are restored afterwards.
+async function withFakeBinaries({ kubectl = null, k3d = null, env = {} }, fn) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-fake-bin-'));
+  const origPath = process.env.PATH;
+  const savedEnv = {};
+  for (const key of Object.keys(env)) {
+    savedEnv[key] = process.env[key];
+    if (env[key] === undefined) delete process.env[key];
+    else process.env[key] = env[key];
+  }
+  const savedKubeconfig = process.env.KUBECONFIG;
+  delete process.env.KUBECONFIG;
+  const savedClusterName = process.env.VIGILANTE_CLUSTER_NAME;
+  delete process.env.VIGILANTE_CLUSTER_NAME;
+  try {
+    if (kubectl) {
+      const p = path.join(dir, 'kubectl');
+      await fs.writeFile(p, kubectl, 'utf8');
+      await fs.chmod(p, 0o755);
+    }
+    if (k3d) {
+      const p = path.join(dir, 'k3d');
+      await fs.writeFile(p, k3d, 'utf8');
+      await fs.chmod(p, 0o755);
+    }
+    process.env.PATH = `${dir}:${origPath}`;
+    return await fn();
+  } finally {
+    process.env.PATH = origPath;
+    for (const key of Object.keys(env)) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    if (savedKubeconfig === undefined) delete process.env.KUBECONFIG;
+    else process.env.KUBECONFIG = savedKubeconfig;
+    if (savedClusterName === undefined) delete process.env.VIGILANTE_CLUSTER_NAME;
+    else process.env.VIGILANTE_CLUSTER_NAME = savedClusterName;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
 
 async function run() {
   console.log('🧪 Testing K3S / K3D Cluster Provider Engine...');
@@ -39,28 +127,74 @@ async function run() {
   assert(typeof detection.kubectlK3sConnected === 'boolean', 'kubectlK3sConnected must be boolean');
   console.log(`✔ Test 1 passed: detectK3sAvailability returned valid detection state (available: ${detection.available}).`);
 
-  // Test 2: getClusterContext string resolver
-  // NOTE: the no-provider default used to be 'k3d'; the Nov 1
-  // k3s-default change made it 'k3s' (getClusterContext defaults
-  // provider to 'k3s'), and this expectation was never updated.
+  // Test 2: getClusterContext string resolver — the SYNC constructor
+  // (no kubectl lookup): the provider defaults to 'k3s'.
   assert.strictEqual(getClusterContext('prod-soc', 'k3s'), 'k3s-prod-soc');
   assert.strictEqual(getClusterContext('prod-soc', 'k3d'), 'k3d-prod-soc');
   assert.strictEqual(getClusterContext('prod-soc'), 'k3s-prod-soc');
   console.log('✔ Test 2 passed: getClusterContext correctly formats context names per provider.');
 
-  // Test 3: resolveKubeContext
-  const k3dCtx = await resolveKubeContext('vigilante-dev', 'k3d');
-  assert.strictEqual(k3dCtx, 'k3d-vigilante-dev');
-  const k3sCtx = await resolveKubeContext('vigilante-dev', 'k3s');
-  assert(typeof k3sCtx === 'string' || k3sCtx === null, 'resolveKubeContext for k3s returned string or null');
-  console.log(`✔ Test 3 passed: resolveKubeContext resolved contexts (k3d: ${k3dCtx}, k3s: ${k3sCtx}).`);
+  // Test 3: resolveKubeContext — M2: a failed lookup must throw, never
+  // silently fall back to 'default' (or 'k3d-<name>'). With a kubectl
+  // that answers, resolution follows the documented precedence.
+  {
+    // A kubectl that fails outright: lookup fails -> throws, for every
+    // provider shape (deterministic; does not depend on whether the host
+    // happens to have a kubectl binary).
+    await withFakeBinaries({ kubectl: FAKE_KUBECTL_FAILING }, async () => {
+      await assert.rejects(resolveKubeContext('vigilante-dev', 'k3d'), /Unable to resolve kubectl context/);
+      await assert.rejects(resolveKubeContext('vigilante-dev', 'k3s'), /Unable to resolve kubectl context/);
+      await assert.rejects(resolveKubeContext('vigilante-dev', null), /Unable to resolve kubectl context/);
+    });
 
-  // Test 4: getClusterContextArgs
-  const k3dArgs = await getClusterContextArgs('vigilante-dev', 'k3d');
-  assert(Array.isArray(k3dArgs), 'getClusterContextArgs must return array');
-  const k3sArgs = await getClusterContextArgs('vigilante-dev', 'k3s');
-  assert(Array.isArray(k3sArgs), 'getClusterContextArgs for k3s must return array');
-  console.log('✔ Test 4 passed: getClusterContextArgs returns valid argv arrays.');
+    // Fake kubectl with a context list: precedence is honored.
+    await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'k3d-vigilante-dev\ndefault',
+      FAKE_CURRENT_CONTEXT: 'default'
+    } }, async () => {
+      assert.strictEqual(await resolveKubeContext('vigilante-dev', 'k3d'), 'k3d-vigilante-dev');
+      assert.strictEqual(await resolveKubeContext('vigilante-dev', null), 'k3d-vigilante-dev');
+    });
+    await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'k3s-my-cluster\nk3s\ndefault',
+      FAKE_CURRENT_CONTEXT: 'default'
+    } }, async () => {
+      assert.strictEqual(await resolveKubeContext('my-cluster', 'k3s'), 'k3s-my-cluster');
+      assert.strictEqual(await resolveKubeContext('other', 'k3s'), 'k3s');
+    });
+    await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'default',
+      FAKE_CURRENT_CONTEXT: 'default'
+    } }, async () => {
+      assert.strictEqual(await resolveKubeContext('other', 'k3s'), 'default');
+    });
+    console.log('✔ Test 3 passed: resolveKubeContext throws on lookup failure and resolves real contexts by precedence.');
+  }
+
+  // Test 4: getClusterContextArgs — M2: same rule as
+  // resolveKubeContext (throw on lookup failure, real context argv
+  // when kubectl answers).
+  {
+    await withFakeBinaries({ kubectl: FAKE_KUBECTL_FAILING }, async () => {
+      await assert.rejects(getClusterContextArgs('vigilante-dev', 'k3d'), /Unable to resolve kubectl context/);
+      await assert.rejects(getClusterContextArgs('vigilante-dev', 'k3s'), /Unable to resolve kubectl context/);
+      await assert.rejects(getClusterContextArgs('vigilante-dev', null), /Unable to resolve kubectl context/);
+    });
+    await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'k3d-vigilante-dev\ndefault',
+      FAKE_CURRENT_CONTEXT: 'default'
+    } }, async () => {
+      assert.deepStrictEqual(await getClusterContextArgs('vigilante-dev', 'k3d'), ['--context', 'k3d-vigilante-dev']);
+      assert.deepStrictEqual(await getClusterContextArgs('vigilante-dev', null), ['--context', 'k3d-vigilante-dev']);
+    });
+    await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'k3s\ndefault',
+      FAKE_CURRENT_CONTEXT: 'default'
+    } }, async () => {
+      assert.deepStrictEqual(await getClusterContextArgs('any', 'k3s'), ['--context', 'k3s']);
+    });
+    console.log('✔ Test 4 passed: getClusterContextArgs throws on lookup failure and returns real context argv.');
+  }
 
   // Test 5: checkPrereqs ignores docker and k3d when provider === 'k3s'
   const k3sPrereqs = await checkPrereqs({ provider: 'k3s' });
@@ -155,6 +289,136 @@ async function run() {
   assert.strictEqual(K3D_NODE_IMAGE, 'rancher/k3s:v1.32.3-k3s1');
   assert.ok(clusterSrc.includes(`'--image', K3D_NODE_IMAGE`), 'createK3dCluster must pass --image to k3d cluster create');
   console.log('✔ Test 10 passed: k3d node image pinned to rancher/k3s:v1.32.3-k3s1.');
+
+  // Test 11: M1 — createK3sCluster surfaces readiness failure instead
+  // of reporting 'ready'. readyTimeoutMs keeps the API probe fast in
+  // tests (default 60000ms in production).
+  {
+    // Node wait fails + API never ready -> not_ready, with a reason
+    // naming both failed checks.
+    const notReady = await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'default',
+      FAKE_CURRENT_CONTEXT: 'default',
+      FAKE_NODES_JSON: FAKE_K3S_NODES_JSON
+      // FAKE_WAIT_OK / FAKE_READY_OK unset: both probes fail.
+    } }, () => createK3sCluster('axonwall-k3s', { readyTimeoutMs: 500 }));
+    assert.strictEqual(notReady.status, 'not_ready');
+    assert.match(notReady.reason, /nodes did not reach Ready state/);
+    assert.match(notReady.reason, /API server did not become ready/);
+
+    // Both probes pass -> ready.
+    const ready = await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'default',
+      FAKE_CURRENT_CONTEXT: 'default',
+      FAKE_NODES_JSON: FAKE_K3S_NODES_JSON,
+      FAKE_WAIT_OK: '1',
+      FAKE_READY_OK: '1'
+    } }, () => createK3sCluster('axonwall-k3s', { readyTimeoutMs: 500 }));
+    assert.strictEqual(ready.status, 'ready');
+    console.log('✔ Test 11 passed: createK3sCluster returns not_ready (with reason) when readiness fails, ready when it passes.');
+  }
+
+  // Test 12: M1 — createK3dCluster surfaces readiness failure instead
+  // of reporting 'created'.
+  {
+    const notReady = await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, k3d: FAKE_K3D_SCRIPT, env: {
+      FAKE_CONTEXTS: 'default',
+      FAKE_CURRENT_CONTEXT: 'default'
+    } }, () => createK3dCluster('test-cluster', { readyTimeoutMs: 500 }));
+    assert.strictEqual(notReady.status, 'not_ready');
+    assert.match(notReady.reason, /nodes did not reach Ready state/);
+    assert.match(notReady.reason, /API server did not become ready/);
+
+    const created = await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, k3d: FAKE_K3D_SCRIPT, env: {
+      FAKE_CONTEXTS: 'default',
+      FAKE_CURRENT_CONTEXT: 'default',
+      FAKE_WAIT_OK: '1',
+      FAKE_READY_OK: '1'
+    } }, () => createK3dCluster('test-cluster', { readyTimeoutMs: 500 }));
+    assert.strictEqual(created.status, 'created');
+    console.log('✔ Test 12 passed: createK3dCluster returns not_ready (with reason) when readiness fails, created when it passes.');
+  }
+
+  // Test 13: M3 — getClusterInfo never fabricates a running k3s cluster.
+  {
+    // No k3s anywhere: kubectl answers contexts, the node list is empty
+    // and non-k3s -> exists:false, zero servers (the old code returned
+    // exists:true with serversRunning:1 here).
+    const absent = await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'minikube',
+      FAKE_CURRENT_CONTEXT: 'minikube',
+      FAKE_NODES_JSON: '{"items":[]}'
+    } }, () => getClusterInfo('vigilante-dev', null));
+    assert.strictEqual(absent.exists, false);
+    assert.strictEqual(absent.provider, 'k3s');
+    assert.strictEqual(absent.serversRunning, 0);
+    assert.strictEqual(absent.serversCount, 0);
+    assert.strictEqual(absent.kubectlConnected, false);
+    assert.deepStrictEqual(absent.nodes, []);
+
+    // k3s IS present but under another name: a name mismatch is still
+    // exists:false, not the fabricated fallback.
+    const mismatch = await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'default',
+      FAKE_CURRENT_CONTEXT: 'default',
+      FAKE_NODES_JSON: FAKE_K3S_NODES_JSON
+    } }, () => getClusterInfo('other-cluster', 'k3s'));
+    assert.strictEqual(mismatch.exists, false);
+    assert.strictEqual(mismatch.serversRunning, 0);
+
+    // The matching name reports the real running cluster.
+    const present = await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+      FAKE_CONTEXTS: 'default',
+      FAKE_CURRENT_CONTEXT: 'default',
+      FAKE_NODES_JSON: FAKE_K3S_NODES_JSON
+    } }, () => getClusterInfo('axonwall-k3s', 'k3s'));
+    assert.strictEqual(present.exists, true);
+    assert.strictEqual(present.serversRunning, 1);
+    assert.strictEqual(present.serversCount, 1);
+    assert.strictEqual(present.kubectlConnected, true);
+    assert.strictEqual(present.nodes.length, 1);
+    assert.strictEqual(present.nodes[0].status, 'Ready');
+
+    // kubectl itself is broken (M2): a status query reports, it does
+    // not throw — exists:false with the reason recorded, never a probe
+    // against a guessed context and never a fabricated cluster.
+    const broken = await withFakeBinaries({ kubectl: FAKE_KUBECTL_FAILING }, () =>
+      getClusterInfo('axonwall-k3s', 'k3s'));
+    assert.strictEqual(broken.exists, false);
+    assert.strictEqual(broken.serversRunning, 0);
+    assert.strictEqual(broken.kubectlConnected, false);
+    assert.match(broken.error, /Unable to resolve kubectl context/);
+    console.log('✔ Test 13 passed: getClusterInfo reports exists:false with zero servers when no k3s cluster matches, and the real cluster when it does.');
+  }
+
+  // Test 14: M3 — listInstances matches a k3s instance to the live
+  // cluster by NAME only. The old provider fallback matched every k3s
+  // instance to the host's single k3s entry.
+  {
+    const testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-k3s-xattrib-'));
+    const originalConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = testDir;
+    try {
+      await saveInstanceMetadata('inst-match', { clusterName: 'axonwall-k3s', provider: 'k3s' });
+      await saveInstanceMetadata('inst-other', { clusterName: 'other-cluster', provider: 'k3s' });
+      const instances = await withFakeBinaries({ kubectl: FAKE_KUBECTL_SCRIPT, env: {
+        FAKE_CONTEXTS: 'default',
+        FAKE_CURRENT_CONTEXT: 'default',
+        FAKE_NODES_JSON: FAKE_K3S_NODES_JSON
+      } }, () => listInstances());
+      const match = instances.find(i => i.instanceName === 'inst-match');
+      const other = instances.find(i => i.instanceName === 'inst-other');
+      assert.ok(match && other, 'both instances must be listed');
+      assert.strictEqual(match.k3dStatus, 'running');
+      assert.strictEqual(match.serversRunning, 1);
+      assert.strictEqual(other.k3dStatus, 'not_created');
+      assert.strictEqual(other.serversRunning, 0);
+      console.log('✔ Test 14 passed: listInstances attributes the live k3s cluster by name only.');
+    } finally {
+      process.env.XDG_CONFIG_HOME = originalConfigHome;
+      await fs.rm(testDir, { recursive: true, force: true });
+    }
+  }
 
   console.log('🎉 All K3S / K3D Cluster Provider tests passed successfully!');
 }

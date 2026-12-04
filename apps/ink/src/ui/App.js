@@ -526,12 +526,21 @@ const AppContent = ({
       addLog(`Initializing ${clusterProvider.toUpperCase()} cluster target '${clusterName}'...`);
       const httpPort = cfg.defaults?.httpPort;
       const httpsPort = cfg.defaults?.httpsPort;
-      await createCluster(clusterName, {
+      const clusterResult = await createCluster(clusterName, {
         provider: clusterProvider,
         httpPort,
         httpsPort,
         onLog: (msg) => addLog(msg)
       });
+      if (clusterResult?.status === 'not_ready') {
+        // M1: createCluster reports not_ready instead of claiming ready.
+        // Abort like a failed prereq step — module installs onto a cluster
+        // whose API server never became ready would only cascade errors.
+        const reason = clusterResult.reason || 'Cluster did not become ready';
+        updateTask('cluster', { status: 'error', error: reason });
+        addLog(`[cluster] Cluster '${clusterName}' did not become ready: ${reason}. Check the cluster and re-run.`);
+        throw new Error(`Cluster '${clusterName}' did not become ready: ${reason}`);
+      }
       updateTask('cluster', { status: 'done' });
 
       // Step 5: Modules

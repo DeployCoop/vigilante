@@ -522,8 +522,10 @@ export async function provisionAiCtfChallenge({
 
   if (!mock) {
     const kubeEnv = getKubeExecutionEnv();
-    const ctxArgs = await getClusterContextArgs(clusterName, provider);
     try {
+      // Resolve inside the try so a context failure is reported as a
+      // provisioning failure (the catch below wraps it), not a bare throw.
+      const ctxArgs = await getClusterContextArgs(clusterName, provider);
       const { stdout: podNameRaw } = await execa(
         'kubectl',
         [

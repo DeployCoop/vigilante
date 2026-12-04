@@ -153,7 +153,10 @@ export class RedAiRangeModule extends BaseModule {
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'redairange';
     const releaseName = isStandardNs ? 'redairange' : `${targetNamespace}-redairange`;
     const kubeEnv = getKubeExecutionEnv();
-    const ctxArgs = await getClusterContextArgs(clusterName, provider);
+    // Resolve lazily inside the PVC try: a context failure must not throw
+    // out of best-effort uninstall. ctxArgs stays [] then, and the kubectl
+    // calls below fail the same way and are ignored, as before.
+    let ctxArgs = [];
 
     if (onLog) onLog(`[redairange] Uninstalling RedAiRange from namespace '${targetNamespace}'...`);
     try {
@@ -163,6 +166,7 @@ export class RedAiRangeModule extends BaseModule {
     }
 
     try {
+      ctxArgs = await getClusterContextArgs(clusterName, provider);
       await execa(
         'kubectl',
         [
@@ -198,9 +202,11 @@ export class RedAiRangeModule extends BaseModule {
   async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null } = {}) {
     const targetNamespace = namespace || this.namespace;
     const kubeEnv = getKubeExecutionEnv();
-    const ctxArgs = await getClusterContextArgs(clusterName, provider);
 
     try {
+      // Resolve inside the try so a context failure returns Not Installed
+      // (the catch below) instead of throwing out of a status call.
+      const ctxArgs = await getClusterContextArgs(clusterName, provider);
       const { stdout: podsJson } = await execa(
         'kubectl',
         [

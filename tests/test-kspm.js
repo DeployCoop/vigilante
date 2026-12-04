@@ -123,12 +123,22 @@ async function runTests() {
   assert.deepStrictEqual(unknown.findings, []);
   assert.strictEqual(unknown.summary.cis.pass, 0);
   assert.strictEqual(unknown.summary.cis.score, null);
+  // M5: in this environment the UNKNOWN comes from a failed pod query
+  // (no cluster), not from an empty one — the scorecard must say so.
+  assert.strictEqual(unknown.podsQueryFailed, true, 'Failed-query scorecard must flag podsQueryFailed');
+  assert.ok(typeof unknown.error === 'string' && unknown.error.length > 0, 'Failed-query scorecard must carry the error');
   const unknownMd = generateKspmReport(unknown);
   assert.ok(unknownMd.includes('[UNKNOWN]'), 'UNKNOWN report must label the grade');
   assert.ok(!unknownMd.includes('null/100'), 'UNKNOWN report must not print a null score');
+  assert.ok(unknownMd.includes('Pod Query') && unknownMd.includes('FAILED'), 'Failed-query report must name the failed query');
   console.log('✔ Test 5 passed: No-data scorecard reports UNKNOWN with no fabricated score.');
 
-  console.log('🎉 ALL 5 KSPM POSTURE TESTS PASSED SUCCESSFULLY!\n');
+  // Test 6: M5 — explicitly supplied pods never touch the cluster query,
+  // so the scorecard must not claim a query failure.
+  assert.strictEqual(scorecard.podsQueryFailed, false, 'Explicitly supplied pods must not report a query failure');
+  console.log('✔ Test 6 passed: explicit-pod scorecard reports no query failure.');
+
+  console.log('🎉 ALL 6 KSPM POSTURE TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

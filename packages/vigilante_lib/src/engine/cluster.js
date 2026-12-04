@@ -135,8 +135,14 @@ export async function resolveKubeContext(clusterName = 'axonwall-k3s', provider 
     if (contexts.includes('default')) return 'default';
     const { stdout: cur } = await execa('kubectl', ['config', 'current-context'], { env: kubeEnv, timeout: KUBECTL_TIMEOUT_MS });
     return cur.trim() || 'default';
-  } catch {
-    return provider === 'k3d' ? `k3d-${clusterName}` : 'default';
+  } catch (err) {
+    // M2: a failed context lookup must ERROR, never silently fall back
+    // to 'default' (or 'k3d-<name>'). A bad KUBECONFIG used to resolve
+    // to the ambient default context, so callers read another cluster's
+    // resources with no error flag. Callers that need a degraded result
+    // catch this themselves (web routes 500, TUI workflows set a fatal
+    // error, MCP tools surface an SDK error); nothing here guesses.
+    throw new Error(`Unable to resolve kubectl context for cluster '${clusterName}': ${err.message}`);
   }
 }
 
@@ -159,7 +165,7 @@ export function getClusterContext(clusterName = 'axonwall-k3s', provider = 'k3s'
  * @param {Object} [options]
  */
 export async function createK3sCluster(clusterName = 'axonwall-k3s', options = {}) {
-  const { onLog = null } = options;
+  const { onLog = null, readyTimeoutMs = 60000 } = options;
 
   if (onLog) onLog(`[k3s] Initializing K3s cluster target '${clusterName}'...`);
 
@@ -197,17 +203,40 @@ export async function createK3sCluster(clusterName = 'axonwall-k3s', options = {
     }
   }
 
-  // Wait for all nodes to be ready
+  // Wait for all nodes to be ready. M1: a failed wait used to be logged
+  // as a note and the function still returned 'ready'. The wait outcome
+  // is a readiness signal now — 'ready' requires both the node wait and
+  // the API-server probe to pass.
+  let nodesReady = false;
   if (onLog) onLog(`[k3s] Waiting for Kubernetes nodes to reach Ready state...`);
   try {
     const ctxArgs = targetContext ? ['--context', targetContext] : [];
     await execa('kubectl', ['wait', '--for=condition=Ready', 'nodes', '--all', '--timeout=120s', ...ctxArgs], { timeout: KUBECTL_WAIT_TIMEOUT_MS });
+    nodesReady = true;
   } catch (err) {
     if (onLog) onLog(`[k3s] Note: Nodes status check returned: ${err.message}`);
   }
 
-  // Ensure Kubernetes API server is fully warmed up and responsive
-  await waitForApiServerReady(clusterName, 60000, onLog);
+  // Ensure Kubernetes API server is fully warmed up and responsive.
+  // Its boolean used to be discarded, so a dead API server still
+  // reported 'ready'.
+  const apiReady = await waitForApiServerReady(clusterName, readyTimeoutMs, onLog);
+
+  if (!nodesReady || !apiReady) {
+    const reasons = [];
+    if (!nodesReady) reasons.push('nodes did not reach Ready state');
+    if (!apiReady) reasons.push('API server did not become ready');
+    const reason = reasons.join('; ');
+    if (onLog) onLog(`[k3s] Cluster target '${clusterName}' is NOT ready: ${reason}.`);
+    return {
+      status: 'not_ready',
+      provider: 'k3s',
+      clusterName,
+      servers: 1,
+      agents: 0,
+      reason
+    };
+  }
 
   if (onLog) onLog(`[k3s] ✔ K3s cluster target '${clusterName}' is ready for chart deployments.`);
 
@@ -333,7 +362,8 @@ export async function createK3dCluster(clusterName = 'vigilante-dev', options = 
     httpsPort = 443,
     agents = 1,
     servers = 1,
-    onLog = null
+    onLog = null,
+    readyTimeoutMs = 60000
   } = options;
 
   for (const [label, port] of [['httpPort', httpPort], ['httpsPort', httpsPort]]) {
@@ -403,16 +433,38 @@ export async function createK3dCluster(clusterName = 'vigilante-dev', options = 
     // context switch fallback
   }
 
-  // Wait for all nodes to be ready
+  // Wait for all nodes to be ready. M1: a failed wait used to be
+  // swallowed and the function still returned 'created', and the
+  // API-server probe's boolean was discarded. 'created' requires both
+  // to pass; otherwise the cluster exists but is not ready, and the
+  // caller is told so instead of being handed a ready cluster.
+  let nodesReady = false;
   if (onLog) onLog('Waiting for Kubernetes nodes to reach Ready state...');
   try {
     await execa('kubectl', ['wait', '--for=condition=Ready', 'nodes', '--all', '--timeout=120s'], { timeout: KUBECTL_WAIT_TIMEOUT_MS });
-  } catch {
-    // Non-fatal if timeout or condition isn't reached immediately
+    nodesReady = true;
+  } catch (err) {
+    if (onLog) onLog(`Note: Nodes status check returned: ${err.message}`);
   }
 
   // Ensure Kubernetes API server is fully warmed up and responsive
-  await waitForApiServerReady(clusterName, 60000, onLog);
+  const apiReady = await waitForApiServerReady(clusterName, readyTimeoutMs, onLog);
+
+  if (!nodesReady || !apiReady) {
+    const reasons = [];
+    if (!nodesReady) reasons.push('nodes did not reach Ready state');
+    if (!apiReady) reasons.push('API server did not become ready');
+    const reason = reasons.join('; ');
+    if (onLog) onLog(`Cluster '${clusterName}' was created but is NOT ready: ${reason}.`);
+    return {
+      status: 'not_ready',
+      provider: 'k3d',
+      clusterName,
+      servers,
+      agents,
+      reason
+    };
+  }
 
   return {
     status: 'created',
@@ -456,17 +508,55 @@ export async function deleteK3dCluster(clusterName = 'vigilante-dev', options = 
  * @param {string} [provider=null] - 'k3d' | 'k3s' | null
  */
 export async function getClusterInfo(clusterName = 'vigilante-dev', provider = null) {
-  const targetContext = await resolveKubeContext(clusterName, provider);
+  // M2: context resolution failure is a status fact, not a reason to
+  // guess a context — and not a reason to throw out of a status query.
+  // A status query reports the world; when kubectl cannot even tell us
+  // which cluster this is, the honest report is exists:false with the
+  // reason recorded, never a fabricated running cluster and never a
+  // probe against the ambient context. (Data queries — getPodsWide and
+  // friends — throw instead; see pods.js.)
+  let targetContext;
+  try {
+    targetContext = await resolveKubeContext(clusterName, provider);
+  } catch (err) {
+    return {
+      exists: false,
+      provider: provider || 'unknown',
+      clusterName,
+      serversRunning: 0,
+      serversCount: 0,
+      agentsRunning: 0,
+      agentsCount: 0,
+      nodes: [],
+      kubectlConnected: false,
+      error: err.message
+    };
+  }
   const isK3s = provider === 'k3s' || (targetContext && !targetContext.startsWith('k3d-'));
 
   if (isK3s) {
     const k3sClusters = await listK3sClusters();
-    const cluster = k3sClusters.find(c => c.name === clusterName || c.name === 'k3s-default') || {
-      serversRunning: 1,
-      serversCount: 1,
-      agentsRunning: 0,
-      agentsCount: 0
-    };
+    const cluster = k3sClusters.find(c => c.name === clusterName || c.name === 'k3s-default');
+
+    // M3: the old code fell back to a fabricated {serversRunning: 1,
+    // serversCount: 1} when no k3s cluster matched, and returned
+    // exists: true unconditionally — a host with no k3s at all reported
+    // a running cluster. No match means no cluster by that name: mirror
+    // the k3d branch and say so, without probing nodes for a cluster
+    // that does not exist.
+    if (!cluster) {
+      return {
+        exists: false,
+        provider: 'k3s',
+        clusterName,
+        serversRunning: 0,
+        serversCount: 0,
+        agentsRunning: 0,
+        agentsCount: 0,
+        nodes: [],
+        kubectlConnected: false
+      };
+    }
 
     let nodes = [];
     let kubectlConnected = false;
