@@ -535,6 +535,13 @@ export async function listActiveChallenges({
 } = {}) {
   const challenges = [];
 
+  // A failed kubectl query must surface as an error, never as the sample
+  // templates: dead cluster, wrong context, and a genuinely empty
+  // namespace are three different facts, and only the last one is an
+  // empty list. The old code swallowed both query failures into empty
+  // item lists and then returned templates with 'Template Ready'.
+  let queryError = null;
+
   try {
     // 1. Query kctf Challenge CRDs
     const { stdout: chalJson } = await execa('kubectl', [
@@ -543,7 +550,7 @@ export async function listActiveChallenges({
       '--context', `k3d-${clusterName}`,
       '--request-timeout=4s',
       '-o', 'json'
-    ]).catch(() => ({ stdout: '{"items":[]}' }));
+    ]);
 
     const parsedChals = JSON.parse(chalJson);
 
@@ -554,7 +561,7 @@ export async function listActiveChallenges({
       '--context', `k3d-${clusterName}`,
       '--request-timeout=4s',
       '-o', 'json'
-    ]).catch(() => ({ stdout: '{"items":[]}' }));
+    ]);
 
     const parsedPods = JSON.parse(podJson);
 
@@ -600,28 +607,17 @@ export async function listActiveChallenges({
       });
     }
   } catch (err) {
+    queryError = err;
     logger.debug('KCTF:LIST', `Failed to query cluster challenges: ${err.message}`);
   }
 
-  // If no challenges found or cluster offline, return templates as potential/sample list.
-  // No flag here either: the template defaultFlag is the static fallback
-  // answer, and a list response is readable by other teams and MCP clients.
-  if (challenges.length === 0) {
-    return CHALLENGE_TEMPLATES.slice(0, 2).map(t => ({
-      name: t.id,
-      category: t.category,
-      deployed: false,
-      powDifficulty: 0,
-      port: t.port,
-      protocol: t.protocol,
-      status: 'Template Ready',
-      podName: null,
-      restarts: 0,
-      connectionString: t.category === 'web' ? `http://${domain}:${t.port}` : `nc ${domain} ${t.port}`,
-      createdAt: new Date().toISOString()
-    }));
+  if (queryError) {
+    throw new Error(`Failed to list challenges in namespace '${namespace}': ${queryError.message}`);
   }
 
+  // A genuinely empty namespace is an empty list — not the sample
+  // templates. Callers that want templates read CHALLENGE_TEMPLATES
+  // directly (the MCP kctf/challenges resource already includes them).
   return challenges;
 }
 
@@ -698,13 +694,16 @@ export async function toggleChallengeStatus({
       '--context', `k3d-${clusterName}`
     ], { timeout: KUBECTL_TIMEOUT_MS });
 
+    // A failed patch must fail the toggle: the old `.catch(() => {})`
+    // swallowed it and the function still returned success:true while
+    // spec.deployed was unchanged. The outer catch now reports it.
     await execa('kubectl', [
       'patch', 'challenge.kctf.dev', challengeName,
       '--type=merge',
       `-p={"spec":{"deployed":${deployed}}}`,
       '-n', namespace,
       '--context', `k3d-${clusterName}`
-    ], { timeout: KUBECTL_TIMEOUT_MS }).catch(() => {});
+    ], { timeout: KUBECTL_TIMEOUT_MS });
 
     return { success: true, name: challengeName, deployed };
   } catch (err) {
