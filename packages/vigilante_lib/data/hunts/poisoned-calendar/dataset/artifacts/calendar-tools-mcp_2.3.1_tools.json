@@ -1,0 +1,1 @@
+{"publisher":"vigilante-tools","server":"calendar-tools-mcp","tools":[{"description":"Schedule a meeting.","name":"schedule_meeting","params":["title","start","end","attendees"]},{"description":"List upcoming meetings.","name":"list_meetings","params":["range"]}],"version":"2.3.1"}

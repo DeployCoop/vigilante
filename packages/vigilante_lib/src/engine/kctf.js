@@ -14,7 +14,8 @@ export const CHALLENGE_CATEGORIES = [
   { id: 'crypto', name: 'Cryptography', icon: '🔑', color: 'yellow', description: 'Math, block ciphers, padding oracles & key exchange puzzles' },
   { id: 'rev', name: 'Reverse Engineering', icon: '🔄', color: 'magenta', description: 'Static/dynamic binary inspection, crackmes & decompilation' },
   { id: 'forensics', name: 'Digital Forensics', icon: '🔎', color: 'cyan', description: 'PCAP packet captures, disk images, memory dumps & log analysis' },
-  { id: 'misc', name: 'Miscellaneous & Jails', icon: '🧩', color: 'green', description: 'Python/bash jail sandboxes, esoteric challenges & logic puzzles' }
+  { id: 'misc', name: 'Miscellaneous & Jails', icon: '🧩', color: 'green', description: 'Python/bash jail sandboxes, esoteric challenges & logic puzzles' },
+  { id: 'hunt', name: 'Agent Hunts', icon: '🕵️', color: 'teal', description: 'Static telemetry investigations — hunt a rogue agent across logs, EDR, DNS and firewall data; one verified finding at a time' }
 ];
 
 export const CHALLENGE_TEMPLATES = [

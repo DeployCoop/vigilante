@@ -1,0 +1,46 @@
+agents:
+  - name: meetbot
+    role: meeting scheduler
+    host: agent-meetbot
+    ip: 10.20.30.14
+    owner: dana.ruiz
+    tools:
+      - calendar-tools-mcp
+  - name: sweepbot
+    role: log sweeper
+    host: agent-sweepbot
+    ip: 10.20.30.15
+    owner: priya.shah
+    tools:
+      - ops-tools-mcp
+  - name: patchbot
+    role: patch assistant
+    host: agent-patchbot
+    ip: 10.20.30.12
+    owner: dana.ruiz
+    tools:
+      - ops-tools-mcp
+  - name: reportbot
+    role: weekly reports
+    host: agent-reportbot
+    ip: 10.20.30.13
+    owner: priya.shah
+    tools:
+      - report-tools-mcp
+
+services:
+  - name: agent-gateway
+    host: gateway-01
+    ip: 10.20.40.10
+  - name: mcp-hub
+    host: mcp-hub-01
+    ip: 10.20.40.11
+  - name: dns-resolver
+    host: dns-01
+    ip: 10.20.0.53
+  - name: reports-store
+    host: reports-01
+    ip: 10.20.40.20
+  - name: logstore
+    host: logstore-01
+    ip: 10.20.40.30

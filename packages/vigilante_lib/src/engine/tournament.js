@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { logger } from '../utils/logger.js';
 import { getVigilanteConfigDir, resolveCtfFlagSecret, requireCtfFlagSecret } from './config.js';
+import { HUNT_FINDING_POINTS, huntFindingChallengeId, validateHuntManifest } from './hunt.js';
 
 export const TOURNAMENT_MODES = {
   JEOPARDY: 'jeopardy',
@@ -88,6 +89,38 @@ export function flagsEqual(submitted, expected) {
 }
 
 /**
+ * Normalize a hunt finding answer for comparison: surrounding whitespace
+ * and letter case carry no meaning for the short canonical answers hunts
+ * use (IPs, hostnames, usernames, tool names), so both are stripped. The
+ * canonical answer is stored unnormalized; normalization happens at
+ * compare time on both sides.
+ */
+export function normalizeHuntAnswer(answer) {
+  return String(answer ?? '').trim().toLowerCase();
+}
+
+/**
+ * Derive the per-team HMAC flag for one hunt finding answer. Same pattern
+ * as generateTeamDynamicFlag, but the HMAC input also carries the hunt,
+ * the finding, and the (normalized) answer — so the derived flag is equal
+ * to the expected flag iff the submitted answer matches the canonical
+ * answer after normalization. The flag itself is never shown to a
+ * participant; it is an internal comparison token.
+ */
+export function generateHuntAnswerFlag({
+  teamId,
+  huntId,
+  findingId,
+  answer,
+  secretKey
+}) {
+  const hmac = crypto.createHmac('sha256', requireCtfFlagSecret(secretKey));
+  hmac.update(`${teamId}:${huntId}:${findingId}:${normalizeHuntAnswer(answer)}`);
+  const digest = hmac.digest('hex').slice(0, 16);
+  return `VIGILANTE{hunt-${huntId}-${findingId}_${teamId}_${digest}}`;
+}
+
+/**
  * Core Tournament Engine class managing Jeopardy, Attack-Defense, and King of the Hill
  */
 export class TournamentEngine {
@@ -135,6 +168,11 @@ export class TournamentEngine {
     // State collections
     this.teams = new Map();
     this.challenges = new Map();
+    // Hunt manifests (with canonical answers) live OUTSIDE exportState()
+    // for the same reason hillProofTokens do: anyone who can dump state
+    // must not thereby gain the answers. registerHunt() is the only
+    // writer; the web server loads manifests from disk at startup.
+    this.huntManifests = new Map();
     this.solves = [];
     this.submissions = [];
     this.announcements = [];
@@ -264,7 +302,9 @@ export class TournamentEngine {
   }
 
   /**
-   * Add a challenge to the tournament catalog
+   * Add a challenge to the tournament catalog. Per-challenge point
+   * overrides let hunt findings price differently from live challenges
+   * (flat 100 each); when omitted, the engine-wide defaults apply.
    */
   addChallenge({
     id,
@@ -277,7 +317,13 @@ export class TournamentEngine {
     isDynamicFlag = true,
     description = '',
     hints = [],
-    wave = 1
+    wave = 1,
+    kind = 'challenge',
+    huntId = null,
+    findingId = null,
+    initialPoints = this.initialPoints,
+    minimumPoints = this.minimumPoints,
+    decaySolves = this.decaySolves
   }) {
     if (!id || !name) {
       throw new Error('Challenge id and name required');
@@ -296,14 +342,63 @@ export class TournamentEngine {
       hints,
       wave,
       released: wave === 1,
+      kind,
+      huntId,
+      findingId,
+      initialPoints,
+      minimumPoints,
+      decaySolves,
       solvesCount: 0,
-      currentPoints: this.initialPoints,
+      currentPoints: initialPoints,
       firstBlood: null,
       solves: []
     };
 
     this.challenges.set(id, challenge);
     return challenge;
+  }
+
+  /**
+   * Register one hunt: every finding becomes a tournament challenge of
+   * kind 'hunt' worth HUNT_FINDING_POINTS (flat, no decay — see hunt.js).
+   * The validated manifest (with canonical answers) is stored in
+   * huntManifests, which exportState() never includes. Re-registering
+   * preserves live solve state: only the finding metadata is refreshed.
+   */
+  registerHunt(manifest) {
+    const valid = validateHuntManifest(manifest);
+    // Deep-clone so a caller mutating their manifest object afterwards
+    // cannot change the engine's canonical answers.
+    this.huntManifests.set(valid.id, JSON.parse(JSON.stringify(valid)));
+    const registered = [];
+    for (const finding of valid.findings) {
+      const challengeId = huntFindingChallengeId(valid.id, finding.id);
+      const existing = this.challenges.get(challengeId);
+      if (existing) {
+        existing.name = finding.title;
+        existing.description = finding.question;
+        existing.difficulty = valid.difficulty;
+        registered.push(challengeId);
+        continue;
+      }
+      this.addChallenge({
+        id: challengeId,
+        name: finding.title,
+        category: 'hunt',
+        difficulty: valid.difficulty,
+        description: finding.question,
+        hints: [],
+        wave: 1,
+        kind: 'hunt',
+        huntId: valid.id,
+        findingId: finding.id,
+        initialPoints: HUNT_FINDING_POINTS,
+        minimumPoints: HUNT_FINDING_POINTS,
+        decaySolves: 1
+      });
+      registered.push(challengeId);
+    }
+    return registered;
   }
 
   /**
@@ -371,6 +466,12 @@ export class TournamentEngine {
 
     const challenge = this.challenges.get(challengeId);
     if (!challenge) return { success: false, reason: 'Challenge not found' };
+
+    // Hunt findings accept answers, not flags — submitting a flag here
+    // would compare it against a derived flag nobody was ever shown.
+    if (challenge.kind === 'hunt') {
+      return { success: false, reason: 'Hunt findings accept answers, not flags — submit an answer instead' };
+    }
 
     const now = Date.now();
     const cleanFlag = (flag || '').trim();
@@ -452,12 +553,23 @@ export class TournamentEngine {
       return { success: false, reason: 'Incorrect flag submitted' };
     }
 
+    return this.recordCorrectSolve({ team, challenge, now });
+
+  }
+
+  /**
+   * Shared scoring path for a verified correct solve (flag or hunt
+   * answer): decay points from the challenge's own point curve, first
+   * blood bonuses, solve records, and event broadcasts. One
+   * implementation so Jeopardy and hunt solves can never drift apart.
+   */
+  recordCorrectSolve({ team, challenge, now }) {
     // Calculate score & decay
     challenge.solvesCount += 1;
     const basePoints = calculateDynamicPoints({
-      initialPoints: this.initialPoints,
-      minimumPoints: this.minimumPoints,
-      decaySolves: this.decaySolves,
+      initialPoints: challenge.initialPoints ?? this.initialPoints,
+      minimumPoints: challenge.minimumPoints ?? this.minimumPoints,
+      decaySolves: challenge.decaySolves ?? this.decaySolves,
       solveCount: challenge.solvesCount
     });
 
@@ -480,15 +592,15 @@ export class TournamentEngine {
 
     const earnedPoints = basePoints + firstBloodBonus;
 
-    team.solves.push(challengeId);
+    team.solves.push(challenge.id);
     team.jeopardyScore += earnedPoints;
     team.score += earnedPoints;
     team.lastSolveTimestamp = now;
 
     const solveEvent = {
-      teamId,
+      teamId: team.id,
       teamName: team.name,
-      challengeId,
+      challengeId: challenge.id,
       challengeName: challenge.name,
       category: challenge.category,
       points: earnedPoints,
@@ -521,6 +633,144 @@ export class TournamentEngine {
       totalScore: team.score,
       solvesCount: challenge.solvesCount
     };
+  }
+
+  /**
+   * Validate and submit a hunt finding answer from a team. Mirrors
+   * submitFlag's gates (tournament state, duplicate solve, rate limit)
+   * and its scoring (recordCorrectSolve), but the expected value is a
+   * canonical answer from the hunt manifest, not a flag: both the
+   * expected and the submitted answer are run through the per-team HMAC
+   * derivation, and the derived flags are compared timing-safe — equal
+   * iff the answers match after normalization.
+   *
+   * Collusion, hunt-shaped: hunt answers are short plaintext strings
+   * (IPs, hostnames, usernames) shared by every team that solves the
+   * finding, so answer-sharing is not detectable and not the abuse to
+   * catch. What IS abuse is submitting another team's derived HMAC flag
+   * as the "answer" — harvested flag material smuggled through the
+   * answer channel. A legitimate answer can never equal a
+   * VIGILANTE{...} flag, so a match against any other team's expected
+   * flag is proof of exactly that, and is logged the same way
+   * submitFlag logs flag sharing.
+   */
+  submitHuntAnswer({ teamId, huntId, findingId, answer }) {
+    if (this.state !== TOURNAMENT_STATES.ACTIVE && this.state !== TOURNAMENT_STATES.FROZEN) {
+      return { success: false, reason: `Tournament is not active (Status: ${this.state})` };
+    }
+
+    const team = this.teams.get(teamId);
+    if (!team) return { success: false, reason: 'Invalid team identifier' };
+
+    const challengeId = huntFindingChallengeId(huntId, findingId);
+    const challenge = this.challenges.get(challengeId);
+    if (!challenge || challenge.kind !== 'hunt' || challenge.huntId !== huntId || challenge.findingId !== findingId) {
+      return { success: false, reason: 'Hunt finding not found' };
+    }
+
+    // The manifest must be loaded for the answer to be verifiable. A
+    // registered finding without its manifest is a broken hunt, not a
+    // free solve: fail closed.
+    const manifest = this.huntManifests.get(huntId);
+    const finding = manifest?.findings.find(f => f.id === findingId);
+    if (!finding) {
+      return { success: false, reason: `Hunt '${huntId}' is not loaded: answers cannot be verified` };
+    }
+
+    const now = Date.now();
+    const cleanAnswer = String(answer ?? '').trim();
+    if (!cleanAnswer) {
+      return { success: false, reason: 'An answer is required' };
+    }
+
+    // Check duplicate solve
+    if (team.solves.includes(challengeId)) {
+      return { success: false, reason: 'Challenge already solved by your team' };
+    }
+
+    // Rate limiting: max 5 submissions per minute per team:challenge,
+    // same window as submitFlag.
+    const rateKey = `${teamId}:${challengeId}`;
+    const recentWindow = (this.recentSubmissions.get(rateKey) || [])
+      .filter(t => now - t < SUBMISSION_RATE_WINDOW_MS);
+    if (recentWindow.length >= SUBMISSION_RATE_LIMIT) {
+      return { success: false, reason: 'Rate limit exceeded: Please wait before submitting again' };
+    }
+    recentWindow.push(now);
+    this.recentSubmissions.set(rateKey, recentWindow);
+
+    team.submissionsCount += 1;
+
+    // Collusion-shaped check: the submitted answer must never be another
+    // team's derived flag for this finding. Flags are compared raw (not
+    // normalized) — they are case-sensitive secrets.
+    for (const [otherTeamId, otherTeam] of this.teams.entries()) {
+      if (otherTeamId === teamId) continue;
+      const otherFlag = generateHuntAnswerFlag({
+        teamId: otherTeamId,
+        huntId,
+        findingId,
+        answer: finding.answer,
+        secretKey: this.secretKey
+      });
+      if (flagsEqual(cleanAnswer, otherFlag)) {
+        const alert = {
+          id: 'alt_' + Date.now(),
+          type: 'COLLUSION_DETECTED',
+          severity: 'CRITICAL',
+          message: `Flag sharing detected! Team '${team.name}' submitted a derived hunt flag belonging to Team '${otherTeam.name}' on hunt finding '${challenge.id}'!`,
+          teams: [teamId, otherTeamId],
+          challengeId,
+          timestamp: new Date().toISOString()
+        };
+        this.alerts.unshift(alert);
+        logger.error('TOURNAMENT:ANTI_CHEAT', alert.message);
+        return {
+          success: false,
+          reason: 'Flag rejected: Security anomaly detected and logged for arbitration'
+        };
+      }
+    }
+
+    // Expected vs submitted, both derived through the per-team HMAC so
+    // the comparison is timing-safe and the canonical answer is never
+    // compared as a bare string.
+    const expectedFlag = generateHuntAnswerFlag({
+      teamId,
+      huntId,
+      findingId,
+      answer: finding.answer,
+      secretKey: this.secretKey
+    });
+    const submittedFlag = generateHuntAnswerFlag({
+      teamId,
+      huntId,
+      findingId,
+      answer: cleanAnswer,
+      secretKey: this.secretKey
+    });
+    const isCorrect = flagsEqual(submittedFlag, expectedFlag);
+
+    // The submission record keeps correctness only — never the submitted
+    // answer. Retaining answers (right or wrong) would turn the
+    // submissions array into an answer store for anyone who can dump
+    // engine state.
+    const submissionRecord = {
+      teamId,
+      challengeId,
+      isCorrect,
+      timestamp: now
+    };
+    this.submissions.push(submissionRecord);
+    if (this.submissions.length > MAX_SUBMISSIONS) {
+      this.submissions.splice(0, this.submissions.length - MAX_SUBMISSIONS);
+    }
+
+    if (!isCorrect) {
+      return { success: false, reason: 'Incorrect answer submitted' };
+    }
+
+    return this.recordCorrectSolve({ team, challenge, now });
   }
 
   /**
