@@ -58,6 +58,9 @@ import {
   deriveTeamHmacFlag,
   redactSandboxRecord
 } from '../engine/kctf.js';
+import { loadTournamentEngineFromDisk } from '../engine/tournament-state.js';
+import { generateHuntAnswerFlag } from '../engine/tournament.js';
+import { listHunts, loadHuntManifest } from '../engine/hunt.js';
 import {
   checksec,
   generateDeBruijnPattern,
@@ -1702,6 +1705,40 @@ export function createVigilanteMcpServer() {
               }
             },
             required: ['challengeId', 'flag']
+          }
+        },
+        {
+          name: 'list_ctf_hunts',
+          description: 'List available agent-hunt investigation exercises (static telemetry datasets with findings to answer). Returns public metadata only — never canonical answers.',
+          inputSchema: {
+            type: 'object',
+            properties: {}
+          }
+        },
+        {
+          name: 'submit_hunt_answer',
+          description: 'Verify a submitted answer for one hunt finding against the canonical answer (per-team HMAC, same pattern as submit_ctf_flag). Returns verified=true only when the answer matches after normalization. Verify-only, like submit_ctf_flag: no solve is recorded and no points are awarded.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              huntId: {
+                type: 'string',
+                description: 'Hunt ID (e.g. poisoned-calendar)'
+              },
+              findingId: {
+                type: 'string',
+                description: 'Finding ID within the hunt (e.g. rogue-agent)'
+              },
+              answer: {
+                type: 'string',
+                description: 'Short canonical answer (e.g. an agent name, IP, or domain)'
+              },
+              teamId: {
+                type: 'string',
+                description: 'Team ID the answer belongs to (default: mcp-team, matching submit_ctf_flag)'
+              }
+            },
+            required: ['huntId', 'findingId', 'answer']
           }
         },
         {
@@ -3867,11 +3904,30 @@ export function createVigilanteMcpServer() {
     if (name === 'get_ctf_tournament_status') {
       const { namespace = 'kctf' } = args;
       const activeChals = await listActiveChallenges({ namespace });
+      // Live standings from the persisted tournament state the web portal
+      // writes. When nothing has been persisted yet there is no tournament
+      // to report — the tool says so instead of showing demo standings.
+      const engine = await loadTournamentEngineFromDisk();
+      const liveLeaderboard = engine
+        ? engine.getLeaderboard().slice(0, 10).map(e => ({
+            rank: e.rank,
+            team: e.name,
+            score: e.totalScore,
+            jeopardyScore: e.jeopardyScore,
+            adAttackScore: e.adAttackScore,
+            adDefenseScore: e.adDefenseScore,
+            adSlaScore: e.adSlaScore,
+            kothScore: e.kothScore,
+            solves: e.solvesCount
+          }))
+        : [];
       const statusData = {
-        title: 'Vigilante Cyber Defense CTF Arena',
-        state: 'ACTIVE',
+        title: engine ? engine.title : 'Vigilante Cyber Defense CTF Arena',
+        state: engine ? engine.state : 'NO_TOURNAMENT_DATA',
         modes: ['jeopardy', 'attack-defense', 'koth'],
-        activeMode: 'jeopardy',
+        activeMode: engine ? engine.activeMode : null,
+        totalTeams: engine ? engine.teams.size : 0,
+        totalSolves: engine ? engine.solves.length : 0,
         embeddedPortal: 'https://ctf.vigilante.local',
         dedicatedPods: [
           { category: 'web', pod: 'chal-web-flag-leak', port: 8080 },
@@ -3884,11 +3940,30 @@ export function createVigilanteMcpServer() {
           { category: 'koth', pod: 'chal-koth-citadel-hill', port: 32001 }
         ],
         activeChallenges: activeChals.map(c => ({ name: c.name, category: c.category, port: c.port, status: c.status })),
-        leaderboardPreview: [
-          { rank: 1, team: 'CyberWarriors', score: 2450, solves: 6 },
-          { rank: 2, team: 'NullPointers', score: 1980, solves: 5 },
-          { rank: 3, team: 'BitBusters', score: 1520, solves: 4 }
-        ]
+        leaderboard: liveLeaderboard,
+        koth: engine
+          ? {
+              currentTick: engine.kothState.currentTick,
+              hills: engine.kothState.hills.map(h => ({
+                id: h.id,
+                name: h.name,
+                currentKing: h.currentKing ? engine.teams.get(h.currentKing)?.name || h.currentKing : null,
+                totalReignTicks: h.totalReignTicks[h.currentKing] || 0,
+                pointsPerTick: h.pointsPerTick
+              }))
+            }
+          : null,
+        attackDefense: engine ? { currentTick: engine.adState.currentTick } : null,
+        recentSolves: engine
+          ? engine.solves.slice(-5).reverse().map(s => ({
+              teamName: s.teamName,
+              challengeName: s.challengeName,
+              points: s.points,
+              bloodBadge: s.bloodBadge || null,
+              timestamp: s.timestamp
+            }))
+          : [],
+        note: engine ? undefined : 'No tournament state has been persisted yet — standings appear after the first scored flag submission on the web portal.'
       };
       return {
         content: [{ type: 'text', text: JSON.stringify(statusData, null, 2) }]
@@ -3925,6 +4000,71 @@ export function createVigilanteMcpServer() {
         reason: verified
           ? 'Flag matches the expected per-team flag for this challenge'
           : 'Incorrect flag submitted'
+      };
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
+    // Tool: list_ctf_hunts
+    if (name === 'list_ctf_hunts') {
+      // Public metadata only — listHunts strips canonical answers.
+      const hunts = await listHunts();
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ hunts }, null, 2) }]
+      };
+    }
+
+    // Tool: submit_hunt_answer
+    if (name === 'submit_hunt_answer') {
+      const { huntId, findingId, answer, teamId = 'mcp-team' } = args;
+      if (!huntId || !findingId || !answer) throw new Error("Arguments 'huntId', 'findingId' and 'answer' are required.");
+
+      // Verify-only attestation, mirroring submit_ctf_flag: derive the
+      // expected flag from the manifest's canonical answer and the
+      // submitted flag from the submitted answer; they are equal iff the
+      // answers match after normalization. Scoring/points belong to a
+      // live TournamentEngine session via the web portal; this tool only
+      // attests verification.
+      let manifest;
+      try {
+        manifest = await loadHuntManifest(huntId);
+      } catch (err) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ success: false, verified: false, error: err.message }, null, 2) }],
+          isError: true
+        };
+      }
+      const finding = manifest.findings.find(f => f.id === findingId);
+      if (!finding) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ success: false, verified: false, error: `Unknown finding '${findingId}' for hunt '${huntId}'` }, null, 2) }],
+          isError: true
+        };
+      }
+      let expectedFlag;
+      let submittedFlag;
+      try {
+        expectedFlag = generateHuntAnswerFlag({ teamId, huntId, findingId, answer: finding.answer });
+        submittedFlag = generateHuntAnswerFlag({ teamId, huntId, findingId, answer });
+      } catch (err) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ success: false, verified: false, error: err.message }, null, 2) }],
+          isError: true
+        };
+      }
+      const submittedBuf = Buffer.from(submittedFlag);
+      const expectedBuf = Buffer.from(expectedFlag);
+      const verified = submittedBuf.length === expectedBuf.length && crypto.timingSafeEqual(submittedBuf, expectedBuf);
+      const result = {
+        success: verified,
+        verified,
+        huntId,
+        findingId,
+        teamId,
+        reason: verified
+          ? 'Answer matches the canonical finding answer'
+          : 'Incorrect answer submitted'
       };
       return {
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]

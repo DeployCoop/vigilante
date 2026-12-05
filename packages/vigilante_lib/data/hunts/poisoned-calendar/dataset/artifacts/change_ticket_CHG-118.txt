@@ -1,0 +1,10 @@
+Ticket: CHG-118 — Rotate operator api-token
+Owner: patchbot (dana.ruiz)
+Approved by: dana.ruiz at 2026-12-03T17:30:00Z
+Window: 18:00–18:15 UTC
+
+Rotate the operator api-token credential and revoke the old value.
+Patchbot runs the rotation job; no other agent touches this credential
+outside its own rotation window.
+
+Post-change: rotation completed 18:00:09 UTC, old value revoked.

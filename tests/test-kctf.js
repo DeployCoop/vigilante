@@ -109,7 +109,7 @@ const {
   activeSandboxesRegistry
 } = await import('../src/engine/kctf.js');
 
-assert.strictEqual(CHALLENGE_CATEGORIES.length, 6, 'Must define 6 challenge categories');
+assert.strictEqual(CHALLENGE_CATEGORIES.length, 7, 'Must define 7 challenge categories');
 const categoryIds = CHALLENGE_CATEGORIES.map(c => c.id);
 assert.ok(categoryIds.includes('web'), 'Must include web');
 assert.ok(categoryIds.includes('pwn'), 'Must include pwn');
@@ -117,6 +117,7 @@ assert.ok(categoryIds.includes('crypto'), 'Must include crypto');
 assert.ok(categoryIds.includes('rev'), 'Must include rev');
 assert.ok(categoryIds.includes('forensics'), 'Must include forensics');
 assert.ok(categoryIds.includes('misc'), 'Must include misc');
+assert.ok(categoryIds.includes('hunt'), 'Must include hunt (static telemetry investigations)');
 
 assert.ok(CHALLENGE_TEMPLATES.length >= 10, 'Must include rich library of starter templates');
 const pwnTemplate = CHALLENGE_TEMPLATES.find(t => t.id === 'pwn-nsjail-echo');

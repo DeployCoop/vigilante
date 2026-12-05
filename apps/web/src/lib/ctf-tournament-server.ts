@@ -3,6 +3,7 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { TournamentEngine, TOURNAMENT_STATES } from 'vigilante_lib/engine/tournament.js';
 import { CHALLENGE_TEMPLATES } from 'vigilante_lib/engine/kctf.js';
+import { listHunts, loadHuntManifest } from 'vigilante_lib/engine/hunt.js';
 import { buildAiCtfChallengeCatalog } from 'vigilante_lib/engine/redairange.js';
 import { getVigilanteConfigDir, resolveCtfFlagSecret } from 'vigilante_lib/engine/config.js';
 import { errorMessage } from '@/lib/envelope';
@@ -71,6 +72,20 @@ export async function getTournamentEngine(): Promise<TournamentEngine> {
       });
     } catch {
       // Challenge may already be registered
+    }
+  }
+
+  // Seed built-in hunt scenarios (static telemetry investigations):
+  // each finding registers as a tournament challenge worth
+  // HUNT_FINDING_POINTS. Registration runs before the state restore
+  // below, so saved solve counts for hunt findings restore by id like
+  // any other challenge. A hunt whose manifest fails to load is skipped
+  // with a warning — one broken hunt must not keep the arena down.
+  for (const meta of await listHunts()) {
+    try {
+      engine.registerHunt(await loadHuntManifest(meta.id));
+    } catch (err) {
+      console.warn('[tournament] Could not load hunt', meta.id, errorMessage(err));
     }
   }
 

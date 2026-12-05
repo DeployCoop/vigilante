@@ -17,12 +17,7 @@ import {
   testChallengeConnection,
   getChallengeLogs
 } from '../engine/kctf.js';
-import {
-  TournamentEngine,
-  calculateDynamicPoints,
-  generateTeamDynamicFlag,
-  TOURNAMENT_MODES
-} from '../engine/tournament.js';
+import { loadTournamentEngineFromDisk } from '../engine/tournament-state.js';
 import {
   generateDeBruijnPattern,
   findDeBruijnOffset,
@@ -58,9 +53,59 @@ export const KCTFView = memo(function KCTFView({
   const [logContent, setLogContent] = useState(null);
 
   // Tournament & Solver state
+  // tournamentMode is a VIEW filter over the live standings (jeopardy /
+  // attack-defense / koth), not a mode switch — the tournament's active
+  // mode comes from the persisted engine state.
   const [tournamentMode, setTournamentMode] = useState('jeopardy'); // 'jeopardy' | 'attack-defense' | 'koth'
-  const [kothKing, setKothKing] = useState('CyberWarriors');
   const [solverTool, setSolverTool] = useState('cyclic'); // 'cyclic' | 'checksec' | 'cipher'
+
+  // Live tournament snapshot, rebuilt from the persisted state file the
+  // web portal writes (<configDir>/ctf-tournament.json). Null until the
+  // first load; error is a plain string when no tournament has been
+  // persisted yet or the file cannot be read — never demo data.
+  const [tournamentSnapshot, setTournamentSnapshot] = useState(null);
+
+  // Refresh live tournament standings from disk
+  const refreshTournament = useCallback(async () => {
+    try {
+      const engine = await loadTournamentEngineFromDisk();
+      if (!engine) {
+        setTournamentSnapshot({ error: 'No tournament data yet — the web portal has not persisted a tournament. Standings appear here after the first scored flag submission.' });
+        return;
+      }
+      const leaderboard = engine.getLeaderboard();
+      const recentSolves = engine.solves.slice(-8).reverse();
+      const kothHills = engine.kothState.hills.map(h => ({
+        id: h.id,
+        name: h.name,
+        currentKing: h.currentKing,
+        currentKingName: h.currentKing ? engine.teams.get(h.currentKing)?.name || h.currentKing : null,
+        kingSinceTick: h.kingSinceTick,
+        totalReignTicks: h.totalReignTicks[h.currentKing] || 0,
+        pointsPerTick: h.pointsPerTick,
+        currentTick: engine.kothState.currentTick
+      }));
+      setTournamentSnapshot({
+        error: null,
+        title: engine.title,
+        state: engine.state,
+        activeMode: engine.activeMode,
+        totalTeams: engine.teams.size,
+        totalSolves: engine.solves.length,
+        leaderboard,
+        recentSolves,
+        kothHills,
+        adTick: engine.adState.currentTick,
+        adServices: engine.adState.services.map(s => ({ id: s.id, name: s.name, port: s.port }))
+      });
+    } catch (err) {
+      setTournamentSnapshot({ error: `Could not read tournament state: ${err.message}` });
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshTournament();
+  }, [refreshTournament]);
 
   // Custom challenge form state
   const [customForm, setCustomForm] = useState({
@@ -265,17 +310,20 @@ export const KCTFView = memo(function KCTFView({
     // Tab-specific handlers for Tournament, Solver Tools, and Socratic
     if (activeTab === 'tournament') {
       if (input === 'm' || input === 'M') {
+        // Cycle the standings VIEW (jeopardy / attack-defense / koth).
+        // This only changes which live panel is shown; it does not switch
+        // the tournament's active mode.
         const modes = ['jeopardy', 'attack-defense', 'koth'];
         setTournamentMode(curr => {
           const next = modes[(modes.indexOf(curr) + 1) % modes.length];
-          setFeedback(`Switched Tournament Mode to: ${next.toUpperCase()}`);
+          setFeedback(`Viewing ${next.toUpperCase()} standings`);
           return next;
         });
         return;
       }
-      if (input === 'c' || input === 'C') {
-        setKothKing('You (Local Competitor)');
-        setFeedback('👑 Crown Claimed! You are now the Reigning King of The Citadel!');
+      if (input === 'r' || input === 'R') {
+        refreshTournament();
+        setFeedback('Refreshed tournament standings.');
         return;
       }
     }
@@ -299,7 +347,8 @@ export const KCTFView = memo(function KCTFView({
     // Refresh
     if (input === 'r' || input === 'R') {
       refreshChallenges();
-      setFeedback('Refreshed active challenge list.');
+      refreshTournament();
+      setFeedback('Refreshed active challenge list and tournament standings.');
       return;
     }
 
@@ -830,69 +879,101 @@ export const KCTFView = memo(function KCTFView({
             React.createElement(
               Text,
               { bold: true, color: theme.warning || 'yellow' },
-              `🚩 TOURNAMENT ARENA & LEADERBOARD · MODE: [${tournamentMode.toUpperCase()}]`
+              `🚩 TOURNAMENT ARENA & LEADERBOARD · VIEW: [${tournamentMode.toUpperCase()}]`
             ),
             React.createElement(
               Text,
               { color: theme.success || 'green', bold: true },
-              '● STATUS: ACTIVE (TICK #42)'
+              tournamentSnapshot
+                ? `● ${tournamentSnapshot.state} · AD TICK #${tournamentSnapshot.adTick}`
+                : '● LOADING…'
             )
           ),
-          React.createElement(
-            Box,
-            { marginTop: 1, flexDirection: 'row', gap: 2 },
-            // Left: Leaderboard
-            React.createElement(
-              Box,
-              { flexDirection: 'column', flexGrow: 1, borderStyle: 'single', borderColor: theme.border || 'gray', padding: 1 },
-              React.createElement(Text, { bold: true, color: 'white' }, '🏆 Live Standings (Dynamic Decay Scoring):'),
-              React.createElement(Text, { color: theme.primary || 'cyan' }, '  #1 CyberWarriors  | 2,450 pts | 6 solves | 🩸 2 Bloods'),
-              React.createElement(Text, { color: 'white' }, '  #2 NullPointers    | 1,980 pts | 5 solves | 🩸 1 Blood'),
-              React.createElement(Text, { color: theme.muted || 'gray' }, '  #3 BitBusters      | 1,520 pts | 4 solves | -'),
-              React.createElement(Text, { color: theme.success || 'green', marginTop: 1 }, '  ▶ You (Local Competitor) | 550 pts | 1 solve | 🩸 1 Blood'),
-              React.createElement(
+          !tournamentSnapshot
+            ? React.createElement(
                 Box,
-                { marginTop: 1, borderTop: true, borderColor: theme.muted || 'gray', paddingTop: 1 },
-                React.createElement(Text, { color: theme.muted || 'gray' }, 'Press [m] to toggle Tournament Mode (Jeopardy / Attack-Defense / KotH)')
+                { marginTop: 1 },
+                React.createElement(Text, { color: theme.muted || 'gray' }, 'Loading tournament standings…')
               )
-            ),
-            // Right: KotH / AD Special Status
-            React.createElement(
-              Box,
-              { flexDirection: 'column', width: 44, borderStyle: 'single', borderColor: theme.danger || 'red', padding: 1 },
-              tournamentMode === 'koth'
-                ? React.createElement(
+            : tournamentSnapshot.error
+            ? React.createElement(
+                Box,
+                { marginTop: 1, flexDirection: 'column' },
+                React.createElement(Text, { color: theme.warning || 'yellow', bold: true }, 'No live tournament data.'),
+                React.createElement(Text, { color: theme.muted || 'gray', marginTop: 1 }, tournamentSnapshot.error),
+                React.createElement(Text, { color: theme.muted || 'gray', marginTop: 1 }, 'Press [r] to retry.')
+              )
+            : tournamentSnapshot.leaderboard.length === 0
+            ? React.createElement(
+                Box,
+                { marginTop: 1, flexDirection: 'column' },
+                React.createElement(Text, { bold: true, color: 'white' }, `Tournament state: ${tournamentSnapshot.state}`),
+                React.createElement(Text, { color: theme.muted || 'gray', marginTop: 1 }, 'No teams have registered yet. Standings will appear here once teams register and solves are scored.')
+              )
+            : React.createElement(
+                Box,
+                { marginTop: 1, flexDirection: 'row', gap: 2 },
+                // Left: Leaderboard (live engine data, never demo data)
+                React.createElement(
+                  Box,
+                  { flexDirection: 'column', flexGrow: 1, borderStyle: 'single', borderColor: theme.border || 'gray', padding: 1 },
+                  React.createElement(Text, { bold: true, color: 'white' }, `🏆 Live Standings (${tournamentSnapshot.totalTeams} teams · ${tournamentSnapshot.totalSolves} solves):`),
+                  tournamentSnapshot.leaderboard.slice(0, 8).map(entry => React.createElement(
+                    Text,
+                    { key: entry.id, color: entry.rank === 1 ? (theme.primary || 'cyan') : 'white' },
+                    `  #${entry.rank} ${entry.name} | ${entry.totalScore} pts | ${entry.solvesCount} solves | J:${entry.jeopardyScore} AD:${entry.adAttackScore + entry.adDefenseScore + entry.adSlaScore} KoTH:${entry.kothScore}`
+                  )),
+                  React.createElement(
                     Box,
-                    { flexDirection: 'column' },
-                    React.createElement(Text, { bold: true, color: theme.danger || 'red' }, '👑 KING OF THE HILL: The Citadel'),
-                    React.createElement(Text, { color: 'white', marginTop: 1 }, `Current Reigning King: `),
-                    React.createElement(Text, { bold: true, color: 'yellow' }, `  ${kothKing}`),
-                    React.createElement(Text, { color: theme.muted || 'gray' }, 'Holding crown for 14 consecutive ticks (+25 pts/tick)'),
-                    React.createElement(
-                      Box,
-                      { marginTop: 1, padding: 1, borderStyle: 'single', borderColor: 'yellow', alignItems: 'center' },
-                      React.createElement(Text, { bold: true, color: 'yellow' }, 'Press [c] to Claim the Hill!')
-                    )
+                    { marginTop: 1, borderTop: true, borderColor: theme.muted || 'gray', paddingTop: 1 },
+                    React.createElement(Text, { color: theme.muted || 'gray' }, 'Press [m] to cycle the standings view (Jeopardy / Attack-Defense / KotH) · [r] to refresh')
                   )
-                : tournamentMode === 'attack-defense'
-                ? React.createElement(
-                    Box,
-                    { flexDirection: 'column' },
-                    React.createElement(Text, { bold: true, color: 'red' }, '⚔️ ATTACK-DEFENSE ROUND MATRIX'),
-                    React.createElement(Text, { color: 'white', marginTop: 1 }, 'Service: Vault-AD (Port 9200)'),
-                    React.createElement(Text, { color: theme.success || 'green' }, '  SLA Status: 100% Up (Defense Active)'),
-                    React.createElement(Text, { color: theme.muted || 'gray' }, 'Tick Duration: 120s · Flag Rotation Active')
-                  )
-                : React.createElement(
-                    Box,
-                    { flexDirection: 'column' },
-                    React.createElement(Text, { bold: true, color: theme.primary || 'cyan' }, '🎮 JEOPARDY PLATFORM'),
-                    React.createElement(Text, { color: 'white', marginTop: 1 }, `Embedded Scoreboard URL:`),
-                    React.createElement(Text, { color: theme.accent || 'blue' }, `  https://ctf.${domain}`),
-                    React.createElement(Text, { color: theme.muted || 'gray', marginTop: 1 }, 'Press [w] to open Web Scoreboard in browser')
-                  )
-            )
-          )
+                ),
+                // Right: per-view live panel
+                React.createElement(
+                  Box,
+                  { flexDirection: 'column', width: 44, borderStyle: 'single', borderColor: theme.danger || 'red', padding: 1 },
+                  tournamentMode === 'koth'
+                    ? React.createElement(
+                        Box,
+                        { flexDirection: 'column' },
+                        React.createElement(Text, { bold: true, color: theme.danger || 'red' }, '👑 KING OF THE HILL'),
+                        ...tournamentSnapshot.kothHills.map(hill => React.createElement(
+                          Box,
+                          { key: hill.id, flexDirection: 'column', marginTop: 1 },
+                          React.createElement(Text, { bold: true, color: 'white' }, hill.name),
+                          React.createElement(Text, { color: 'yellow', bold: true }, `  King: ${hill.currentKingName || 'Unclaimed'}`),
+                          React.createElement(Text, { color: theme.muted || 'gray' }, hill.currentKingName ? `  Reign: ${hill.totalReignTicks} ticks · +${hill.pointsPerTick} pts/tick · tick #${hill.currentTick}` : `  No king yet · tick #${hill.currentTick} · +${hill.pointsPerTick} pts/tick`)
+                        ))
+                      )
+                    : tournamentMode === 'attack-defense'
+                    ? React.createElement(
+                        Box,
+                        { flexDirection: 'column' },
+                        React.createElement(Text, { bold: true, color: 'red' }, '⚔️ ATTACK-DEFENSE'),
+                        React.createElement(Text, { color: 'white', marginTop: 1 }, `Current tick: #${tournamentSnapshot.adTick}`),
+                        React.createElement(Text, { color: theme.muted || 'gray' }, tournamentSnapshot.adServices.length > 0 ? `Services: ${tournamentSnapshot.adServices.map(s => `${s.name} (:${s.port})`).join(', ')}` : 'No AD services registered'),
+                        ...tournamentSnapshot.leaderboard.slice(0, 3).map(entry => React.createElement(
+                          Text,
+                          { key: entry.id, color: 'white' },
+                          `  ${entry.name}: atk ${entry.adAttackScore} · def ${entry.adDefenseScore} · sla ${entry.adSlaScore}`
+                        ))
+                      )
+                    : React.createElement(
+                        Box,
+                        { flexDirection: 'column' },
+                        React.createElement(Text, { bold: true, color: theme.primary || 'cyan' }, '🎮 JEOPARDY — RECENT SOLVES'),
+                        tournamentSnapshot.recentSolves.length === 0
+                          ? React.createElement(Text, { color: theme.muted || 'gray', marginTop: 1 }, 'No solves yet.')
+                          : tournamentSnapshot.recentSolves.map((solve, idx) => React.createElement(
+                              Text,
+                              { key: `${solve.teamId}-${solve.challengeId}-${solve.timestamp}-${idx}`, color: 'white' },
+                              `  ${solve.teamName} solved ${solve.challengeName} +${solve.points}${solve.bloodBadge ? ` ${solve.bloodBadge}` : ''}`
+                            )),
+                        React.createElement(Text, { color: theme.muted || 'gray', marginTop: 1 }, `Web scoreboard: https://ctf.${domain} · [w] to open`)
+                      )
+                )
+              )
         )
       : null,
 

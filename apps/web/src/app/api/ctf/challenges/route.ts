@@ -96,13 +96,13 @@ export async function POST(req: NextRequest) {
   try {
     const authContext = await resolveAuthzContext(req);
     const body = await req.json().catch(() => ({}));
-    const { challengeId, flag } = body;
+    const { challengeId, flag, answer } = body;
     const requestedTeamId = typeof body.teamId === 'string' ? body.teamId.trim() : '';
     const requestedTeamName = typeof body.teamName === 'string' ? body.teamName.trim() : '';
 
-    if (!challengeId || !flag) {
+    if (!challengeId) {
       return NextResponse.json(
-        { success: false, error: 'Both challengeId and flag are required' },
+        { success: false, error: 'challengeId is required' },
         { status: 400 }
       );
     }
@@ -160,11 +160,39 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const result = engine.submitFlag({
-      teamId: team.id,
-      challengeId,
-      flag
-    });
+    const challenge = engine.challenges.get(challengeId);
+    let result;
+    if (challenge?.kind === 'hunt') {
+      // Hunt findings accept answers, not flags. huntId/findingId come
+      // from the engine's challenge record, never from the client body —
+      // a caller cannot point a flag challenge at hunt verification or
+      // vice versa.
+      const huntAnswer = typeof answer === 'string' ? answer : '';
+      if (!huntAnswer.trim()) {
+        return NextResponse.json(
+          { success: false, error: 'An answer is required for hunt findings' },
+          { status: 400 }
+        );
+      }
+      result = engine.submitHuntAnswer({
+        teamId: team.id,
+        huntId: challenge.huntId,
+        findingId: challenge.findingId,
+        answer: huntAnswer
+      });
+    } else {
+      if (!flag) {
+        return NextResponse.json(
+          { success: false, error: 'Both challengeId and flag are required' },
+          { status: 400 }
+        );
+      }
+      result = engine.submitFlag({
+        teamId: team.id,
+        challengeId,
+        flag
+      });
+    }
 
     if (result.success) {
       await persistTournamentState(engine);
