@@ -18,6 +18,8 @@ export const DEFAULT_ROLE_MAPPING = {
   viewerGroups: ['axonwall-readonly', 'vigilante-readonly']
 };
 
+export const DEFAULT_VIGIL_GROUP = 'vigil';
+
 /**
  * RFC 4515 Section 3: Escape special characters in LDAP search filter assertion values.
  * @param {string} value
@@ -305,6 +307,20 @@ export function resolveVigilanteLdapConfig(overrides = {}) {
     yamlLdap?.tlsCaFile ||
     null;
 
+  const vigilGroup =
+    overrides.vigilGroup ||
+    process.env.VIGILANTE_LDAP_VIGIL_GROUP ||
+    fileBinding?.roleGroups?.vigil ||
+    yamlLdap?.vigilGroup ||
+    DEFAULT_VIGIL_GROUP;
+
+  const podUri =
+    overrides.podUri ||
+    process.env.VIGILANTE_LDAP_POD_URI ||
+    fileBinding?.podUri ||
+    yamlLdap?.podUri ||
+    null;
+
   const source = overrides.uri
     ? 'override'
     : envUri || envBaseDN || envEnabled !== undefined
@@ -318,6 +334,7 @@ export function resolveVigilanteLdapConfig(overrides = {}) {
   return {
     enabled,
     uri,
+    podUri,
     baseDN,
     bindDN,
     bindPassword,
@@ -328,6 +345,7 @@ export function resolveVigilanteLdapConfig(overrides = {}) {
     autoProvisionPrincipals,
     allowLocalBreakGlass,
     defaultRole,
+    vigilGroup,
     timeoutMs,
     tlsRejectUnauthorized,
     tlsCaFile,
@@ -558,14 +576,16 @@ function buildBindRequest(messageId, bindDN, password) {
   return berEncodeSequence([berEncodeInt(messageId), bindReq]);
 }
 
-function buildSearchRequest(messageId, baseDN, filterStr, attributes = []) {
+function buildSearchRequest(messageId, baseDN, filterStr, attributes = [], options = {}) {
+  const sizeLimit =
+    Number.isInteger(options?.sizeLimit) && options.sizeLimit >= 0 ? options.sizeLimit : 100;
   const searchReq = berEncodeElement(
     0x63, // [APPLICATION 3] SearchRequest
     Buffer.concat([
       berEncodeOctetString(baseDN),
       berEncodeEnum(2), // wholeSubtree (2)
       berEncodeEnum(0), // neverDerefAliases (0)
-      berEncodeInt(100), // sizeLimit
+      berEncodeInt(sizeLimit), // sizeLimit (0 = unlimited)
       berEncodeInt(10), // timeLimit
       berEncodeBool(false), // typesOnly
       encodeLdapFilterAst(filterStr),
@@ -580,7 +600,7 @@ function buildUnbindRequest(messageId) {
   return berEncodeSequence([berEncodeInt(messageId), unbindReq]);
 }
 
-function parseLdapTarget(uri) {
+export function parseLdapTarget(uri) {
   const u = new URL(uri.includes('://') ? uri : `ldap://${uri}`);
   const isTls = u.protocol === 'ldaps:';
   const host = u.hostname || '127.0.0.1';
@@ -731,9 +751,9 @@ class MinimalLdapSession {
     });
   }
 
-  search(baseDN, filterStr, attributes = []) {
+  search(baseDN, filterStr, attributes = [], options = {}) {
     const msgId = this.nextMsgId++;
-    const packet = buildSearchRequest(msgId, baseDN, filterStr, attributes);
+    const packet = buildSearchRequest(msgId, baseDN, filterStr, attributes, options);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending = null;
@@ -1010,6 +1030,7 @@ export async function getVigilanteLdapStatus(configOverrides = {}) {
     enabled: cfg.enabled,
     reachable,
     uri: cfg.uri,
+    podUri: cfg.podUri,
     baseDN: cfg.baseDN,
     bindDN: cfg.bindDN,
     hasBindPassword: Boolean(cfg.bindPassword),
@@ -1018,10 +1039,239 @@ export async function getVigilanteLdapStatus(configOverrides = {}) {
     autoProvisionPrincipals: cfg.autoProvisionPrincipals,
     allowLocalBreakGlass: cfg.allowLocalBreakGlass,
     defaultRole: cfg.defaultRole,
+    vigilGroup: cfg.vigilGroup,
     tlsRejectUnauthorized: cfg.tlsRejectUnauthorized,
     tlsCaFile: cfg.tlsCaFile,
     roleMapping: cfg.roleMapping,
     source: cfg.source,
     discoveredPath: cfg.discoveredPath
   };
+}
+
+function extractCnName(rawGroupValue) {
+  const trimmed = String(rawGroupValue || '').trim();
+  if (!trimmed) return '';
+  const match = /^cn=([^,]+)/i.exec(trimmed);
+  return match ? match[1].trim() : trimmed;
+}
+
+function extractUsernameFromMemberDn(rawMemberDn) {
+  const trimmed = String(rawMemberDn || '').trim();
+  if (!trimmed) return '';
+  const uidMatch = /^(?:uid|cn)=([^,]+)/i.exec(trimmed);
+  return uidMatch ? uidMatch[1].trim() : trimmed;
+}
+
+function extractMemberUsernamesFromGroupEntry(entry) {
+  const attrs = entry?.attributes || {};
+  const members = new Set();
+  for (const uidVal of attrs.memberuid || []) {
+    const clean = String(uidVal || '').trim();
+    if (clean) members.add(clean);
+  }
+  for (const dnVal of [...(attrs.member || []), ...(attrs.uniquemember || [])]) {
+    const clean = extractUsernameFromMemberDn(dnVal);
+    if (clean) members.add(clean);
+  }
+  return Array.from(members).sort();
+}
+
+async function withAuthenticatedLdapSession(configOverrides, fn) {
+  const cfg = resolveVigilanteLdapConfig(configOverrides);
+  if (!cfg.enabled) {
+    return {
+      ok: false,
+      code: 'LDAP_DISABLED',
+      error: 'OpenLDAP integration is not enabled.'
+    };
+  }
+
+  const session = new MinimalLdapSession(cfg.uri, cfg.timeoutMs, {
+    rejectUnauthorized: cfg.tlsRejectUnauthorized,
+    caFile: cfg.tlsCaFile
+  });
+
+  try {
+    await session.connect();
+    if (cfg.bindDN && cfg.bindPassword) {
+      const bindRes = await session.bind(cfg.bindDN, cfg.bindPassword);
+      if (bindRes.resultCode !== 0) {
+        return {
+          ok: false,
+          code: 'SERVICE_BIND_FAILED',
+          error: `LDAP service account bind failed (code ${bindRes.resultCode}).`
+        };
+      }
+    }
+    return await fn(session, cfg);
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'LDAP_UNAVAILABLE',
+      error: err?.message || 'Failed to communicate with OpenLDAP server.'
+    };
+  } finally {
+    session.close();
+  }
+}
+
+/**
+ * List member usernames (`memberUid` / `member` / `uniqueMember`) of a single OpenLDAP group.
+ *
+ * @param {string} [groupName]
+ * @param {Object} [configOverrides]
+ */
+export async function listLdapGroupMembers(groupName = DEFAULT_VIGIL_GROUP, configOverrides = {}) {
+  const cleanGroup = String(groupName || DEFAULT_VIGIL_GROUP).trim();
+  if (!cleanGroup) {
+    return {
+      ok: false,
+      code: 'INVALID_GROUP',
+      error: 'Group name is required.'
+    };
+  }
+
+  return withAuthenticatedLdapSession(configOverrides, async (session, cfg) => {
+    const groupRes = await session.search(
+      cfg.groupSearchBase,
+      `(cn=${escapeLdapFilter(cleanGroup)})`,
+      ['cn', 'memberUid', 'member', 'uniqueMember'],
+      { sizeLimit: 0 }
+    );
+    if (groupRes.resultCode !== 0) {
+      return {
+        ok: false,
+        code: 'LDAP_GROUP_LOOKUP_FAILED',
+        error: `OpenLDAP group lookup failed (code ${groupRes.resultCode}).`
+      };
+    }
+
+    const members = new Set();
+    for (const entry of groupRes.entries || []) {
+      for (const member of extractMemberUsernamesFromGroupEntry(entry)) {
+        members.add(member);
+      }
+    }
+
+    return {
+      ok: true,
+      group: cleanGroup,
+      found: (groupRes.entries || []).length > 0,
+      members: Array.from(members).sort(),
+      source: cfg.source
+    };
+  });
+}
+
+/**
+ * Enumerate OpenLDAP users, password-policy lock state, and group memberships
+ * for Vigil SOC SCIM 2.0 directory synchronization.
+ *
+ * @param {Object} [configOverrides]
+ */
+export async function listLdapUsersForVigilSync(configOverrides = {}) {
+  return withAuthenticatedLdapSession(configOverrides, async (session, cfg) => {
+    const vigilGroup = cfg.vigilGroup || DEFAULT_VIGIL_GROUP;
+
+    const groupRes = await session.search(
+      cfg.groupSearchBase,
+      '(cn=*)',
+      ['cn', 'memberUid', 'member', 'uniqueMember'],
+      { sizeLimit: 0 }
+    );
+    if (groupRes.resultCode !== 0) {
+      return {
+        ok: false,
+        code: 'LDAP_GROUP_LOOKUP_FAILED',
+        error: `OpenLDAP group enumeration failed (code ${groupRes.resultCode}).`
+      };
+    }
+
+    const groupMembersMap = new Map();
+    for (const entry of groupRes.entries || []) {
+      const cn = entry.attributes?.cn?.[0] ? String(entry.attributes.cn[0]).trim() : '';
+      if (!cn) continue;
+      if (!groupMembersMap.has(cn)) {
+        groupMembersMap.set(cn, new Set());
+      }
+      const set = groupMembersMap.get(cn);
+      for (const m of extractMemberUsernamesFromGroupEntry(entry)) {
+        set.add(m);
+      }
+    }
+
+    const userRes = await session.search(
+      cfg.userSearchBase,
+      '(uid=*)',
+      ['uid', 'cn', 'displayName', 'mail', 'memberOf', 'pwdAccountLockedTime'],
+      { sizeLimit: 0 }
+    );
+    if (userRes.resultCode !== 0) {
+      return {
+        ok: false,
+        code: 'LDAP_USER_LOOKUP_FAILED',
+        error: `OpenLDAP user enumeration failed (code ${userRes.resultCode}).`
+      };
+    }
+
+    const users = [];
+    for (const entry of userRes.entries || []) {
+      const attrs = entry.attributes || {};
+      const uid = attrs.uid?.[0] ? String(attrs.uid[0]).trim() : '';
+      if (!uid) continue;
+
+      const userGroups = new Set();
+      for (const mo of attrs.memberof || []) {
+        const cn = extractCnName(mo);
+        if (cn) {
+          userGroups.add(cn);
+          if (!groupMembersMap.has(cn)) {
+            groupMembersMap.set(cn, new Set());
+          }
+          groupMembersMap.get(cn).add(uid);
+        }
+      }
+      for (const [groupCn, memberSet] of groupMembersMap.entries()) {
+        if (memberSet.has(uid)) {
+          userGroups.add(groupCn);
+        }
+      }
+
+      const displayName =
+        (attrs.displayname && attrs.displayname[0]) ||
+        (attrs.cn && attrs.cn[0]) ||
+        uid;
+      const email = attrs.mail && attrs.mail[0] ? String(attrs.mail[0]).trim() : '';
+      const locked = Boolean(attrs.pwdaccountlockedtime && attrs.pwdaccountlockedtime.length > 0);
+      const groups = Array.from(userGroups).sort();
+
+      users.push({
+        username: uid,
+        dn: entry.dn,
+        displayName: String(displayName).trim() || uid,
+        email,
+        locked,
+        groups,
+        inVigilGroup: groups.includes(vigilGroup)
+      });
+    }
+
+    users.sort((a, b) => a.username.localeCompare(b.username));
+
+    const groupsObj = {};
+    for (const [cn, memberSet] of groupMembersMap.entries()) {
+      groupsObj[cn] = Array.from(memberSet).sort();
+    }
+
+    return {
+      ok: true,
+      baseDN: cfg.baseDN,
+      vigilGroup,
+      vigilGroupFound: groupMembersMap.has(vigilGroup),
+      users,
+      vigilMembers: groupsObj[vigilGroup] || [],
+      groups: groupsObj,
+      source: cfg.source
+    };
+  });
 }

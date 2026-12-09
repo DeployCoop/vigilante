@@ -157,6 +157,10 @@ import {
   redactAiCtfRecord,
   evaluateAiAttackTelemetry
 } from '../engine/redairange.js';
+import {
+  getVigilLdapSyncStatus,
+  syncLdapGroupToVigilSoc
+} from '../engine/vigil-sync.js';
 
 /**
  * Creates and configures the Vigilante MCP Server
@@ -2857,6 +2861,33 @@ export function createVigilanteMcpServer() {
             },
             required: ['scenarioId']
           }
+        },
+        {
+          name: 'vigil_sync_ldap_users',
+          description: 'Synchronize OpenLDAP users belonging to the vigil group and their role memberships into Vigil SOC via SCIM 2.0.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              namespace: { type: 'string', description: 'Target Vigil Kubernetes namespace (default: vigil-soc)' },
+              releaseName: { type: 'string', description: 'Vigil Helm release name (default: vigil or derived from namespace)' },
+              clusterName: { type: 'string', description: 'Cluster name override' },
+              provider: { type: 'string', description: 'Cluster provider override (k3d or k3s)' },
+              dryRun: { type: 'boolean', description: 'Compute SCIM diff without applying writes' }
+            }
+          }
+        },
+        {
+          name: 'vigil_ldap_sync_status',
+          description: 'Inspect OpenLDAP vigil-group members, Dex OIDC readiness, CronJob status, and last SCIM sync summary for Vigil SOC.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              namespace: { type: 'string', description: 'Target Vigil Kubernetes namespace (default: vigil-soc)' },
+              releaseName: { type: 'string', description: 'Vigil Helm release name (default: vigil or derived from namespace)' },
+              clusterName: { type: 'string', description: 'Cluster name override' },
+              provider: { type: 'string', description: 'Cluster provider override (k3d or k3s)' }
+            }
+          }
         }
       ]
     };
@@ -4905,6 +4936,39 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
       const telemetry = evaluateAiAttackTelemetry(args.scenarioId);
       return {
         content: [{ type: 'text', text: JSON.stringify(telemetry, null, 2) }]
+      };
+    }
+
+    // Tool: vigil_sync_ldap_users
+    if (name === 'vigil_sync_ldap_users') {
+      const cfg = loadConfig();
+      const ns = args.namespace || 'vigil-soc';
+      const releaseName = args.releaseName || (ns === 'vigil-local' ? 'vigil-local' : ns === 'default' || ns === 'vigil-soc' ? 'vigil' : `${ns}-vigil`);
+      const res = await syncLdapGroupToVigilSoc({
+        namespace: ns,
+        releaseName,
+        clusterName: args.clusterName || cfg.defaults?.clusterName || 'vigilante-dev',
+        provider: args.provider || cfg.defaults?.clusterProvider || null,
+        dryRun: Boolean(args.dryRun)
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }]
+      };
+    }
+
+    // Tool: vigil_ldap_sync_status
+    if (name === 'vigil_ldap_sync_status') {
+      const cfg = loadConfig();
+      const ns = args.namespace || 'vigil-soc';
+      const releaseName = args.releaseName || (ns === 'vigil-local' ? 'vigil-local' : ns === 'default' || ns === 'vigil-soc' ? 'vigil' : `${ns}-vigil`);
+      const st = await getVigilLdapSyncStatus({
+        namespace: ns,
+        releaseName,
+        clusterName: args.clusterName || cfg.defaults?.clusterName || 'vigilante-dev',
+        provider: args.provider || cfg.defaults?.clusterProvider || null
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(st, null, 2) }]
       };
     }
 

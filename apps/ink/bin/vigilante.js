@@ -77,6 +77,7 @@ const cli = meow(`
     redairange  Manage RedAiRange AI red teaming cyber range, scenarios & AI-CTF bridge
     opencti     Query and sync the OpenCTI threat intelligence platform
     authz       Manage RBAC authorization store, principals, tokens, and grants
+    vigil       Manage Vigil SOC OpenLDAP identity integration and SCIM sync
 
   Options
     --domain, -d       Local top-level domain (Default: ${config.defaults?.domain || 'vigilante.local'})
@@ -265,6 +266,21 @@ const cli = meow(`
     mock: {
       type: 'boolean',
       default: false
+    },
+    dryRun: {
+      type: 'boolean',
+      default: false
+    },
+    remint: {
+      type: 'boolean',
+      default: false
+    },
+    json: {
+      type: 'boolean',
+      default: false
+    },
+    release: {
+      type: 'string'
     }
   }
 });
@@ -295,6 +311,11 @@ if (command === 'mcp') {
 } else if (command === 'authz') {
   import('vigilante_lib/cli/authz.js').then(async ({ runAuthzCli }) => {
     const code = await runAuthzCli(cli.input.slice(1));
+    process.exit(code);
+  });
+} else if (command === 'vigil') {
+  import('vigilante_lib/cli/vigil.js').then(async ({ runVigilCli }) => {
+    const code = await runVigilCli(cli.input.slice(1), cli.flags);
     process.exit(code);
   });
 } else if (command === 'nist' || command === 'incident' || command === 'incidents') {

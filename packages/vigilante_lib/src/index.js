@@ -549,10 +549,30 @@ export {
 export {
   DEFAULT_AXONWALL_PLUGIN_PATHS,
   DEFAULT_ROLE_MAPPING,
+  DEFAULT_VIGIL_GROUP,
   escapeLdapFilter,
   escapeLdapDnValue,
   resolveVigilanteLdapConfig,
   mapLdapGroupsToRole,
   authenticateLdapUser,
-  getVigilanteLdapStatus
+  getVigilanteLdapStatus,
+  listLdapGroupMembers,
+  listLdapUsersForVigilSync
 } from './engine/authz-ldap.js';
+
+export {
+  DEFAULT_DEX_CONNECTOR_ID,
+  DEFAULT_DEX_CLIENT_ID,
+  DEFAULT_VIGIL_GROUP_ROLES,
+  encodeDexSubject,
+  buildDexManifests,
+  buildVigilLdapHelmValuesOverride,
+  buildVigilSyncCronJobManifests,
+  reconcileLdapUsersToVigilScim,
+  bootstrapVigilSsoAndScim,
+  syncLdapGroupToVigilSoc,
+  getVigilLdapSyncStatus,
+  prepareVigilSocLdapPreHelm,
+  finalizeVigilSocLdapPostHelm,
+  cleanupVigilSocLdapIntegration
+} from './engine/vigil-sync.js';
