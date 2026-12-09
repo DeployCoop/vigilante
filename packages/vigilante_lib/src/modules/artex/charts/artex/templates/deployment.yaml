@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "artex.fullname" . }}
+  namespace: {{ include "artex.namespace" . }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "artex.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "artex.selectorLabels" . | nindent 8 }}
+    spec:
+      containers:
+        - name: artex
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: console
+              containerPort: {{ .Values.service.consolePort }}
+              protocol: TCP
+            - name: proxy
+              containerPort: {{ .Values.service.proxyPort }}
+              protocol: TCP
+          env:
+            - name: POSTGRES_HOST
+              value: "{{ include "artex.fullname" . }}-postgres"
+            - name: POSTGRES_PORT
+              value: {{ .Values.postgresql.port | quote }}
+            - name: POSTGRES_DB
+              value: {{ .Values.postgresql.database | quote }}
+            - name: POSTGRES_USER
+              value: {{ .Values.postgresql.username | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "artex.secretName" . }}
+                  key: POSTGRES_PASSWORD
+            - name: ARTEX_RUNNER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "artex.secretName" . }}
+                  key: ARTEX_RUNNER_TOKEN
+            - name: ARTEX_LLM_PROVIDER
+              value: {{ .Values.llm.provider | quote }}
+            - name: ARTEX_LLM_BASE_URL
+              value: {{ .Values.llm.baseUrl | quote }}
+            - name: ARTEX_LLM_MODEL
+              value: {{ .Values.llm.model | quote }}
+          {{- if .Values.persistence.enabled }}
+          volumeMounts:
+            - name: artex-data
+              mountPath: /data
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- if .Values.persistence.enabled }}
+      volumes:
+        - name: artex-data
+          persistentVolumeClaim:
+            claimName: {{ include "artex.fullname" . }}-data
+      {{- end }}

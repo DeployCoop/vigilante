@@ -76,6 +76,7 @@ const cli = meow(`
     falco       Inspect Falco eBPF runtime threat sensor, detection rules, and metrics
     redairange  Manage RedAiRange AI red teaming cyber range, scenarios & AI-CTF bridge
     opencti     Query and sync the OpenCTI threat intelligence platform
+    artex       Manage ARTEX autonomous LLM pentesting platform, campaigns & findings
     authz       Manage RBAC authorization store, principals, tokens, and grants
     vigil       Manage Vigil SOC OpenLDAP identity integration and SCIM sync
 
@@ -253,6 +254,9 @@ const cli = meow(`
       type: 'string'
     },
     openctiUrl: {
+      type: 'string'
+    },
+    artexUrl: {
       type: 'string'
     },
     description: {
@@ -1463,6 +1467,112 @@ The token is never accepted on the command line.
     }
   }).catch((err) => {
     console.error(`OpenCTI error: ${err?.message || err}`);
+    process.exit(1);
+  });
+} else if (command === 'artex') {
+  Promise.all([
+    import('../src/engine/artex.js'),
+    import('../src/modules/artex/index.js')
+  ]).then(async ([artex, { ArtexModule }]) => {
+    const sub = cli.input[1] || 'status';
+    const artexOpts = cli.flags.artexUrl ? { url: cli.flags.artexUrl } : {};
+    const {
+      resolveArtexConfig,
+      checkArtexConnection,
+      listArtexProjects,
+      listArtexCampaigns,
+      createArtexCampaign,
+      getArtexFindings,
+      readArtexCache
+    } = artex;
+
+    try {
+      const cfg = resolveArtexConfig(artexOpts);
+      if (sub === 'status') {
+        const mod = new ArtexModule();
+        const modStatus = await mod.status({
+          domain: cli.flags.domain,
+          clusterName: effectiveClusterName,
+          provider: effectiveProvider
+        });
+        const conn = await checkArtexConnection(artexOpts);
+        const cache = readArtexCache();
+        console.log('\n🎯 ARTEX AUTONOMOUS PENTEST PLATFORM STATUS');
+        console.log('======================================================');
+        console.log(`Module Status: ${modStatus.status} (Namespace: ${modStatus.namespace})`);
+        console.log(`API Endpoint:  ${cfg.url} (${conn.connected ? 'CONNECTED' : 'UNREACHABLE'})`);
+        console.log(`MITM Proxy:    port ${conn.proxyPort}`);
+        if (conn.version) console.log(`Version:       ${conn.version}`);
+        if (!conn.connected && conn.error) console.log(`Error:         ${conn.error}`);
+        if (cache) {
+          console.log(`Cached Finds:  ${cache.count} (synced ${cache.syncedAt})`);
+        }
+        console.log('');
+        process.exit(0);
+      } else if (sub === 'projects') {
+        const res = await listArtexProjects(artexOpts);
+        console.log(`\n📁 ARTEX PROJECTS (${res.total}) @ ${res.url}:`);
+        res.projects.forEach((p) => console.log(`  • ${p.id || '-'} | ${p.name || 'Unnamed'}`));
+        console.log('');
+        process.exit(0);
+      } else if (sub === 'campaigns') {
+        const res = await listArtexCampaigns(artexOpts);
+        console.log(`\n🚀 ARTEX CAMPAIGNS (${res.total}) @ ${res.url}:`);
+        res.campaigns.forEach((c) => console.log(`  • [${c.status || 'unknown'}] ${c.id || '-'} | ${c.name || ''} -> ${c.target || ''}`));
+        console.log('');
+        process.exit(0);
+      } else if (sub === 'start') {
+        const target = cli.input[2] || cli.flags.target;
+        if (!target) {
+          console.error('Usage: vigilante artex start <target> [--name <name>] [--scope <csv>] [--deny <csv>] [--model <model>]');
+          process.exit(1);
+        }
+        const scope = cli.flags.scope ? String(cli.flags.scope).split(',').map((s) => s.trim()).filter(Boolean) : [target];
+        const denyRules = cli.flags.deny ? String(cli.flags.deny).split(',').map((s) => s.trim()).filter(Boolean) : [];
+        const created = await createArtexCampaign({
+          name: cli.flags.name || `vigilante-${Date.now()}`,
+          target,
+          scope,
+          denyRules,
+          llmModel: cli.flags.model || 'qwen2.5-coder'
+        }, artexOpts);
+        console.log(`\n🎯 ARTEX CAMPAIGN LAUNCHED: ${created.id || created.name}`);
+        console.log(`Target:        ${created.target || target}`);
+        console.log(`Approval Mode: ${created.approvalMode || 'human-in-the-loop'}\n`);
+        process.exit(0);
+      } else if (sub === 'findings') {
+        const res = await getArtexFindings({
+          campaignId: cli.flags.campaign || null,
+          severity: cli.flags.severity || null,
+          sync: false
+        }, artexOpts);
+        console.log(`\n🔍 ARTEX FINDINGS (${res.count}) @ ${res.url}:`);
+        res.findings.forEach((f) => console.log(`  • [${f.severity.toUpperCase()}] ${f.title} (${f.target || 'n/a'})`));
+        console.log('');
+        process.exit(0);
+      } else if (sub === 'sync') {
+        const res = await getArtexFindings({ sync: true }, artexOpts);
+        console.log(`\n✔ Synced ${res.count} ARTEX findings to ${res.cachePath}\n`);
+        process.exit(0);
+      } else {
+        console.log(`Usage:
+  vigilante artex status                            Show ARTEX module, API & cache status
+  vigilante artex projects                          List ARTEX pentest projects
+  vigilante artex campaigns                         List ARTEX pentest campaigns
+  vigilante artex start <target> [--name <name>]    Launch an autonomous pentest campaign
+  vigilante artex findings [--severity <level>]     Query evidence-backed findings
+  vigilante artex sync                              Sync findings into local cache
+
+ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in config.yaml).
+`);
+        process.exit(0);
+      }
+    } catch (err) {
+      console.error(`ARTEX error: ${err?.message || err}`);
+      process.exit(1);
+    }
+  }).catch((err) => {
+    console.error(`ARTEX error: ${err?.message || err}`);
     process.exit(1);
   });
 } else if (command === 'scenario') {

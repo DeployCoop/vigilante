@@ -80,6 +80,7 @@ const NAV_SECTIONS = [
       { href: '/audit', label: 'Shift-Left Audit', icon: FileCheck2 },
       { href: '/deception', label: 'Canary Deception', icon: ShieldAlert },
       { href: '/purpleteam', label: 'Purple Team Arena', icon: Swords },
+      { href: '/artex', label: 'ARTEX Pentest AI', icon: ShieldAlert },
       { href: '/threatsim', label: 'Threat Sim Engine', icon: Flame },
       { href: '/ctf', label: 'kCTF Cyber Range', icon: Flag },
       { href: '/modules', label: 'Cluster Modules', icon: Layers },

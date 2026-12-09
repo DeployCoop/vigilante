@@ -21,6 +21,7 @@ This document details all 12 modular security packages supported by **Vigilante*
 | **`kctf`** | Cyber Range | Google kCTF Sandboxed Security Challenges | `https://ctf.vigilante.local` | CTF Admin Managed |
 | **`openvas`** | Vulnerability| Greenbone Vulnerability Management (GVM) | `https://openvas.vigilante.local` | `admin` / `OpenVAS123!` |
 | **`opencti`** | CTI | OpenCTI Threat Intelligence Platform (STIX 2.1) | `https://opencti.vigilante.local` | Generated at install (printed once by the install log) |
+| **`artex`** | Autonomous Pentest | Self-hosted LLM-driven pentesting platform (`BaaRai/ARTEX`) | `https://artex.vigilante.local` | Generated at install (`artex-credentials` Secret) |
 
 ---
 
@@ -151,6 +152,14 @@ This document details all 12 modular security packages supported by **Vigilante*
   - No default credentials: the module generates the admin password/token and the RabbitMQ/MinIO passwords on first install (reused from the `opencti-credentials` Secret afterwards) and prints the admin token once — that token is `$OPENCTI_TOKEN` for the integration below.
 - **Integration**: the OpenCTI engine (`engine/opencti.js`) talks GraphQL to the platform — `vigilante opencti <status|lookup|sync|push|create-indicator>`, five MCP tools (`opencti_status`, `opencti_lookup`, `opencti_sync_indicators`, `opencti_create_indicator`, `opencti_push_stix`), the `/opencti` web page, and `matchCtiIndicators` (synced indicators match alongside the Feodo/URLhaus feeds).
 - **Values Override**: `packages/vigilante_lib/src/modules/opencti/values/opencti.yaml`
+
+### 14. ARTEX Autonomous Pentest Platform (`artex`)
+- **Directory**: `packages/vigilante_lib/src/modules/artex/`
+- **Architecture**:
+  - Self-hosted LLM-driven autonomous penetration testing platform (`BaaRai/ARTEX`, AGPL-3.0) with Go backend + embedded Next.js UI on port `8787`, MITM traffic-capturing proxy on port `8788`, and PostgreSQL 16.
+  - No default credentials: `POSTGRES_PASSWORD` and `ARTEX_RUNNER_TOKEN` are generated on first install and stored in the `artex-credentials` Secret (reused on reinstall).
+- **Integration**: the ARTEX engine (`engine/artex.js`) provides `vigilante artex <status|projects|campaigns|start|findings|sync>`, five MCP tools (`artex_status`, `artex_list_projects`, `artex_list_campaigns`, `artex_get_findings`, `artex_start_campaign`), two MCP resources (`vigilante://artex/status`, `vigilante://artex/findings`), and the `/artex` web page (`/api/artex/*`).
+- **Values Override**: `packages/vigilante_lib/src/modules/artex/values/artex.yaml`
 
 ---
 

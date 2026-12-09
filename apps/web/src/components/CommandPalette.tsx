@@ -63,6 +63,7 @@ export const COMMAND_ITEMS = [
   { href: '/audit', label: 'Shift-Left CI/CD Security Audit', section: 'NIST Phase 3: Containment & Simulation', icon: FileCheck2, key: 'g' },
   { href: '/deception', label: 'Autonomous Deception Mesh (Canary Kube)', section: 'NIST Phase 3: Containment & Simulation', icon: ShieldAlert, key: 'y' },
   { href: '/purpleteam', label: 'Autonomous Purple Team Arena (Wargames)', section: 'NIST Phase 3: Containment & Simulation', icon: Swords, key: 'w' },
+  { href: '/artex', label: 'ARTEX Autonomous LLM Pentest Platform', section: 'NIST Phase 3: Containment & Simulation', icon: ShieldAlert, key: 'a' },
   { href: '/threatsim', label: 'Threat Simulation Engine & Attack Playbooks', section: 'NIST Phase 3: Containment & Simulation', icon: Flame, key: '9' },
   { href: '/ctf', label: 'kCTF Cyber Range & Arena Spin-Up', section: 'NIST Phase 3: Containment & Simulation', icon: Flag, key: 'f' },
   { href: '/modules', label: 'Security Modules & Multi-Tenant Stacks', section: 'NIST Phase 3: Containment & Simulation', icon: Layers, key: '0' },

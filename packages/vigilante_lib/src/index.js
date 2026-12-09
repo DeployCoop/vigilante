@@ -11,6 +11,24 @@ export { ZeekModule } from './modules/zeek/index.js';
 export { ZAPModule } from './modules/zap/index.js';
 export { BloodHoundModule } from './modules/bloodhound/index.js';
 export { RedAiRangeModule } from './modules/redairange/index.js';
+export { ArtexModule } from './modules/artex/index.js';
+export {
+  DEFAULT_ARTEX_URL,
+  DEFAULT_ARTEX_PROXY_PORT,
+  DEFAULT_ARTEX_TIMEOUT_MS,
+  ARTEX_CACHE_FILE,
+  validateArtexUrl,
+  resolveArtexConfig,
+  artexFetch,
+  checkArtexConnection,
+  listArtexProjects,
+  listArtexCampaigns,
+  createArtexCampaign,
+  getArtexFindings,
+  readArtexCache,
+  writeArtexCache,
+  saveArtexArtifact
+} from './engine/artex.js';
 export {
   AI_CTF_CATEGORY,
   REDAIRANGE_SCENARIOS,

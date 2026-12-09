@@ -1,0 +1,15 @@
+apiVersion: v2
+name: artex
+description: ARTEX — Self-hosted LLM-driven autonomous penetration testing platform
+type: application
+version: 0.1.0
+appVersion: "0.7.1"
+keywords:
+  - artex
+  - pentesting
+  - autonomous-pentest
+  - llm-security
+  - appsec
+home: https://github.com/BaaRai/ARTEX
+maintainers:
+  - name: Vigilante Security Team

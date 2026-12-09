@@ -164,6 +164,15 @@ import {
   getVigilLdapSyncStatus,
   syncLdapGroupToVigilSoc
 } from '../engine/vigil-sync.js';
+import { ArtexModule } from '../modules/artex/index.js';
+import {
+  checkArtexConnection,
+  listArtexProjects,
+  listArtexCampaigns,
+  createArtexCampaign,
+  getArtexFindings,
+  readArtexCache
+} from '../engine/artex.js';
 
 /**
  * Destructive MCP tools (R02): tools that change the state of the cluster,
@@ -204,7 +213,7 @@ const DESTRUCTIVE_TOOLS = new Set([
   'run_threat_simulation', 'run_dynamic_adversary_simulation', 'replay_pcap',
   // Writes to external systems / data ingestion
   'broadcast_mesh_threat', 'opencti_create_indicator', 'opencti_push_stix',
-  'ingest_bloodhound_data'
+  'ingest_bloodhound_data', 'artex_start_campaign'
 ]);
 
 const CONFIRM_ARG_DESCRIPTION = 'Required for this destructive action: set to true to confirm you intend to run it.';
@@ -540,6 +549,18 @@ export function createVigilanteMcpServer() {
           uri: 'vigilante://redairange/scenarios',
           name: 'RedAiRange AI Red-Teaming Scenarios Catalog',
           description: 'Built-in AI/ML red teaming targets and Blackcart arsenal stacks mapped to OWASP LLM Top 10 and MITRE ATLAS.',
+          mimeType: 'application/json'
+        },
+        {
+          uri: 'vigilante://artex/status',
+          name: 'ARTEX Autonomous Pentest Platform Status',
+          description: 'Kubernetes module status, runtime ports (8787 console / 8788 MITM proxy), and API connectivity for ARTEX.',
+          mimeType: 'application/json'
+        },
+        {
+          uri: 'vigilante://artex/findings',
+          name: 'ARTEX Cached Findings Snapshot',
+          description: 'Locally synced evidence-backed security findings from ARTEX.',
           mimeType: 'application/json'
         }
       ]
@@ -939,6 +960,48 @@ export function createVigilanteMcpServer() {
               count: REDAIRANGE_SCENARIOS.length,
               scenarios: REDAIRANGE_SCENARIOS
             }, null, 2)
+          }
+        ]
+      };
+    }
+
+    // ARTEX Autonomous Pentest Platform Status
+    if (uri === 'vigilante://artex/status') {
+      const mod = new ArtexModule();
+      const cfg = loadConfig();
+      const cluster = cfg.defaults?.clusterName || 'vigilante-dev';
+      const domain = cfg.defaults?.domain || 'vigilante.local';
+      const provider = cfg.defaults?.clusterProvider || null;
+      const status = await mod.status({ domain, clusterName: cluster, provider });
+      const connection = await checkArtexConnection();
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: 'application/json',
+            text: JSON.stringify({
+              ...status,
+              runtime: mod.getRuntimeInfo(),
+              connection
+            }, null, 2)
+          }
+        ]
+      };
+    }
+
+    // ARTEX Cached Findings Snapshot
+    if (uri === 'vigilante://artex/findings') {
+      const cache = readArtexCache();
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: 'application/json',
+            text: JSON.stringify(
+              cache || { findings: [], count: 0, synthetic: true, runner: 'none' },
+              null,
+              2
+            )
           }
         ]
       };
@@ -2373,6 +2436,60 @@ export function createVigilanteMcpServer() {
               bundleJson: { type: 'string', description: 'STIX 2.1 JSON bundle string or object' }
             },
             required: ['bundleJson']
+          }
+        },
+        {
+          name: 'artex_status',
+          description: 'Check ARTEX Kubernetes module health, API connectivity (port 8787), MITM proxy port (8788), and cached findings count.',
+          inputSchema: {
+            type: 'object',
+            properties: {}
+          }
+        },
+        {
+          name: 'artex_list_projects',
+          description: 'List configured penetration testing projects from the ARTEX platform.',
+          inputSchema: {
+            type: 'object',
+            properties: {}
+          }
+        },
+        {
+          name: 'artex_list_campaigns',
+          description: 'List active and historical autonomous LLM pentest campaigns in ARTEX.',
+          inputSchema: {
+            type: 'object',
+            properties: {}
+          }
+        },
+        {
+          name: 'artex_get_findings',
+          description: 'Query evidence-backed findings from ARTEX with optional campaignId/severity filtering and local cache sync.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              campaignId: { type: 'string', description: 'Optional campaign ID filter' },
+              severity: { type: 'string', description: 'Optional severity filter (critical, high, medium, low, info)' },
+              sync: { type: 'boolean', description: 'Persist fetched findings to the local ARTEX cache (default: false)' }
+            }
+          }
+        },
+        {
+          name: 'artex_start_campaign',
+          description: 'Launch an autonomous LLM-driven penetration test campaign in ARTEX against an explicit scope with human-in-the-loop safety gates.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: 'Campaign name' },
+              target: { type: 'string', description: 'Primary target URL, hostname, or CIDR' },
+              scope: { type: 'array', items: { type: 'string' }, description: 'Allowed target scope entries' },
+              denyRules: { type: 'array', items: { type: 'string' }, description: 'Explicitly denied paths/hosts' },
+              approvalMode: { type: 'string', enum: ['human-in-the-loop', 'auto'], description: 'Approval gate mode (default: human-in-the-loop)' },
+              maxTurns: { type: 'number', description: 'Maximum planner/worker turn budget (1-200, default: 25)' },
+              llmProvider: { type: 'string', description: 'LLM provider (default: ollama)' },
+              llmModel: { type: 'string', description: 'LLM model name (default: qwen2.5-coder)' }
+            },
+            required: ['name', 'target']
           }
         },
         {
@@ -4683,6 +4800,68 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: opencti_push_stix (explicit write)
     if (name === 'opencti_push_stix') {
       const result = await pushStixBundleToOpenCti(args.bundleJson);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
+    // Tool: artex_status
+    if (name === 'artex_status') {
+      const mod = new ArtexModule();
+      const cfg = loadConfig();
+      const modStatus = await mod.status({
+        domain: cfg.defaults?.domain || 'vigilante.local',
+        clusterName: cfg.defaults?.clusterName || 'vigilante-dev',
+        provider: cfg.defaults?.clusterProvider || null
+      });
+      const connection = await checkArtexConnection();
+      const cache = readArtexCache();
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ module: modStatus, connection, cache }, null, 2) }]
+      };
+    }
+
+    // Tool: artex_list_projects
+    if (name === 'artex_list_projects') {
+      const result = await listArtexProjects();
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
+    // Tool: artex_list_campaigns
+    if (name === 'artex_list_campaigns') {
+      const result = await listArtexCampaigns();
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
+    // Tool: artex_get_findings
+    if (name === 'artex_get_findings') {
+      const result = await getArtexFindings({
+        campaignId: args.campaignId || null,
+        severity: args.severity || null,
+        sync: Boolean(args.sync),
+        allowSyntheticFallback: true
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+      };
+    }
+
+    // Tool: artex_start_campaign
+    if (name === 'artex_start_campaign') {
+      const result = await createArtexCampaign({
+        name: args.name,
+        target: args.target,
+        scope: args.scope,
+        denyRules: args.denyRules,
+        approvalMode: args.approvalMode,
+        maxTurns: args.maxTurns,
+        llmProvider: args.llmProvider,
+        llmModel: args.llmModel
+      });
       return {
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
       };

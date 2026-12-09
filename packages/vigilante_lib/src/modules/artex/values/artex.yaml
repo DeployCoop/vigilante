@@ -1,0 +1,51 @@
+# ==============================================================================
+# Default Helm Values for ARTEX Autonomous Pentest Platform
+# ==============================================================================
+# Override by placing your custom YAML at:
+#   ./values/artex/artex.yaml or passing --values <file>
+# ==============================================================================
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/baarai/artex
+  tag: latest
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  consolePort: 8787
+  proxyPort: 8788
+
+postgresql:
+  enabled: true
+  database: artex
+  username: artex
+  storageSize: 5Gi
+
+llm:
+  provider: ollama
+  baseUrl: http://host.k3d.internal:11434
+  model: qwen2.5-coder
+
+secrets:
+  existingSecret: ""
+  postgresPassword: ""  # Generated at install by the artex module; never ship a default here.
+  runnerToken: ""       # Generated at install by the artex module; never ship a default here.
+
+ingress:
+  enabled: true
+  className: traefik
+  hosts:
+    - host: "artex.{{DOMAIN}}"
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: "{{TLS_SECRET}}"
+      hosts:
+        - "artex.{{DOMAIN}}"
+
+persistence:
+  enabled: true
+  size: 5Gi

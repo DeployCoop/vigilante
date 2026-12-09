@@ -205,6 +205,14 @@ export function getVigilanteCtiDir() {
 }
 
 /**
+ * Get the artex directory within XDG_CONFIG_HOME for ARTEX pentest caches and artifacts
+ * @returns {string}
+ */
+export function getVigilanteArtexDir() {
+  return path.join(getVigilanteConfigDir(), 'artex');
+}
+
+/**
  * Get the canary directory within XDG_CONFIG_HOME for honeytokens and deception assets
  * @returns {string}
  */

@@ -99,7 +99,12 @@ async function runTests() {
     'opencti_lookup',
     'opencti_sync_indicators',
     'opencti_create_indicator',
-    'opencti_push_stix'
+    'opencti_push_stix',
+    'artex_status',
+    'artex_list_projects',
+    'artex_list_campaigns',
+    'artex_get_findings',
+    'artex_start_campaign'
   ];
   for (const exp of expectedTools) {
     if (!toolNames.includes(exp)) {
@@ -319,7 +324,7 @@ async function runTests() {
     'run_openvas_scan', 'run_triage_capture',
     'run_threat_simulation', 'run_dynamic_adversary_simulation', 'replay_pcap',
     'broadcast_mesh_threat', 'opencti_create_indicator', 'opencti_push_stix',
-    'ingest_bloodhound_data'
+    'ingest_bloodhound_data', 'artex_start_campaign'
   ];
   const toolsByName = new Map(tools.map(t => [t.name, t]));
   for (const toolName of destructiveTools) {
