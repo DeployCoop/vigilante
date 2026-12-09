@@ -449,10 +449,12 @@ vigilante authz add "github-actions-deployer" --kind service --role auditor --gr
 vigilante authz list
 
 # Rotate an existing principal's bearer token or set custom password
-vigilante authz rotate usr_98a7bcd12 --password "StrongNewPassphrase!2026"
+# (new password via $VIGILANTE_AUTHZ_PASSWORD, piped stdin, or hidden prompt — never argv)
+VIGILANTE_AUTHZ_PASSWORD="StrongNewPassphrase!2026" vigilante authz rotate usr_98a7bcd12
 
 # Dry-run test a permission check with reason explanation
-vigilante authz check $OPERATOR_TOKEN "containment:isolate" --module wazuh --namespace default
+# (token via $VIGILANTE_AUTHZ_TOKEN, piped stdin, or hidden prompt — never argv)
+VIGILANTE_AUTHZ_TOKEN="$OPERATOR_TOKEN" vigilante authz check "containment:isolate" --module wazuh --namespace default
 
 # Revoke a principal's access immediately
 vigilante authz revoke usr_98a7bcd12

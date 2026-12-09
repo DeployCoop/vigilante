@@ -20,11 +20,16 @@ import {
   createOpenCtiObservable,
   createOpenCtiRelationship,
   pushStixBundleToOpenCti,
+  validateStixPattern,
   DEFAULT_OPENCTI_URL,
   DEFAULT_OPENCTI_TIMEOUT_MS,
-  OPENCTI_CACHE_FILE
+  OPENCTI_CACHE_FILE,
+  OPENCTI_MAX_PUSH_OBJECTS,
+  OPENCTI_MAX_PUSH_BUNDLE_BYTES
 } from '../src/engine/opencti.js';
 import { matchCtiIndicators } from '../src/engine/cti.js';
+import { redactCommandArgs } from '../src/utils/exec.js';
+import { logger } from '../src/utils/logger.js';
 
 console.log('🧪 Testing OpenCTI Threat Intelligence Integration...');
 
@@ -62,8 +67,12 @@ function indicatorNode(id, pattern, score) {
 
 // A mock OpenCTI GraphQL endpoint. It answers by operation name and records
 // every request so tests can assert on the exact query/variables sent.
-function startMockServer({ mode = 'ok' } = {}) {
+// `revoked` is a live Set of revoked indicator ids (the R31 test mutates
+// it between syncs); `endless` makes every indicators page claim a next
+// page, exercising the page cap.
+function startMockServer({ mode = 'ok', revoked = null, endless = false } = {}) {
   const requests = [];
+  const revokedIds = revoked || new Set();
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
@@ -108,11 +117,32 @@ function startMockServer({ mode = 'ok' } = {}) {
           payload = { data: { stixCyberObservables: { edges: [] } } };
         }
       } else if (q.includes('indicators(')) {
-        if (parsed.variables?.after === 'cursor-1') {
+        // The revoked filter is honored: a revoked=true request returns
+        // only revoked nodes. (A mock that ignored the filter would make
+        // the R31 revoked delta prune the whole cache.)
+        const filterList = parsed.variables?.filters?.filters || [];
+        const wantsRevoked = filterList.find((f) => f.key === 'revoked')?.values?.[0] === 'true';
+        const all = [
+          indicatorNode('indicator--1', `[ipv4-addr:value = '${KNOWN_IP}']`, 85),
+          indicatorNode('indicator--2', `[domain-name:value = '${KNOWN_DOMAIN}']`, 70),
+          indicatorNode('indicator--3', `[file:hashes.'SHA-256' = '${KNOWN_SHA256}']`, 60)
+        ];
+        for (const n of all) n.revoked = revokedIds.has(n.id);
+        const pool = wantsRevoked ? all.filter((n) => n.revoked) : all.filter((n) => !n.revoked);
+        if (endless) {
           payload = {
             data: {
               indicators: {
-                edges: [{ node: indicatorNode('indicator--3', `[file:hashes.'SHA-256' = '${KNOWN_SHA256}']`, 60) }],
+                edges: pool.map((node) => ({ node })),
+                pageInfo: { hasNextPage: true, endCursor: 'cursor-1' }
+              }
+            }
+          };
+        } else if (parsed.variables?.after === 'cursor-1') {
+          payload = {
+            data: {
+              indicators: {
+                edges: pool.slice(2).map((node) => ({ node })),
                 pageInfo: { hasNextPage: false, endCursor: null }
               }
             }
@@ -121,11 +151,8 @@ function startMockServer({ mode = 'ok' } = {}) {
           payload = {
             data: {
               indicators: {
-                edges: [
-                  { node: indicatorNode('indicator--1', `[ipv4-addr:value = '${KNOWN_IP}']`, 85) },
-                  { node: indicatorNode('indicator--2', `[domain-name:value = '${KNOWN_DOMAIN}']`, 70) }
-                ],
-                pageInfo: { hasNextPage: true, endCursor: 'cursor-1' }
+                edges: pool.slice(0, 2).map((node) => ({ node })),
+                pageInfo: { hasNextPage: pool.length > 2, endCursor: 'cursor-1' }
               }
             }
           };
@@ -178,7 +205,7 @@ function startMockServer({ mode = 'ok' } = {}) {
   });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
-      resolve({ server, port: server.address().port, requests });
+      resolve({ server, port: server.address().port, requests, revoked: revokedIds });
     });
   });
 }
@@ -441,6 +468,275 @@ function startMockServer({ mode = 'ok' } = {}) {
   assert.strictEqual(bare.iocValue, null);
   assert.deepStrictEqual(bare.labels, []);
   console.log('✔ Test 13 passed: normalizeOpenCtiIndicator is safe on a bare node.');
+}
+
+// Test 14 (R63): plaintext http:// is refused for non-loopback hosts;
+// loopback and https:// are allowed; the connection probe reports the
+// refusal honestly instead of throwing.
+{
+  assert.throws(
+    () => resolveOpenCtiConfig({ url: 'http://opencti.example.com', token: TEST_TOKEN }),
+    /Refusing plaintext http/
+  );
+  assert.throws(
+    () => resolveOpenCtiConfig({ url: 'not a url', token: TEST_TOKEN }),
+    /must be a valid http\(s\) URL/
+  );
+  assert.throws(
+    () => resolveOpenCtiConfig({ url: 'ftp://opencti.example.com', token: TEST_TOKEN }),
+    /only http\(s\) URLs are supported/
+  );
+  assert.doesNotThrow(() => resolveOpenCtiConfig({ url: 'http://localhost:8080', token: TEST_TOKEN }));
+  assert.doesNotThrow(() => resolveOpenCtiConfig({ url: 'http://127.0.0.1:8080', token: TEST_TOKEN }));
+  assert.doesNotThrow(() => resolveOpenCtiConfig({ url: 'http://[::1]:8080', token: TEST_TOKEN }));
+  assert.doesNotThrow(() => resolveOpenCtiConfig({ url: 'https://opencti.example.com', token: TEST_TOKEN }));
+
+  const refused = await checkOpenCtiConnection({ url: 'http://opencti.example.com', token: TEST_TOKEN });
+  assert.strictEqual(refused.connected, false);
+  assert.ok(refused.error.includes('Refusing plaintext http'), `Expected the refusal surfaced, got: ${refused.error}`);
+  console.log('✔ Test 14 passed: resolveOpenCtiConfig refuses remote http://, allows loopback/https, probe reports honestly.');
+}
+
+// Test 15 (R64): pagination clamps to the page size; scores must be finite
+// numbers in 0–100, and a rejected score never reaches the network.
+{
+  const mock = await startMockServer({ mode: 'ok' });
+  const base = { url: `http://127.0.0.1:${mock.port}`, token: TEST_TOKEN };
+
+  await listOpenCtiIndicators({ ...base, first: 100000 });
+  const bigReq = mock.requests.filter((r) => r.query.includes('indicators(')).pop();
+  assert.strictEqual(bigReq.variables.first, 100, 'first must clamp to OPENCTI_PAGE_SIZE (100)');
+
+  const before = mock.requests.length;
+  // (null/undefined are "no score" and return the default — not errors.)
+  for (const bad of [NaN, Infinity, -Infinity, 150, -5, '85']) {
+    await assert.rejects(
+      () => createOpenCtiObservable({ ...base, value: KNOWN_IP, type: 'ipv4', score: bad }),
+      /Invalid OpenCTI score/
+    );
+  }
+  await assert.rejects(
+    () => createOpenCtiIndicator({ ...base, value: KNOWN_IP, type: 'ipv4', score: 101 }),
+    /Invalid OpenCTI score/
+  );
+  assert.strictEqual(mock.requests.length, before, 'rejected scores must not reach the network');
+
+  // Boundary scores are accepted.
+  const zero = await createOpenCtiObservable({ ...base, value: KNOWN_IP, type: 'ipv4', score: 0 });
+  assert.strictEqual(zero.id, 'ipv4-addr--new');
+  const hundred = await createOpenCtiObservable({ ...base, value: KNOWN_IP, type: 'ipv4', score: 100 });
+  assert.strictEqual(hundred.id, 'ipv4-addr--new');
+  const indZero = await createOpenCtiIndicator({ ...base, value: KNOWN_IP, type: 'ipv4', score: 0 });
+  assert.strictEqual(indZero.score, 0);
+  mock.server.close();
+  console.log('✔ Test 15 passed: list clamps first to 100; scores validated 0–100 before any network call.');
+}
+
+// Test 16 (R32): STIX pattern validation — canonical single-comparison
+// patterns pass; compound, YARA, empty, and malformed-value patterns are
+// rejected, and a bad pattern fails one pushed object, not the bundle.
+{
+  assert.strictEqual(
+    validateStixPattern(`[ipv4-addr:value = '${KNOWN_IP}']`),
+    `[ipv4-addr:value = '${KNOWN_IP}']`
+  );
+  assert.strictEqual(
+    validateStixPattern(`[domain-name:value = '${KNOWN_DOMAIN}']`),
+    `[domain-name:value = '${KNOWN_DOMAIN}']`
+  );
+  assert.strictEqual(
+    validateStixPattern(`[url:value = 'https://evil.example.com/payload']`),
+    `[url:value = 'https://evil.example.com/payload']`
+  );
+  assert.strictEqual(
+    validateStixPattern(`[file:hashes.'SHA-256' = '${KNOWN_SHA256}']`),
+    `[file:hashes.'SHA-256' = '${KNOWN_SHA256}']`
+  );
+  assert.strictEqual(
+    validateStixPattern(`[file:hashes.'MD5' = 'd41d8cd98f00b204e9800998ecf8427e']`),
+    `[file:hashes.'MD5' = 'd41d8cd98f00b204e9800998ecf8427e']`
+  );
+  assert.throws(
+    () => validateStixPattern(`[ipv4-addr:value = '1.2.3.4'] OR [domain-name:value = 'x.com']`),
+    /Unsupported STIX pattern shape/
+  );
+  assert.throws(() => validateStixPattern('rule evil { strings: $a = "x" condition: $a }'), /Unsupported STIX pattern shape/);
+  assert.throws(() => validateStixPattern(''), /empty/);
+  assert.throws(() => validateStixPattern(`[ipv4-addr:value = '999.1.1.1']`), /Invalid IPv4/);
+  assert.throws(() => validateStixPattern(`[file:hashes.'SHA-256' = 'tooshort']`), /Invalid SHA-256/);
+
+  const mock = await startMockServer({ mode: 'ok' });
+  const base = { url: `http://127.0.0.1:${mock.port}`, token: TEST_TOKEN };
+  const before = mock.requests.length;
+  await assert.rejects(
+    () => createOpenCtiIndicator({ ...base, pattern: `[ipv4-addr:value = '1.2.3.4'] OR [domain-name:value = 'x.com']` }),
+    /Unsupported STIX pattern shape/
+  );
+  assert.strictEqual(mock.requests.length, before, 'a rejected pattern must not reach the network');
+
+  const bundle = {
+    type: 'bundle',
+    id: 'bundle--mixed',
+    objects: [
+      { type: 'indicator', id: 'indicator--bad', name: 'Bad', pattern: `[ipv4-addr:value = '999.1.1.1']`, pattern_type: 'stix' },
+      { type: 'indicator', id: 'indicator--good', name: 'Good', pattern: `[ipv4-addr:value = '${KNOWN_IP}']`, pattern_type: 'stix', confidence: 80 }
+    ]
+  };
+  const result = await pushStixBundleToOpenCti(bundle, base);
+  assert.strictEqual(result.pushed.indicators, 1, 'the valid indicator must still push');
+  assert.strictEqual(result.failures.length, 1);
+  assert.strictEqual(result.failures[0].id, 'indicator--bad');
+  assert.ok(result.failures[0].error.includes('Invalid IPv4'));
+  assert.strictEqual(result.ok, false);
+  mock.server.close();
+  console.log('✔ Test 16 passed: validateStixPattern accepts canonical patterns, rejects compound/YARA/malformed; push fails per-object.');
+}
+
+// Test 17 (R35): push caps — object count and bundle bytes throw before
+// any network call; 6 indicators push in bounded batches; the overall
+// timeout stops the push and accounts the unattempted objects as skipped.
+{
+  const mock = await startMockServer({ mode: 'ok' });
+  const base = { url: `http://127.0.0.1:${mock.port}`, token: TEST_TOKEN };
+
+  const many = {
+    type: 'bundle',
+    id: 'bundle--many',
+    objects: Array.from({ length: OPENCTI_MAX_PUSH_OBJECTS + 1 }, (_, i) => ({
+      type: 'indicator', id: `indicator--m${i}`, name: `n${i}`,
+      pattern: `[ipv4-addr:value = '203.0.113.${i % 250}']`, pattern_type: 'stix'
+    }))
+  };
+  await assert.rejects(() => pushStixBundleToOpenCti(many, base), /over the 100-object push limit/);
+
+  const big = {
+    type: 'bundle',
+    id: 'bundle--big',
+    objects: [{
+      type: 'indicator', id: 'indicator--big', name: 'x'.repeat(OPENCTI_MAX_PUSH_BUNDLE_BYTES + 1024),
+      pattern: `[ipv4-addr:value = '${KNOWN_IP}']`, pattern_type: 'stix'
+    }]
+  };
+  await assert.rejects(() => pushStixBundleToOpenCti(big, base), /over the .*byte push limit/);
+
+  const six = {
+    type: 'bundle',
+    id: 'bundle--six',
+    objects: Array.from({ length: 6 }, (_, i) => ({
+      type: 'indicator', id: `indicator--s${i}`, name: `n${i}`,
+      pattern: `[ipv4-addr:value = '203.0.113.${10 + i}']`, pattern_type: 'stix'
+    }))
+  };
+  const sixResult = await pushStixBundleToOpenCti(six, base);
+  assert.strictEqual(sixResult.pushed.indicators, 6, 'batching must preserve counts');
+  assert.strictEqual(sixResult.ok, true);
+  mock.server.close();
+
+  // Overall timeout: a hanging instance, 150ms per-request timeout, a
+  // 100ms overall deadline. The first batch of 5 fails at ~150ms; the
+  // second batch is never attempted.
+  const hang = await startMockServer({ mode: 'hang' });
+  const hangBase = { url: `http://127.0.0.1:${hang.port}`, token: TEST_TOKEN };
+  const timed = await pushStixBundleToOpenCti(six, { ...hangBase, timeoutMs: 150, overallTimeoutMs: 100 });
+  hang.server.close();
+  assert.strictEqual(timed.ok, false);
+  assert.strictEqual(timed.pushed.indicators, 0);
+  assert.ok(
+    timed.failures.some((f) => f.type === 'bundle' && /overall timeout/.test(f.error)),
+    'a bundle-timeout failure must be recorded'
+  );
+  assert.strictEqual(timed.skipped.other, 1, 'the one unattempted indicator must be counted as skipped.other');
+  console.log('✔ Test 17 passed: push caps, batching, and the overall timeout behave.');
+}
+
+// Test 18 (R31): sync prunes revoked indicators, holds the watermark on
+// an incomplete listing, and a full refresh replaces the cache outright.
+{
+  const cachePath = path.join(tmpXdg, 'vigilante', 'cti', OPENCTI_CACHE_FILE);
+  await fs.rm(cachePath, { force: true });
+  const revokedIds = new Set();
+  const mock = await startMockServer({ mode: 'ok', revoked: revokedIds });
+  const base = { url: `http://127.0.0.1:${mock.port}`, token: TEST_TOKEN };
+
+  const first = await syncOpenCtiIndicators(base);
+  assert.strictEqual(first.count, 3);
+  assert.strictEqual(first.pruned, 0);
+  assert.ok(first.syncedAt, 'a complete sync must establish a watermark');
+
+  revokedIds.add('indicator--2');
+  const second = await syncOpenCtiIndicators(base);
+  assert.strictEqual(second.count, 2);
+  assert.strictEqual(second.pruned, 1);
+  const cache = readOpenCtiIndicatorCache();
+  assert.strictEqual(cache.indicators.some((i) => i.id === 'indicator--2'), false, 'revoked id must be gone from the cache');
+  assert.strictEqual(matchOpenCtiIndicators([KNOWN_DOMAIN], { cache }).length, 0, 'pruned domain must no longer match');
+  assert.strictEqual(matchOpenCtiIndicators([KNOWN_IP], { cache }).length, 1);
+  const revokedReq = mock.requests.find((r) =>
+    r.query.includes('indicators(') &&
+    (r.variables?.filters?.filters || []).some((f) => f.key === 'revoked' && f.values?.[0] === 'true'));
+  assert.ok(revokedReq, 'watermarked sync must fetch the revoked=true delta');
+
+  // Watermark hold: an endless listing must not advance syncedAt.
+  const endless = await startMockServer({ mode: 'ok', revoked: revokedIds, endless: true });
+  const third = await syncOpenCtiIndicators({ url: `http://127.0.0.1:${endless.port}`, token: TEST_TOKEN });
+  endless.server.close();
+  assert.strictEqual(third.hasMore, true);
+  assert.strictEqual(third.syncedAt, second.syncedAt, 'watermark must not advance on an incomplete sync');
+  assert.strictEqual(third.count, 2, 'cache must be unchanged by the incomplete sync');
+
+  // Full refresh replaces the cache outright — a stale id written in by
+  // hand must disappear.
+  const staleCache = readOpenCtiIndicatorCache();
+  staleCache.indicators.push(normalizeOpenCtiIndicator(indicatorNode('indicator--stale', "[ipv4-addr:value = '198.51.100.77']", 40)));
+  staleCache.count = staleCache.indicators.length;
+  await fs.writeFile(cachePath, JSON.stringify(staleCache, null, 2), 'utf8');
+  const refreshed = await syncOpenCtiIndicators({ ...base, fullRefresh: true });
+  assert.strictEqual(refreshed.fullRefresh, true);
+  assert.strictEqual(refreshed.count, 2);
+  assert.strictEqual(
+    readOpenCtiIndicatorCache().indicators.some((i) => i.id === 'indicator--stale'),
+    false,
+    'full refresh must drop ids absent from the listing'
+  );
+  mock.server.close();
+
+  // Belt and braces: a revoked entry sitting in an old cache never matches.
+  const revokedCache = {
+    indicators: [{
+      ...normalizeOpenCtiIndicator(indicatorNode('indicator--r', `[domain-name:value = '${KNOWN_DOMAIN}']`, 70)),
+      revoked: true
+    }]
+  };
+  assert.strictEqual(matchOpenCtiIndicators([KNOWN_DOMAIN], { cache: revokedCache }).length, 0);
+  console.log('✔ Test 18 passed: sync prunes revoked ids, holds the watermark on hasMore, full refresh replaces the cache.');
+}
+
+// Test 19 (R05): exec command logging redacts secret values (names stay),
+// and the log file is created 0600.
+{
+  const rendered = redactCommandArgs('helm', [
+    'upgrade', '--install', 'opencti', './chart',
+    '--set', 'secrets.adminPassword=hunter2,ingress.hosts[0].host=x.example.com',
+    '--set', 'secrets.adminToken=tok123',
+    '--set', 'ingress.tls[0].secretName=opencti-tls',
+    '--password=hunter3',
+    '--token', 'tok456',
+    '--set', 'secrets.redisPassword=redispw'
+  ]);
+  for (const secret of ['hunter2', 'tok123', 'hunter3', 'tok456', 'redispw']) {
+    assert.ok(!rendered.includes(secret), `redacted output must not contain '${secret}': ${rendered}`);
+  }
+  assert.ok(rendered.includes('secrets.adminPassword=<redacted>'));
+  assert.ok(rendered.includes('secrets.adminToken=<redacted>'));
+  assert.ok(rendered.includes('ingress.hosts[0].host=x.example.com'), 'non-secret --set values stay visible');
+  assert.ok(rendered.includes('ingress.tls[0].secretName=opencti-tls'), 'a Secret *name* is not a secret value');
+  assert.ok(rendered.includes('--password=<redacted>'));
+  assert.ok(rendered.includes('--token <redacted>'));
+
+  logger.info('TEST', 'opencti audit test log line');
+  const mode = fsSync.statSync(logger.getLogPath()).mode & 0o777;
+  assert.strictEqual(mode, 0o600, `log file must be 0600, got ${mode.toString(8)}`);
+  console.log('✔ Test 19 passed: redactCommandArgs redacts secret values only; log file is 0600.');
 }
 
 await fs.rm(tmpXdg, { recursive: true, force: true });

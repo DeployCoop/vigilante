@@ -58,10 +58,19 @@ export function routeError(err: unknown, opts: RouteErrorOptions = {}): NextResp
       ? `${first.path.join('.') || 'body'}: ${first.message}`
       : 'Invalid request body';
   } else {
-    message =
-      status < 500 && err instanceof Error && err.message
-        ? err.message
-        : (opts.fallbackMessage ?? (err instanceof Error ? err.message : 'Internal server error'));
+    if (status >= 500) {
+      // R58: never return engine internals (filesystem paths, kubectl/LDAP
+      // details) to the caller on 5xx. Log the full error server-side and
+      // return a generic message. (4xx below keeps the written message —
+      // validation/authz errors are composed for the caller.)
+      console.error(`[route-error] ${opts.route ?? 'unknown route'}:`, err);
+      message = opts.fallbackMessage ?? 'Internal server error';
+    } else {
+      message =
+        err instanceof Error && err.message
+          ? err.message
+          : (opts.fallbackMessage ?? 'Internal server error');
+    }
     code = opts.code ?? codeForStatus(status);
   }
 

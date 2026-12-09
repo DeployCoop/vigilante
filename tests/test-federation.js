@@ -63,12 +63,17 @@ assert.strictEqual(tamperedResult.valid, false, 'Tampered payload should fail ve
 console.log('✔ Test 2 passed: signThreatRecord and verifyThreatRecord cryptographically validate authentic envelopes and reject tampered payloads.');
 
 // Test 3: broadcastThreatIndicator
+// R85: broadcast is honest local-only — nothing is sent, every peer is
+// NOT_SENT. The old assertions (sentTo === 2 / DELIVERED) encoded the bug.
 const broadcast = broadcastThreatIndicator(envelope, ['cluster-eu-west', 'cluster-ap-south']);
 assert.ok(broadcast.broadcastId.startsWith('bc-'));
-assert.strictEqual(broadcast.sentTo, 2);
+assert.strictEqual(broadcast.delivery, 'local-only');
+assert.strictEqual(broadcast.sentTo, 0);
 assert.strictEqual(broadcast.delivered.length, 2);
-assert.strictEqual(broadcast.delivered[0].status, 'DELIVERED');
-console.log('✔ Test 3 passed: broadcastThreatIndicator dispatched indicator to peer mesh nodes.');
+assert.strictEqual(broadcast.delivered[0].status, 'NOT_SENT');
+assert.strictEqual(broadcast.delivered[0].peer, 'cluster-eu-west');
+assert.strictEqual(broadcast.delivered[1].status, 'NOT_SENT');
+console.log('✔ Test 3 passed: broadcastThreatIndicator reports local-only delivery (sentTo 0, peers NOT_SENT).');
 
 // Test 4: ingestFederatedThreatRecord
 const ingestResult = await ingestFederatedThreatRecord(envelope, {

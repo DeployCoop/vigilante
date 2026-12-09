@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import {
   loadAuthzStore,
   initOwner,
+  verifyBootstrapToken,
+  consumeBootstrapToken,
   MIN_PASSWORD_LENGTH
 } from 'vigilante_lib/engine/authz.js';
 import { setupCertificates } from 'vigilante_lib/engine/certs.js';
@@ -32,6 +34,30 @@ export async function POST(req: Request) {
     }
 
     const body = await req.json().catch(() => ({}));
+
+    // R03: loopback alone no longer proves anything — any local process or
+    // browser tab could hit this endpoint on a fresh install. Require the
+    // one-time bootstrap token: minted by the server while the store is
+    // empty and logged prominently once (see getBootstrapToken), or set by
+    // the operator as VIGILANTE_BOOTSTRAP_TOKEN. The token is checked before
+    // any owner is created and is honored only while the store is empty.
+    const bootstrapToken =
+      typeof body.bootstrapToken === 'string' && body.bootstrapToken.trim()
+        ? body.bootstrapToken.trim()
+        : null;
+    if (!bootstrapToken) {
+      return apiError(
+        403,
+        'Bootstrap token required. Read it from the server log (minted at startup while the authz store is empty) or set VIGILANTE_BOOTSTRAP_TOKEN.',
+        { reason: 'bootstrap_token_required' }
+      );
+    }
+    if (!verifyBootstrapToken(bootstrapToken)) {
+      return apiError(403, 'Bootstrap token is invalid or expired.', {
+        reason: 'bootstrap_token_invalid'
+      });
+    }
+
     const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'Owner';
     const customPassword =
       typeof body.password === 'string' && body.password.trim()
@@ -47,6 +73,10 @@ export async function POST(req: Request) {
     }
 
     const res = await initOwner({ name, password: customPassword || undefined });
+
+    // The store is non-empty now, so the bootstrap token is expired;
+    // clear the minted one as belt-and-braces.
+    consumeBootstrapToken();
 
     // Setup local TLS certs for domain if possible
     try {

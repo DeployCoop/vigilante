@@ -11,6 +11,7 @@ import {
   hashToken,
   hashPassword,
   verifyPasswordOrToken,
+  resolvePrincipalByToken,
   loadAuthzStore,
   saveAuthzStore,
   initOwner,
@@ -24,6 +25,10 @@ import {
   assertNotLastOwner,
   decide,
   invalidateAuthzCache,
+  getBootstrapToken,
+  verifyBootstrapToken,
+  consumeBootstrapToken,
+  ensureBootstrapOwnerPrincipal,
   AuthzInvariantError
 } from '../src/engine/authz.js';
 
@@ -43,6 +48,158 @@ test('authz scrypt password hashing', () => {
   assert.ok(hashed.startsWith('scrypt:'), 'Hash starts with scrypt:');
   assert.ok(verifyPasswordOrToken(pw, hashed), 'Valid password verifies');
   assert.ok(!verifyPasswordOrToken('wrongPassword123!', hashed), 'Wrong password fails');
+});
+
+test('authz bootstrap token generate/verify/consume (R03)', () => {
+  const first = getBootstrapToken();
+  assert.ok(first.token && first.token.length >= 32, 'minted token is random');
+  assert.equal(first.generated, true);
+  const second = getBootstrapToken();
+  assert.equal(second.token, first.token, 'token stable across calls');
+  assert.equal(verifyBootstrapToken(first.token), true);
+  assert.equal(verifyBootstrapToken('not-the-token'), false);
+  assert.equal(verifyBootstrapToken(''), false);
+  assert.equal(verifyBootstrapToken(null), false);
+  consumeBootstrapToken();
+  const third = getBootstrapToken();
+  assert.notEqual(third.token, first.token, 'consume mints a fresh token');
+});
+
+test('authz bootstrap token env override (R03)', () => {
+  const prev = process.env.VIGILANTE_BOOTSTRAP_TOKEN;
+  process.env.VIGILANTE_BOOTSTRAP_TOKEN = 'test-env-bootstrap-token';
+  try {
+    const got = getBootstrapToken();
+    assert.equal(got.token, 'test-env-bootstrap-token');
+    assert.equal(got.generated, false);
+    assert.equal(verifyBootstrapToken('test-env-bootstrap-token'), true);
+    assert.equal(verifyBootstrapToken('wrong'), false);
+    consumeBootstrapToken();
+    assert.equal(
+      getBootstrapToken().token,
+      'test-env-bootstrap-token',
+      'env token is configuration, not consumed'
+    );
+  } finally {
+    if (prev === undefined) delete process.env.VIGILANTE_BOOTSTRAP_TOKEN;
+    else process.env.VIGILANTE_BOOTSTRAP_TOKEN = prev;
+  }
+});
+
+test('authz bootstrap-owner materialization (R26)', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-authz-r26-'));
+  const testFile = path.join(tmpDir, 'authz.yaml');
+  try {
+    const first = await ensureBootstrapOwnerPrincipal(testFile);
+    assert.equal(first.id, 'bootstrap-owner');
+    assert.equal(first.role, 'owner');
+    assert.equal(first.kind, 'service');
+
+    const second = await ensureBootstrapOwnerPrincipal(testFile);
+    assert.equal(second.id, 'bootstrap-owner');
+    const loaded = loadAuthzStore(testFile);
+    assert.equal(
+      loaded.store.principals.filter(p => p.id === 'bootstrap-owner').length,
+      1,
+      'no duplicate bootstrap owner'
+    );
+
+    // A session can now be created for it (the old code threw here → 500).
+    const sess = await createSession('bootstrap-owner', testFile);
+    assert.ok(sess.sessionToken.startsWith('vig_sess_'));
+    const resolved = resolvePrincipalBySession(loadAuthzStore(testFile).store, sess.sessionToken);
+    assert.equal(resolved.principal.id, 'bootstrap-owner');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('authz disabled warning logged once (R22)', () => {
+  const prev = process.env.VIGILANTE_AUTHZ;
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => {
+    warnings.push(args.join(' '));
+  };
+  try {
+    process.env.VIGILANTE_AUTHZ = 'off';
+    loadAuthzStore('/nonexistent/authz.yaml');
+    loadAuthzStore('/nonexistent/authz.yaml');
+    const hits = warnings.filter(w => w.includes('VIGILANTE_AUTHZ=off'));
+    assert.equal(hits.length, 1, 'disabled warning logged exactly once');
+    assert.equal(loadAuthzStore('/nonexistent/authz.yaml').state, 'disabled');
+  } finally {
+    console.warn = origWarn;
+    if (prev === undefined) delete process.env.VIGILANTE_AUTHZ;
+    else process.env.VIGILANTE_AUTHZ = prev;
+  }
+});
+
+test('authz token resolution fast path (R24)', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-authz-r24-'));
+  const testFile = path.join(tmpDir, 'authz.yaml');
+  try {
+    await initOwner({ name: 'Owner' }, testFile);
+    // Scrypt-hashed principal FIRST in store order, token principal second.
+    const pwRes = await addPrincipal({ name: 'Pw User', role: 'viewer' }, testFile);
+    await rotatePrincipalToken(pwRes.principal.id, { password: 'correctHorseBatteryStaple1' }, testFile);
+    const tokRes = await addPrincipal({ name: 'Token Svc', kind: 'service', role: 'viewer' }, testFile);
+    const loaded = loadAuthzStore(testFile);
+    const byToken = resolvePrincipalByToken(loaded.store, tokRes.token);
+    assert.equal(byToken?.id, tokRes.principal.id, 'sha256 token resolves');
+    const byPassword = resolvePrincipalByToken(loaded.store, 'correctHorseBatteryStaple1');
+    assert.equal(byPassword?.id, pwRes.principal.id, 'scrypt password resolves');
+    assert.equal(resolvePrincipalByToken(loaded.store, 'vig_nope'), null);
+    assert.equal(resolvePrincipalByToken(loaded.store, 'wrongPassword123!'), null);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('authz scoped grants govern role defaults (R09)', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-authz-r09-'));
+  const testFile = path.join(tmpDir, 'authz.yaml');
+  try {
+    await initOwner({ name: 'Owner' }, testFile);
+    // Operator WITH a scoped deploy grant: the scope governs, not the role default.
+    const scoped = await addPrincipal(
+      {
+        name: 'Scoped Op',
+        role: 'operator',
+        grants: [{ permission: 'modules:deploy', scope: { moduleId: 'wazuh' } }]
+      },
+      testFile
+    );
+    // Operator WITHOUT scoped grants: role defaults apply as before.
+    const plain = await addPrincipal({ name: 'Plain Op', role: 'operator' }, testFile);
+    const loaded = loadAuthzStore(testFile);
+    const scopedOp = loaded.store.principals.find(p => p.id === scoped.principal.id);
+    const plainOp = loaded.store.principals.find(p => p.id === plain.principal.id);
+
+    const inScope = decide(loaded, scopedOp, 'modules:deploy', { moduleId: 'wazuh' });
+    assert.equal(inScope.allowed, true);
+    assert.equal(inScope.reason, 'allow_explicit_grant');
+
+    const outOfScope = decide(loaded, scopedOp, 'modules:deploy', { moduleId: 'openvas' });
+    assert.equal(outOfScope.allowed, false);
+    assert.equal(outOfScope.reason, 'deny_scope');
+
+    const noTarget = decide(loaded, scopedOp, 'modules:deploy', {});
+    assert.equal(noTarget.allowed, false);
+    assert.equal(noTarget.reason, 'deny_scope');
+
+    const plainAllowed = decide(loaded, plainOp, 'modules:deploy', {});
+    assert.equal(plainAllowed.allowed, true);
+    assert.equal(plainAllowed.reason, 'allow_role_default');
+
+    // A different permission the scoped operator holds only by role default
+    // is unaffected by the modules:deploy scope.
+    const otherPerm = decide(loaded, scopedOp, 'scans:run', {});
+    assert.equal(otherPerm.allowed, true);
+    assert.equal(otherPerm.reason, 'allow_role_default');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('authz lifecycle, invariants, and decisions in isolated store', async () => {
@@ -145,10 +302,11 @@ test('authz lifecycle, invariants, and decisions in isolated store', async () =>
     assert.equal(charlieMatch.allowed, true);
     assert.equal(charlieMatch.reason, 'allow_explicit_grant');
 
-    // Scoped grant fails on different module
+    // Scoped grant fails on different module (R09: scoped grants govern —
+    // the denial reason is deny_scope, not deny_missing_grant).
     const charlieMismatch = decide(loaded, charlie, 'modules:deploy', { moduleId: 'openvas', namespace: 'security' });
     assert.equal(charlieMismatch.allowed, false);
-    assert.equal(charlieMismatch.reason, 'deny_missing_grant');
+    assert.equal(charlieMismatch.reason, 'deny_scope');
 
     // 5. Explicit revocation
     await updatePrincipal(

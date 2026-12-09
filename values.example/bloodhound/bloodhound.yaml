@@ -9,7 +9,7 @@ ingress:
         - bloodhound.vigilante.local
 
 neo4j:
-  password: "CustomNeo4jSecurePassword!"
+  password: ""  # Generated at install by the bloodhound module (stored 0600, reused on reinstall).
 
 resources:
   requests:

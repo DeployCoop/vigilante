@@ -6,7 +6,7 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
-import { getVigilanteWasmDir } from './config.js';
+import { getVigilanteWasmDir, sanitizePathComponent, resolvePathInside } from './config.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -26,6 +26,9 @@ export const DEFAULT_DETECTOR_WASM_BYTES = new Uint8Array([
  * @param {Object} [imports={}] Custom host imports
  * @returns {Promise<{ instance: WebAssembly.Instance, module: WebAssembly.Module, exports: Object }>}
  */
+export const MAX_WASM_PLUGIN_BYTES = 16 * 1024 * 1024;
+export const WASM_INSTANTIATE_TIMEOUT_MS = 30000;
+
 export async function loadWasmPlugin(wasmSource, imports = {}) {
   let bytes;
   if (typeof wasmSource === 'string') {
@@ -38,17 +41,46 @@ export async function loadWasmPlugin(wasmSource, imports = {}) {
     bytes = DEFAULT_DETECTOR_WASM_BYTES;
   }
 
+  // R38: refuse to compile an oversized module — instantiation is the
+  // expensive step, and an unbounded module can exhaust memory.
+  if (bytes.length > MAX_WASM_PLUGIN_BYTES) {
+    throw new Error(`Wasm plugin exceeds the ${MAX_WASM_PLUGIN_BYTES}-byte size cap (${bytes.length} bytes); refusing to instantiate.`);
+  }
+
+  // R38: caller-supplied host imports are additions only. The old code
+  // spread the caller's `imports` after the host `env`, so a caller
+  // could replace `env.memory`/`abort` wholesale. Host memory and abort
+  // always win; other caller env keys pass through. The finished
+  // imports object is frozen so nothing can mutate it afterwards.
+  const { env: callerEnv = {}, ...otherImports } = imports || {};
   const defaultImports = {
+    ...otherImports,
     env: {
+      ...callerEnv,
       memory: new WebAssembly.Memory({ initial: 1, maximum: 10 }),
       abort: () => {
         logger.error('WASM', 'Wasm plugin triggered abort()');
       }
-    },
-    ...imports
+    }
   };
+  Object.freeze(defaultImports.env);
+  Object.freeze(defaultImports);
 
-  const { instance, module } = await WebAssembly.instantiate(bytes, defaultImports);
+  // R38: instantiation must not hang forever on a hostile module.
+  let timer;
+  let instantiated;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Wasm plugin instantiation timed out after ${WASM_INSTANTIATE_TIMEOUT_MS}ms`)), WASM_INSTANTIATE_TIMEOUT_MS);
+    });
+    instantiated = await Promise.race([
+      WebAssembly.instantiate(bytes, defaultImports),
+      timeout
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+  const { instance, module } = instantiated;
   logger.info('WASM', `Loaded WebAssembly plugin (Exports: ${Object.keys(instance.exports).join(', ')})`);
 
   return {
@@ -134,8 +166,16 @@ export async function listWasmPlugins() {
 export async function installWasmPlugin(pluginName, wasmBytes = DEFAULT_DETECTOR_WASM_BYTES) {
   const wasmDir = getVigilanteWasmDir();
   await fs.mkdir(wasmDir, { recursive: true });
-  const fileName = pluginName.endsWith('.wasm') ? pluginName : `${pluginName}.wasm`;
-  const targetPath = path.join(wasmDir, fileName);
+  // R38: the plugin name is a filesystem path component — validate it
+  // instead of joining it verbatim, so '../../evil' cannot escape the
+  // wasm directory. sanitizePathComponent strips separators; the
+  // resolvePathInside throw is the second line of defense.
+  const safeName = sanitizePathComponent(pluginName);
+  const fileName = safeName.endsWith('.wasm') ? safeName : `${safeName}.wasm`;
+  const targetPath = resolvePathInside(wasmDir, fileName);
+  if (wasmBytes.length > MAX_WASM_PLUGIN_BYTES) {
+    throw new Error(`Wasm plugin exceeds the ${MAX_WASM_PLUGIN_BYTES}-byte size cap (${wasmBytes.length} bytes); refusing to install.`);
+  }
 
   await fs.writeFile(targetPath, wasmBytes);
   logger.info('WASM', `Installed WebAssembly plugin: ${targetPath}`);

@@ -9,7 +9,7 @@ import {
 import path from 'node:path';
 import os from 'node:os';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -85,7 +85,7 @@ export async function GET(request: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: errorMessage(err),
+        error: publicErrorMessage(err),
         packets: []
       },
       { status: 500 }
@@ -114,6 +114,6 @@ export async function POST(request: Request) {
       packetCount: packets.length
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

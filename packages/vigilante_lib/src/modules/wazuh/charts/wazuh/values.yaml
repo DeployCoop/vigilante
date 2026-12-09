@@ -1,10 +1,14 @@
 # Single-node Wazuh 4.14 lab defaults for a laptop k3d cluster.
 # This is not an HA production topology: one indexer, one manager, one dashboard.
 #
-# Dashboard login uses the upstream Wazuh single-node demo users. The bcrypt
-# hashes in files/internal_users.yml must stay in sync with indexerPassword
-# and dashboardPassword. The API password is applied by the manager at boot
-# and can be changed here without regenerating hashes.
+# Credentials: there are NO password defaults in this file. The indexer and
+# dashboard passwords must be set by the operator and MUST match the bcrypt
+# hashes in files/internal_users.yml (regenerate the hashes when you change
+# a password). The API password is applied by the manager at boot and can be
+# changed here without regenerating hashes; install() generates one if unset.
+# The dashboard and manager templates fail the install loudly (Helm
+# `required`) when a password is empty, instead of deploying with a demo
+# credential.
 
 images:
   indexer: wazuh/wazuh-indexer:4.14.7
@@ -18,12 +22,11 @@ imagePullPolicy: IfNotPresent
 
 credentials:
   indexerUsername: admin
-  # Upstream single-node demo password. Hash lives in files/internal_users.yml.
-  indexerPassword: SecretPassword
+  indexerPassword: ""
   dashboardUsername: kibanaserver
-  dashboardPassword: kibanaserver
+  dashboardPassword: ""
   apiUsername: wazuh-wui
-  apiPassword: "MyS3cr37P450r.*-"
+  apiPassword: ""
 
 indexer:
   # 512m heap plus node.store.allow_mmap=false avoids vm.max_map_count on k3d.

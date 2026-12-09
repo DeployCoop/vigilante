@@ -173,7 +173,7 @@ export async function runPurpleTeamSimulation(scenarioKey = 'lateral-smb-exfil',
           action: 'ISOLATE_POD',
           targetPod: podTarget,
           containmentId: soarRes.containmentId,
-          status: 'CONTAINED',
+          status: soarRes.appliedToCluster ? 'CONTAINED' : 'STAGED',
           responseSec: containmentTimeSec
         };
       } catch (err) {

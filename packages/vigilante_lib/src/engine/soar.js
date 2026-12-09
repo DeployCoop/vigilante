@@ -1,6 +1,7 @@
 import { execa } from 'execa';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { dump as yamlDump } from 'js-yaml';
 import {
@@ -68,9 +69,21 @@ export function generateQuarantineNetworkPolicy(arg1, arg2 = 'default', arg3 = {
 }
 
 /**
+ * Honest containment statuses (R01): a record only claims ACTIVE when the
+ * action was actually applied to the cluster/host. Anything recorded
+ * without a live effect is STAGED (active: false, appliedToCluster: false)
+ * — the manifest/rule exists on disk and can be applied later, but nothing
+ * in the cluster or on the host changed. Callers must check
+ * `appliedToCluster` (or `status`) rather than assuming a returned record
+ * means the threat is contained.
+ */
+
+/**
  * Isolate a Kubernetes pod by applying a strict air-gap NetworkPolicy
  * Accepts ({ podName, namespace, reason }) or (podName, namespace, options)
- * @returns {Promise<Object>} Containment record
+ * @returns {Promise<Object>} Containment record: status 'ACTIVE' only when
+ * the NetworkPolicy was actually applied (appliedToCluster true);
+ * otherwise 'STAGED' with appliedToCluster false and applyError set.
  */
 export async function isolatePod(arg1, arg2 = 'default', arg3 = {}) {
   await ensureVigilanteConfig();
@@ -94,6 +107,10 @@ export async function isolatePod(arg1, arg2 = 'default', arg3 = {}) {
   const containmentId = `cont-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const cleanPod = String(podName).toLowerCase().replace(/[^a-z0-9-]/g, '-');
 
+  // Starts STAGED: the policy is recorded but nothing is contained until
+  // kubectl apply succeeds. The old code stamped ACTIVE up front and left
+  // it there when the apply failed, so the SOC saw "contained" while the
+  // workload was untouched (R01).
   const record = {
     id: containmentId,
     containmentId,
@@ -102,11 +119,13 @@ export async function isolatePod(arg1, arg2 = 'default', arg3 = {}) {
     namespace,
     policyName: `quarantine-${cleanPod}`,
     policyYaml: manifestYaml,
-    active: true,
-    status: 'ACTIVE',
-    isolatedAt: new Date().toISOString(),
+    active: false,
+    status: 'STAGED',
+    stagedAt: new Date().toISOString(),
+    isolatedAt: null,
     reason: options.reason || 'Active Threat Containment',
-    appliedToCluster: false
+    appliedToCluster: false,
+    executed: false
   };
 
   // Attempt kubectl apply if cluster reachable
@@ -117,8 +136,13 @@ export async function isolatePod(arg1, arg2 = 'default', arg3 = {}) {
         timeout: 5000
       });
       record.appliedToCluster = true;
+      record.executed = true;
+      record.active = true;
+      record.status = 'ACTIVE';
+      record.isolatedAt = new Date().toISOString();
       logger.info('SOAR', `Applied isolation NetworkPolicy ${record.policyName} in ${namespace}`);
     } catch (err) {
+      record.applyError = err.message;
       logger.warn('SOAR', `Could not apply NetworkPolicy via kubectl (staged locally): ${err.message}`);
     }
   }
@@ -141,7 +165,10 @@ export async function isolatePod(arg1, arg2 = 'default', arg3 = {}) {
 /**
  * Freeze a pod or container execution while preserving memory
  * Accepts ({ podName, namespace, reason }) or (podName, namespace, options)
- * @returns {Promise<Object>}
+ * @returns {Promise<Object>} Staged-only record (R01): no live freeze
+ * mechanism exists in this engine, so the record is always STAGED with
+ * appliedToCluster false — the pod was NOT frozen. Callers must not treat
+ * a returned record as a completed freeze.
  */
 export async function freezePod(arg1, arg2 = 'default', arg3 = {}) {
   await ensureVigilanteConfig();
@@ -168,11 +195,13 @@ export async function freezePod(arg1, arg2 = 'default', arg3 = {}) {
     type: 'CONTAINER_FREEZE',
     target: podName,
     namespace,
-    active: true,
-    status: 'FROZEN',
-    frozenAt: new Date().toISOString(),
+    active: false,
+    status: 'STAGED',
+    stagedAt: new Date().toISOString(),
     reason: options.reason || 'Cryptominer / High Severity Malicious Execution',
-    appliedToCluster: false
+    appliedToCluster: false,
+    executed: false,
+    note: 'Freeze requested and recorded only: no live freeze mechanism is implemented, the pod was NOT frozen.'
   };
 
   const recordFile = path.join(containmentsDir, `${containmentId}.json`);
@@ -183,7 +212,10 @@ export async function freezePod(arg1, arg2 = 'default', arg3 = {}) {
 /**
  * Apply local firewall or Kubernetes egress block on a malicious IP address
  * Accepts ({ ip, reason }) or (ip, options)
- * @returns {Promise<Object>}
+ * @returns {Promise<Object>} Staged-only record (R01): the iptables rule is
+ * rendered but never executed by this engine, so the record is always
+ * STAGED with appliedToCluster false — the IP was NOT blocked. The IP is
+ * validated with net.isIP and rejected before any record is written.
  */
 export async function blockIp(arg1, arg2 = {}) {
   await ensureVigilanteConfig();
@@ -200,17 +232,28 @@ export async function blockIp(arg1, arg2 = {}) {
     options = typeof arg2 === 'object' && arg2 !== null ? arg2 : {};
   }
 
+  // Fail closed: the old code interpolated the caller-supplied IP into an
+  // iptables string with no validation. An invalid IP is rejected before
+  // any record is written; argv-array execution (never shell) applies when
+  // a real block is ever implemented.
+  if (!net.isIP(String(ipAddress))) {
+    throw new Error(`Invalid IP address '${ipAddress}': blockIp requires a valid IPv4 or IPv6 address`);
+  }
+
   const containmentId = `cont-ip-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const record = {
     id: containmentId,
     containmentId,
     type: 'IP_BLOCK',
     target: ipAddress,
-    active: true,
-    status: 'BLOCKED',
-    blockedAt: new Date().toISOString(),
+    active: false,
+    status: 'STAGED',
+    stagedAt: new Date().toISOString(),
     reason: options.reason || 'Malicious C2 / Port Scan Source',
-    iptablesRule: `iptables -I INPUT -s ${ipAddress} -j DROP`
+    iptablesRule: `iptables -I INPUT -s ${ipAddress} -j DROP`,
+    appliedToCluster: false,
+    executed: false,
+    note: 'IP block requested and recorded only: the iptables rule was rendered, never executed — the IP was NOT blocked.'
   };
 
   const recordFile = path.join(containmentsDir, `${containmentId}.json`);
@@ -221,7 +264,9 @@ export async function blockIp(arg1, arg2 = {}) {
 /**
  * Generate remediation action to quarantine or disable a compromised account
  * Accepts ({ accountName, namespace, reason }) or (accountName, namespace, options)
- * @returns {Promise<Object>}
+ * @returns {Promise<Object>} Staged-only record (R01): no account
+ * revocation is performed by this engine, so the record is always STAGED
+ * with appliedToCluster false — the account was NOT revoked.
  */
 export async function quarantineAccount(arg1, arg2 = 'default', arg3 = {}) {
   await ensureVigilanteConfig();
@@ -248,10 +293,13 @@ export async function quarantineAccount(arg1, arg2 = 'default', arg3 = {}) {
     type: 'ACCOUNT_QUARANTINE',
     target: accountName,
     namespace,
-    active: true,
-    status: 'REVOKED',
-    revokedAt: new Date().toISOString(),
-    reason: options.reason || 'Compromised Token / Lateral Movement Credentials'
+    active: false,
+    status: 'STAGED',
+    stagedAt: new Date().toISOString(),
+    reason: options.reason || 'Compromised Token / Lateral Movement Credentials',
+    appliedToCluster: false,
+    executed: false,
+    note: 'Account quarantine requested and recorded only: no account revocation was performed — the account was NOT revoked.'
   };
 
   const recordFile = path.join(containmentsDir, `${containmentId}.json`);
@@ -260,8 +308,13 @@ export async function quarantineAccount(arg1, arg2 = 'default', arg3 = {}) {
 }
 
 /**
- * List all active and historical containment actions
- * @returns {Promise<Array<Object>>}
+ * List containment records from the evidence vault
+ * @returns {Promise<Array<Object>>} All non-released records, with `active`
+ * derived honestly (R01): a record is active only when it claims an applied
+ * status (not STAGED/RELEASED) AND its appliedToCluster flag is not false.
+ * Records written before this fix that claim ACTIVE without an
+ * appliedToCluster false are shown as active; staged records (active false)
+ * are included so staged work is visible, not hidden.
  */
 export async function listActiveContainments() {
   await ensureVigilanteConfig();
@@ -275,16 +328,21 @@ export async function listActiveContainments() {
         try {
           const raw = await fs.readFile(path.join(containmentsDir, f), 'utf8');
           const parsed = JSON.parse(raw);
-          if (parsed.active !== false && parsed.status !== 'RELEASED') {
-            parsed.active = true;
-          }
+          // Honest normalization (R01): never force-mark a record active.
+          // A staged record (never applied) stays inactive even though it
+          // is listed; a record is active only when it claims an applied
+          // status and was not recorded as unapplied.
+          parsed.active = parsed.active !== false
+            && parsed.status !== 'RELEASED'
+            && parsed.status !== 'STAGED'
+            && parsed.appliedToCluster !== false;
           records.push(parsed);
         } catch {
           // ignore corrupted file
         }
       }
     }
-    return records.sort((a, b) => new Date(b.isolatedAt || b.blockedAt || 0) - new Date(a.isolatedAt || a.blockedAt || 0));
+    return records.sort((a, b) => new Date(b.isolatedAt || b.blockedAt || b.stagedAt || 0) - new Date(a.isolatedAt || a.blockedAt || a.stagedAt || 0));
   } catch (err) {
     logger.warn('SOAR', `Failed to list containments: ${err.message}`);
     return [];

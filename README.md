@@ -115,8 +115,7 @@ Open your browser and navigate to:
 https://siem.vigilante.local
 ```
 - **Username**: `admin`
-- **Password**: `Admin123456!` *(or `admin`)*
-- *(Local TLS certificate is automatically trusted via mkcert root CA; dev mode allows direct access without auth friction)*
+- **Password**: generated at install and stored in `$XDG_CONFIG_HOME/vigilante/opensearch/admin-password` (0600) — it is never printed or committed. The security plugin is on, so authentication is required; the local TLS certificate is automatically trusted via the mkcert root CA.
 
 ### 5. Access Wazuh XDR/SIEM
 Deploy the optional Wazuh module (it is not selected by default):
@@ -127,10 +126,18 @@ Open the dashboard:
 ```text
 https://wazuh.vigilante.local
 ```
-These are the upstream Wazuh single-node lab credentials (also in `src/modules/wazuh/values/wazuh.yaml`):
-- **Dashboard / indexer**: `admin` / `SecretPassword`
-- **Dashboard service account** (internal): `kibanaserver` / `kibanaserver`
-- **Wazuh API**: `wazuh-wui` / `MyS3cr37P450r.*-`
+There are no default credentials. Before installing, set all three passwords in your values override (`$XDG_CONFIG_HOME/vigilante/values/wazuh/wazuh.yaml`):
+- **Dashboard / indexer**: `admin` / `<your password>`
+- **Dashboard service account** (internal): `kibanaserver` / `<your password>`
+- **Wazuh API**: `wazuh-wui` / `<your password>` — install generates one and stores it at `$XDG_CONFIG_HOME/vigilante/wazuh/api-password` (0600) if you do not set it.
+
+The indexer and dashboard passwords MUST match the bcrypt hashes in the chart's `files/internal_users.yml` — regenerate the hashes when you change a password (requires `htpasswd`, e.g. `apache2-utils`):
+```bash
+htpasswd -bnBC 12 "" '<new-password>' | cut -d: -f2
+# Put the hash in files/internal_users.yml under the matching user
+# (admin: / kibanaserver:), then set the same password in your override.
+```
+Until then the install fails loudly instead of deploying with a demo credential. Known residual: the dashboards service account (`kibanaserver`) still authenticates to the indexer with the upstream demo password until you rotate it via the securityadmin flow — rotating it also requires updating the dashboard's credential, so it is a separate operator step.
 
 The chart runs one indexer, one manager, and one dashboard. Indexer heap defaults to 512Mi and memory mapping is disabled so a laptop k3d node does not need `vm.max_map_count`. Agent event and enrollment ports (`1514`, `1515`) and the manager API (`55000`) are available inside the cluster at `wazuh-manager.<namespace>.svc.cluster.local`. The first start pulls the Wazuh images and waits for the indexer before the dashboard is served.
 

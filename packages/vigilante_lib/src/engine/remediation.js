@@ -8,7 +8,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { load as yamlLoad, dump as yamlDump } from 'js-yaml';
 import { logger } from '../utils/logger.js';
-import { shDoubleQuoteEscape } from './config.js';
+import { shDoubleQuoteEscape, resolvePathInside } from './config.js';
 
 /**
  * Generate a patch for a specific finding in Kubernetes or Dockerfile content
@@ -55,12 +55,16 @@ export function generatePatchForFinding(finding, fileContent, fileType = 'yaml')
             }
 
             // Fix 3: Image with latest or unpinned tag (VIGIL-K8S-003)
+            // A digest cannot be computed here: this function is
+            // synchronous with no registry access, and the previous code
+            // pinned EVERY image to one hardcoded digest
+            // (1.27.1@sha256:7b1e4c7a…), which is wrong for every image
+            // but one. Report the unpinned image as an operator action
+            // instead of fabricating a pin; `modified` stays false
+            // when this is the only thing that fired.
             if (ruleId === 'VIGIL-K8S-003' || (container.image && container.image.endsWith(':latest'))) {
               if (container.image) {
-                const base = container.image.split(':')[0];
-                container.image = `${base}:1.27.1@sha256:7b1e4c7a6b8f804593f06cb7b0981b16c858548325983758b7501b87a8f11749`;
-                modified = true;
-                description += 'Pinned container image to immutable SHA256 digest. ';
+                description += `Image '${container.image}' uses the mutable :latest tag: resolve its digest (docker buildx imagetools inspect ${container.image}) and pin it manually — no digest was fabricated. `;
               }
             }
           }
@@ -88,15 +92,16 @@ export function generatePatchForFinding(finding, fileContent, fileType = 'yaml')
     }
 
     // Rule 2: Unpinned base image (VIGIL-DOCKER-001)
+    // Same as k8s Fix 3: no registry access here, so no digest can be
+    // computed. The old code rewrote every FROM x:latest to
+    // x:alpine3.19@sha256:c5b1261d… — an alpine digest on a non-alpine
+    // image. Report as an operator action; leave the line untouched.
     if (ruleId === 'VIGIL-DOCKER-001' || lines.some(l => l.trim().startsWith('FROM') && l.includes(':latest'))) {
-      lines = lines.map(line => {
+      for (const line of lines) {
         if (line.trim().startsWith('FROM') && line.includes(':latest')) {
-          modified = true;
-          description += 'Pinned base image from latest to SHA256 digest. ';
-          return line.replace(':latest', ':alpine3.19@sha256:c5b1261d6d3e43071626931fc004f70149baeba2c8ec672bd49f277b3b511cd3');
+          description += `Base image '${line.trim()}' uses the mutable :latest tag: resolve its digest (docker buildx imagetools inspect) and pin it manually — no digest was fabricated. `;
         }
-        return line;
-      });
+      }
     }
 
     if (modified) {
@@ -147,19 +152,27 @@ export function generateUnifiedDiff(original, patched, fileName = 'manifest.yaml
  * @returns {Promise<{ filePath: string, applied: boolean, backupPath?: string }>}
  */
 export async function applyPatchToFile(filePath, patchedContent, options = {}) {
+  // R56: the target used to be written verbatim, so a crafted finding
+  // (or a CLI --apply target) could write anywhere on disk. Contain
+  // the target inside options.baseDir (default: the working directory)
+  // and derive the backup from the contained target. Callers auditing
+  // files elsewhere must pass that directory as baseDir; an absolute
+  // target outside baseDir now fails closed instead of writing.
+  const baseDir = options.baseDir || process.cwd();
+  const targetPath = resolvePathInside(baseDir, filePath);
   const makeBackup = options.backup !== false;
   let backupPath = null;
 
   if (makeBackup) {
-    backupPath = `${filePath}.vigil-bak-${Date.now()}`;
-    await fs.copyFile(filePath, backupPath);
+    backupPath = `${targetPath}.vigil-bak-${Date.now()}`;
+    await fs.copyFile(targetPath, backupPath);
   }
 
-  await fs.writeFile(filePath, patchedContent, 'utf8');
-  logger.info('REMEDIATION', `Applied auto-remediation patch to ${filePath} (backup: ${backupPath || 'none'})`);
+  await fs.writeFile(targetPath, patchedContent, 'utf8');
+  logger.info('REMEDIATION', `Applied auto-remediation patch to ${targetPath} (backup: ${backupPath || 'none'})`);
 
   return {
-    filePath,
+    filePath: targetPath,
     applied: true,
     backupPath
   };
@@ -194,7 +207,7 @@ git commit -m "security(vigilante): auto-remediate container & manifest hardenin
 
 - Injected readOnlyRootFilesystem and non-root securityContext
 - Set missing CPU and memory requests/limits
-- Pinned mutable container image tags to immutable sha256 digests
+- Flagged mutable :latest image tags for manual digest pinning (no digest fabricated — resolve with docker buildx imagetools inspect)
 - Enforced non-root USER in Dockerfiles
 
 Autonomously generated by Vigilante Self-Healing Auto-Remediator."

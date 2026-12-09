@@ -257,11 +257,11 @@ export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench',
   await autoSignIfConfigured(filePath);
 
   // Evidence file
+  // R51: saveEvidenceFile is positional (networkCidr, hostIp, fileName,
+  // content) — see evidence.js. The target here is a cluster name, used
+  // as the host component the way the other scanners do.
   try {
-    await saveEvidenceFile(target, `${scanId}.json`, JSON.stringify(record, null, 2), {
-      source: profile.tool,
-      profile: profile.id
-    });
+    await saveEvidenceFile('scans', target, `${scanId}.json`, record);
   } catch (err) {
     logger.warn('KUBEAUDIT', `Could not save evidence file: ${err.message}`);
   }

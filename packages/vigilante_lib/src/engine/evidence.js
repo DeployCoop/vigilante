@@ -240,6 +240,35 @@ export async function saveTriageBundle(networkCidr, hostIp, bundle = {}) {
  * Hierarchy: EvidenceVault -> Networks -> Hosts -> Evidence Files
  * @returns {Promise<Array<Object>>}
  */
+/**
+ * Verify a detached signature for one evidence artifact (R41). Presence of
+ * a .asc/.sig file proves nothing by itself — the old code reported
+ * isSigned: true from mere presence, so a forged signature file made
+ * tampered evidence look signed. This cryptographically verifies via
+ * verifyFileSignature (no gnupgHome option, so the configured keyring from
+ * config.gpg is used) and returns isSigned true only on a valid signature.
+ * Verification failure is silent-by-design: an unverifiable artifact is
+ * simply reported unsigned, without log spam per listing.
+ * @param {string} filePath
+ * @param {string|null} signaturePath
+ * @returns {Promise<{ isSigned: boolean, signaturePath: string|null, signaturePresent: boolean }>}
+ */
+async function verifyArtifactSignature(filePath, signaturePath) {
+  if (!signaturePath) {
+    return { isSigned: false, signaturePath: null, signaturePresent: false };
+  }
+  try {
+    const result = await verifyFileSignature(filePath, signaturePath);
+    return {
+      isSigned: result.success === true && result.isValid === true,
+      signaturePath,
+      signaturePresent: true
+    };
+  } catch {
+    return { isSigned: false, signaturePath, signaturePresent: true };
+  }
+}
+
 export async function listEvidenceVault() {
   await ensureVigilanteConfig();
   const baseDir = getVigilanteEvidenceDir();
@@ -269,16 +298,20 @@ export async function listEvidenceVault() {
         for (const file of files) {
           if (file.endsWith('.asc') || file.endsWith('.sig')) continue;
           const filePath = path.join(hostPath, file);
-          const hasAsc = ascFiles.has(`${file}.asc`) || ascFiles.has(`${file}.sig`);
+          const signaturePath = ascFiles.has(`${file}.asc`) ? path.join(hostPath, `${file}.asc`) : (ascFiles.has(`${file}.sig`) ? path.join(hostPath, `${file}.sig`) : null);
           try {
             const stats = await fs.stat(filePath);
+            // isSigned requires a cryptographically valid signature (R41),
+            // not mere .asc/.sig presence.
+            const signature = await verifyArtifactSignature(filePath, signaturePath);
             artifacts.push({
               name: file,
               path: filePath,
               sizeBytes: stats.size,
               mtime: stats.mtime,
-              isSigned: hasAsc,
-              signaturePath: ascFiles.has(`${file}.asc`) ? path.join(hostPath, `${file}.asc`) : (ascFiles.has(`${file}.sig`) ? path.join(hostPath, `${file}.sig`) : null)
+              isSigned: signature.isSigned,
+              signaturePresent: signature.signaturePresent,
+              signaturePath: signature.signaturePath
             });
           } catch {
             // Ignore stat errors
@@ -325,15 +358,19 @@ export async function listHostEvidence(networkCidr, hostIp) {
     for (const file of files) {
       if (file.endsWith('.asc') || file.endsWith('.sig')) continue;
       const filePath = path.join(hostDir, file);
-      const hasAsc = ascFiles.has(`${file}.asc`) || ascFiles.has(`${file}.sig`);
+      const signaturePath = ascFiles.has(`${file}.asc`) ? path.join(hostDir, `${file}.asc`) : (ascFiles.has(`${file}.sig`) ? path.join(hostDir, `${file}.sig`) : null);
       const stats = await fs.stat(filePath);
+      // isSigned requires a cryptographically valid signature (R41),
+      // not mere .asc/.sig presence.
+      const signature = await verifyArtifactSignature(filePath, signaturePath);
       artifacts.push({
         name: file,
         path: filePath,
         sizeBytes: stats.size,
         mtime: stats.mtime,
-        isSigned: hasAsc,
-        signaturePath: ascFiles.has(`${file}.asc`) ? path.join(hostDir, `${file}.asc`) : (ascFiles.has(`${file}.sig`) ? path.join(hostDir, `${file}.sig`) : null)
+        isSigned: signature.isSigned,
+        signaturePresent: signature.signaturePresent,
+        signaturePath: signature.signaturePath
       });
     }
   } catch {
@@ -346,11 +383,18 @@ export async function listHostEvidence(networkCidr, hostIp) {
 /**
  * Read content of an evidence file by path or target object
  * @param {string|Object} target - File path string or object containing filePath/path
- * @returns {Promise<string>}
+ * @returns {Promise<string>} The file content. The path is contained inside
+ * the evidence vault (R41): reads outside the vault — absolute paths,
+ * `..` escapes, symlinks out — are rejected, matching readEvidenceFile's
+ * containment. Only callers in this codebase pass vault-internal paths.
  */
 export async function readEvidenceContent(target) {
   const targetPath = typeof target === 'string' ? target : (target?.filePath || target?.path);
-  return await fs.readFile(targetPath, 'utf8');
+  if (!targetPath || typeof targetPath !== 'string') {
+    throw new Error('readEvidenceContent requires a file path');
+  }
+  const contained = resolvePathInside(getVigilanteEvidenceDir(), targetPath);
+  return await fs.readFile(contained, 'utf8');
 }
 
 /**

@@ -22,6 +22,11 @@ spec:
           args:
             - server
             - /data
+            # TLS (R37): serve HTTPS when certs are present in the
+            # --certs-dir; silo (a MinIO fork) keeps the same layout
+            # (public.crt + private.key in the certs dir).
+            - --certs-dir
+            - /certs
           env:
             - name: MINIO_ROOT_USER
               value: {{ .Values.minio.rootUser | quote }}
@@ -39,10 +44,21 @@ spec:
             - name: data
               mountPath: /data
             {{- end }}
+            - name: internal-tls
+              mountPath: /certs
+              readOnly: true
           resources:
             {{- toYaml .Values.minio.resources | nindent 12 }}
-      {{- if .Values.minio.persistence.enabled }}
       volumes:
+        - name: internal-tls
+          secret:
+            secretName: opencti-internal-tls
+            items:
+              - key: minio.crt
+                path: public.crt
+              - key: minio.key
+                path: private.key
+      {{- if .Values.minio.persistence.enabled }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "opencti.fullname" . }}-minio

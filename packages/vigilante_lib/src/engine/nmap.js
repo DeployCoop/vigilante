@@ -331,6 +331,161 @@ function extractTargetFromFilename(filename) {
 // blackholed target could otherwise run until the operator kills it.
 const DEFAULT_SCAN_TIMEOUT_MS = 600000;
 
+// R52: cap accumulated subprocess output so a chatty scanner cannot grow
+// memory without limit. The runner keeps the first MAX_SCAN_OUTPUT_CHARS
+// bytes and notes the truncation in the returned record.
+export const MAX_SCAN_OUTPUT_CHARS = 1000000;
+
+/**
+ * Streaming accumulator that caps retained output at maxChars.
+ * @param {number} [maxChars=MAX_SCAN_OUTPUT_CHARS]
+ * @returns {{ append: (chunk: string) => void, value: () => string, truncated: () => boolean }}
+ */
+export function createOutputAccumulator(maxChars = MAX_SCAN_OUTPUT_CHARS) {
+  let text = '';
+  let wasTruncated = false;
+  return {
+    append(chunk) {
+      if (wasTruncated) return;
+      const s = String(chunk ?? '');
+      if (text.length + s.length > maxChars) {
+        text += s.slice(0, Math.max(0, maxChars - text.length));
+        text += `\n[scan output truncated at ${maxChars} characters]`;
+        wasTruncated = true;
+      } else {
+        text += s;
+      }
+    },
+    value() { return text; },
+    truncated() { return wasTruncated; }
+  };
+}
+
+// R17: `customArgs` arrives from MCP/CLI callers as a string or an array
+// and used to be spread verbatim into scanner argv (arbitrary flags:
+// --script, -o, -iL, extra targets). The engine validates it itself —
+// defense in depth alongside the MCP dispatcher's normalization — so a
+// caller that reaches the engine directly gets the same fail-closed gate.
+/**
+ * Normalize caller-supplied custom args to an array of strings.
+ * @param {string|Array<string>|null|undefined} input
+ * @returns {Array<string>}
+ */
+export function normalizeCustomArgs(input) {
+  if (input === undefined || input === null) return [];
+  if (typeof input === 'string') return input.split(/\s+/).filter(Boolean);
+  if (Array.isArray(input)) {
+    for (const token of input) {
+      if (typeof token !== 'string') {
+        throw new Error('customArgs entries must be strings');
+      }
+    }
+    return [...input];
+  }
+  throw new Error('customArgs must be a string or an array of strings');
+}
+
+const isIntInRange = (value, min, max, flag) => {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`customArgs: ${flag} must be an integer in ${min}..${max}, got '${value}'`);
+  }
+  return String(n);
+};
+
+const isDurationInRange = (value, maxSeconds, flag) => {
+  const match = /^(\d+)([smh])$/.exec(String(value));
+  if (!match) {
+    throw new Error(`customArgs: ${flag} must be a duration like '30s', '5m' or '1h', got '${value}'`);
+  }
+  const seconds = Number(match[1]) * ({ s: 1, m: 60, h: 3600 })[match[2]];
+  if (seconds < 1 || seconds > maxSeconds) {
+    throw new Error(`customArgs: ${flag} must be between 1s and ${maxSeconds}s, got '${value}'`);
+  }
+  return `${match[1]}${match[2]}`;
+};
+
+const isPortSpec = (value, flag) => {
+  if (!/^[\d,\-]+$/.test(String(value))) {
+    throw new Error(`customArgs: ${flag} must be a comma-separated list of ports/ranges, got '${value}'`);
+  }
+  for (const part of String(value).split(',')) {
+    if (!part) throw new Error(`customArgs: ${flag} contains an empty port spec`);
+    const rangeParts = part.split('-');
+    if (rangeParts.length > 2) throw new Error(`customArgs: ${flag} invalid port range '${part}'`);
+    const [lo, hi] = rangeParts.map(Number);
+    if (!Number.isInteger(lo) || lo < 1 || lo > 65535) {
+      throw new Error(`customArgs: ${flag} port out of range in '${part}'`);
+    }
+    if (hi !== undefined && (!Number.isInteger(hi) || hi < lo || hi > 65535)) {
+      throw new Error(`customArgs: ${flag} invalid port range '${part}'`);
+    }
+  }
+  return String(value);
+};
+
+// Allowlist for nmap `custom` profiles: timing/service flags that cannot
+// execute scripts, write files, or add targets. Everything else —
+// --script, -oN/-oX/-oG/-oA, -iL, --script-args, -iR, positional targets —
+// is rejected. Targets are always appended by the runner itself.
+export const NMAP_CUSTOM_ARGS_SPEC = {
+  flags: new Set([
+    '-F', '-sV', '-sS', '-sT', '-sU', '-sn', '-Pn', '-n', '-v', '-vv',
+    '--open', '-O', '--reason', '-sP'
+  ]),
+  timing: /^-T[0-5]$/,
+  valued: {
+    '--top-ports': (v) => isIntInRange(v, 1, 65535, '--top-ports'),
+    '-p': (v) => isPortSpec(v, '-p'),
+    '--max-retries': (v) => isIntInRange(v, 0, 100, '--max-retries'),
+    '--host-timeout': (v) => isDurationInRange(v, 3600, '--host-timeout')
+  }
+};
+
+// Allowlist for oobscan `custom` profiles. The runner already appends -o
+// and -v itself, so custom args are limited to the login/IPMI switches.
+export const OOBSCAN_CUSTOM_ARGS_SPEC = {
+  flags: new Set(['-no-logins', '-ipmi-full', '-v', '-vv']),
+  timing: null,
+  valued: {}
+};
+
+/**
+ * Normalize and validate caller-supplied custom scanner args against an
+ * allowlist spec. Throws on the first disallowed token (fail-closed).
+ * @param {string|Array<string>|null|undefined} input
+ * @param {{ flags: Set<string>, timing: RegExp|null, valued: Record<string, (v: string) => string> }} spec
+ * @returns {Array<string>} Validated argv tokens
+ */
+export function validateCustomArgs(input, spec) {
+  const args = normalizeCustomArgs(input);
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (!token.startsWith('-')) {
+      throw new Error(`customArgs: unexpected positional argument '${token}' (targets are added by the runner)`);
+    }
+    if (spec.flags.has(token)) {
+      out.push(token);
+      continue;
+    }
+    if (spec.timing && spec.timing.test(token)) {
+      out.push(token);
+      continue;
+    }
+    if (Object.hasOwn(spec.valued, token)) {
+      const value = args[++i];
+      if (value === undefined || value.startsWith('-')) {
+        throw new Error(`customArgs: flag '${token}' requires a value`);
+      }
+      out.push(token, spec.valued[token](value));
+      continue;
+    }
+    throw new Error(`customArgs: flag '${token}' is not allowed`);
+  }
+  return out;
+}
+
 export async function runNmapScan({
   target = '127.0.0.1',
   profile = 'quick',
@@ -356,7 +511,11 @@ export async function runNmapScan({
   const xmlFilePath = path.join(nmapsDir, `${baseName}.xml`);
 
   const profileDef = SCAN_PROFILES.find(p => p.id === profile) || SCAN_PROFILES[0];
-  const profileArgs = profile === 'custom' ? customArgs : profileDef.args;
+  // R17: custom args are normalized + allowlisted here, not spread verbatim
+  // into argv. Throws before any subprocess is spawned.
+  const profileArgs = profile === 'custom'
+    ? validateCustomArgs(customArgs, NMAP_CUSTOM_ARGS_SPEC)
+    : profileDef.args;
 
   const nmapArgs = [
     ...profileArgs,
@@ -375,6 +534,9 @@ export async function runNmapScan({
   }
 
   const startTime = Date.now();
+  // R52: retained output is capped (see MAX_SCAN_OUTPUT_CHARS); live
+  // onLog streaming is unaffected, only the accumulated record is bounded.
+  const outputAcc = createOutputAccumulator();
   let fullOutput = '';
 
   try {
@@ -383,7 +545,7 @@ export async function runNmapScan({
     if (subprocess.stdout) {
       subprocess.stdout.on('data', (chunk) => {
         const text = chunk.toString();
-        fullOutput += text;
+        outputAcc.append(text);
         if (onLog) {
           const lines = text.split('\n').filter(Boolean);
           for (const line of lines) {
@@ -418,6 +580,7 @@ export async function runNmapScan({
       logger.warn('NMAP:GPG', `Failed to auto-sign scan outputs: ${err.message}`);
     }
 
+    fullOutput = outputAcc.value();
     const parsed = parseNmapReportContent(fullOutput, `${baseName}.nmap`);
 
     return {
@@ -430,6 +593,7 @@ export async function runNmapScan({
       xmlFilePath,
       durationMs,
       output: fullOutput,
+      outputTruncated: outputAcc.truncated(),
       parsed
     };
   } catch (err) {

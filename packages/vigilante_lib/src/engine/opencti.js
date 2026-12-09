@@ -21,6 +21,9 @@ import { logger } from '../utils/logger.js';
  * verifies the server certificate; there is no insecure-skip option.
  * Deployments behind mkcert TLS need the CA in the system store or
  * `NODE_EXTRA_CA_CERTS` at process start.
+ * Plaintext `http://` is refused for non-loopback hosts (RosieVilla R63):
+ * the Bearer token would otherwise cross the network unencrypted. The
+ * default is loopback-only, so local development is unaffected.
  *
  * No live OpenCTI instance exists in this sandbox, so every function here
  * is verified against a local mock GraphQL server (tests/test-opencti.js).
@@ -35,6 +38,12 @@ export const DEFAULT_OPENCTI_TIMEOUT_MS = 30000;
 export const OPENCTI_CACHE_FILE = 'opencti_indicators.json';
 export const OPENCTI_MAX_SYNC_PAGES = 10;
 export const OPENCTI_PAGE_SIZE = 100;
+// Push bounds (RosieVilla R35/R32): a bundle push is capped so one call
+// cannot exhaust time, memory, or upstream rate limits.
+export const OPENCTI_MAX_PUSH_OBJECTS = 100;
+export const OPENCTI_MAX_PUSH_BUNDLE_BYTES = 1024 * 1024;
+export const OPENCTI_PUSH_CONCURRENCY = 5;
+export const OPENCTI_MAX_PUSH_TIME_MS = 300000;
 
 const ME_QUERY = `query { me { id name user_email } }`;
 
@@ -92,7 +101,22 @@ const INDICATORS_QUERY = `query OpenCtiIndicators($first: Int, $after: ID, $orde
 }`;
 
 /**
+ * True when a hostname is loopback-only: `localhost` (or a subdomain of
+ * it), 127.0.0.0/8, or ::1. Anything else is a network host.
+ */
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  if (h === '::1' || h === '[::1]') return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+/**
  * Resolve the OpenCTI connection config. The token is never logged.
+ * Fail-closed on the URL (RosieVilla R63): only http(s) URLs are accepted,
+ * and plaintext `http://` is refused for non-loopback hosts — the Bearer
+ * token would otherwise cross the network unencrypted. The default
+ * (`http://localhost:8080`) and loopback test URLs are unaffected.
  * @param {Object} [options]
  * @returns {{url: string, graphqlUrl: string, token: string|null, timeoutMs: number, configured: boolean}}
  */
@@ -104,6 +128,21 @@ export function resolveOpenCtiConfig(options = {}) {
     cfg = {};
   }
   const url = (options.url || process.env.OPENCTI_URL || cfg.opencti?.url || DEFAULT_OPENCTI_URL).replace(/\/+$/, '');
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`Invalid OpenCTI URL '${url}': must be a valid http(s) URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid OpenCTI URL '${url}': only http(s) URLs are supported`);
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(
+      `Refusing plaintext http:// OpenCTI URL for non-localhost host '${parsed.hostname}': ` +
+      'the Bearer token would cross the network unencrypted. Use https:// or a loopback URL (localhost / 127.0.0.1).'
+    );
+  }
   const token = options.token || process.env.OPENCTI_TOKEN || cfg.opencti?.token || null;
   const envTimeout = process.env.OPENCTI_TIMEOUT_MS ? Number(process.env.OPENCTI_TIMEOUT_MS) : null;
   const timeoutMs = options.timeoutMs ?? envTimeout ?? DEFAULT_OPENCTI_TIMEOUT_MS;
@@ -162,7 +201,15 @@ export async function openCtiGraphQL({ url, token, query, variables = {}, timeou
  * render "not connected" honestly.
  */
 export async function checkOpenCtiConnection(options = {}) {
-  const cfg = resolveOpenCtiConfig(options);
+  // A refused URL (e.g. remote http://, R63) is a "not connected" status,
+  // not a throw — the status route/CLI render it honestly.
+  let cfg;
+  try {
+    cfg = resolveOpenCtiConfig(options);
+  } catch (err) {
+    const rawUrl = (options.url || process.env.OPENCTI_URL || DEFAULT_OPENCTI_URL).replace(/\/+$/, '');
+    return { ok: false, connected: false, url: rawUrl, error: err?.message || String(err) };
+  }
   if (!cfg.configured) {
     return { ok: false, connected: false, url: cfg.url, error: 'OpenCTI token is not configured. Set $OPENCTI_TOKEN or opencti.token in config.yaml' };
   }
@@ -221,9 +268,9 @@ export function normalizeOpenCtiIndicator(node = {}) {
   };
 }
 
-function buildIndicatorFilters({ since = null } = {}) {
+function buildIndicatorFilters({ since = null, revoked = false } = {}) {
   const filters = [
-    { key: 'revoked', values: ['false'], operator: 'eq' },
+    { key: 'revoked', values: [revoked ? 'true' : 'false'], operator: 'eq' },
     { key: 'pattern_type', values: ['stix'], operator: 'eq' }
   ];
   if (since) {
@@ -235,14 +282,24 @@ function buildIndicatorFilters({ since = null } = {}) {
 /**
  * List indicators from the instance, paginating until the cursor ends or
  * maxPages is reached (bounded so a huge instance cannot loop forever).
- * @param {Object} [options] {since, first, maxPages, url, token, timeoutMs}
+ * `first` (page size) is clamped to OPENCTI_PAGE_SIZE and `maxPages` to
+ * OPENCTI_MAX_SYNC_PAGES (RosieVilla R64): a direct engine caller cannot
+ * ask for an unbounded page. `includeRevoked: true` lists the revoked
+ * delta instead — the sync uses it to prune the cache (R31).
+ * @param {Object} [options] {since, first, maxPages, includeRevoked, url, token, timeoutMs}
  * @returns {Promise<{indicators: Array, count: number, hasMore: boolean}>}
  */
 export async function listOpenCtiIndicators(options = {}) {
   const cfg = resolveOpenCtiConfig(options);
-  const first = options.first || OPENCTI_PAGE_SIZE;
-  const maxPages = options.maxPages || OPENCTI_MAX_SYNC_PAGES;
-  const filters = buildIndicatorFilters({ since: options.since || null });
+  const requestedFirst = Number(options.first);
+  const first = Number.isFinite(requestedFirst) && requestedFirst > 0
+    ? Math.min(Math.floor(requestedFirst), OPENCTI_PAGE_SIZE)
+    : OPENCTI_PAGE_SIZE;
+  const requestedPages = Number(options.maxPages);
+  const maxPages = Number.isFinite(requestedPages) && requestedPages > 0
+    ? Math.min(Math.floor(requestedPages), OPENCTI_MAX_SYNC_PAGES)
+    : OPENCTI_MAX_SYNC_PAGES;
+  const filters = buildIndicatorFilters({ since: options.since || null, revoked: options.includeRevoked === true });
   const indicators = [];
   let after = null;
   let hasMore = false;
@@ -344,6 +401,16 @@ export function readOpenCtiIndicatorCache() {
  * the Feodo/URLhaus caches live in), watermarked on the previous sync so
  * repeat runs only fetch what changed. Explicit action only — matching
  * never triggers a network sync.
+ *
+ * Pruning (RosieVilla R31): the revoked=false delta can never contain a
+ * revoked indicator, so a watermarked merge used to keep revoked/deleted
+ * IOCs matching forever. A watermarked sync now also fetches the
+ * revoked=true delta for the same window and deletes those ids, and a
+ * full sync (`fullRefresh: true`, or an explicit `since`) replaces the
+ * cache outright, which drops deleted ids too. The watermark is NOT
+ * advanced when the listing stopped at the page cap (`hasMore`): the
+ * unfetched tail must be re-fetched from the old watermark, or it is
+ * lost forever.
  */
 export async function syncOpenCtiIndicators(options = {}) {
   const cfg = resolveOpenCtiConfig(options);
@@ -351,28 +418,44 @@ export async function syncOpenCtiIndicators(options = {}) {
   const ctiDir = getVigilanteCtiDir();
   await fs.mkdir(ctiDir, { recursive: true });
 
-  const previous = options.since ? null : readOpenCtiIndicatorCache();
-  const since = options.since || previous?.syncedAt || null;
+  const fullRefresh = options.fullRefresh === true;
+  const previous = fullRefresh || options.since ? null : readOpenCtiIndicatorCache();
+  const since = fullRefresh ? null : (options.since || previous?.syncedAt || null);
   const { indicators, count, hasMore } = await listOpenCtiIndicators({ ...cfg, since });
 
   // A watermarked sync returns only changed indicators; keep the previous
   // full set and merge by id so the cache stays complete.
   let merged = indicators;
+  let pruned = 0;
+  let revokedHasMore = false;
   if (since && previous) {
     const byId = new Map(previous.indicators.map((i) => [i.id, i]));
     for (const ind of indicators) byId.set(ind.id, ind);
+    // The revoked=false delta never carries a revoked indicator, so fetch
+    // the revoked=true delta for the same window and delete those ids.
+    const revoked = await listOpenCtiIndicators({ ...cfg, since, includeRevoked: true });
+    revokedHasMore = revoked.hasMore;
+    for (const ind of revoked.indicators) {
+      if (byId.delete(ind.id)) pruned += 1;
+    }
     merged = Array.from(byId.values());
   }
 
+  // Hold the watermark when the listing (or the revoked delta) stopped at
+  // the page cap: the next sync re-fetches from the old watermark instead
+  // of silently skipping the unfetched tail.
+  const incomplete = hasMore || revokedHasMore;
+  const syncedAt = incomplete ? (previous?.syncedAt || null) : new Date().toISOString();
+
   const cache = {
-    syncedAt: new Date().toISOString(),
+    syncedAt,
     url: cfg.url,
     count: merged.length,
     indicators: merged
   };
   await fs.writeFile(getOpenCtiCachePath(), JSON.stringify(cache, null, 2), 'utf8');
-  logger.info('OPENCTI', `Synced ${count} indicator(s) from ${cfg.url} (cache now holds ${merged.length})`);
-  return { ok: true, synced: count, count: merged.length, hasMore, file: getOpenCtiCachePath(), syncedAt: cache.syncedAt, url: cfg.url };
+  logger.info('OPENCTI', `Synced ${count} indicator(s) from ${cfg.url} (cache now holds ${merged.length}, pruned ${pruned})`);
+  return { ok: true, synced: count, count: merged.length, pruned, fullRefresh, hasMore, file: getOpenCtiCachePath(), syncedAt: cache.syncedAt, url: cfg.url };
 }
 
 /**
@@ -385,6 +468,9 @@ export function matchOpenCtiIndicators(values = [], options = {}) {
   const byValue = new Map();
   for (const ind of cache.indicators) {
     if (!ind?.iocValue) continue;
+    // Belt and braces with the sync prune (R31): a revoked indicator that
+    // is still sitting in an older cache must never match.
+    if (ind.revoked === true) continue;
     const key = String(ind.iocValue).toLowerCase();
     if (!byValue.has(key)) byValue.set(key, ind);
   }
@@ -413,6 +499,55 @@ export function matchOpenCtiIndicators(values = [], options = {}) {
 // ---------------------------------------------------------------------------
 // Write-back (slice 2): explicit actions only, never inside a sync loop.
 // ---------------------------------------------------------------------------
+
+/**
+ * Validate an OpenCTI score (RosieVilla R64): a finite number in 0–100.
+ * `null`/`undefined` means "no score" and returns the caller default;
+ * anything else that is not a finite in-range number throws instead of
+ * producing invalid GraphQL (NaN/Infinity) or a nonsense stored score.
+ */
+export function validateOpenCtiScore(score, defaultScore = null) {
+  if (score === null || score === undefined) return defaultScore;
+  if (typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 100) {
+    throw new Error(`Invalid OpenCTI score '${score}': expected a finite number in 0–100`);
+  }
+  return score;
+}
+
+/**
+ * Validate a caller-supplied STIX 2.1 pattern (RosieVilla R32): only a
+ * single observation comparison is accepted — `[ipv4-addr:value = '…']`,
+ * `[ipv6-addr:value = '…']`, `[domain-name:value = '…']`,
+ * `[url:value = '…']`, or `[file:hashes.'SHA-256'|'SHA-1'|'MD5' = '…']`.
+ * Compound patterns (AND/OR, multiple objects, START/STOP), YARA patterns,
+ * and anything whose value fails the per-type checks in buildStixPattern
+ * are rejected, so a pushed bundle cannot poison the instance with an
+ * unparseable or smuggled pattern. Returns the pattern unchanged.
+ */
+export function validateStixPattern(pattern) {
+  const p = String(pattern || '').trim();
+  if (!p) throw new Error('STIX pattern is empty');
+  const single = /^\[\s*(ipv4-addr|ipv6-addr|domain-name|url):value\s*=\s*'([^']*)'\s*\]$/i.exec(p);
+  const singleFile = /^\[\s*file:hashes\.'(SHA-256|SHA-1|MD5)'\s*=\s*'([^']*)'\s*\]$/i.exec(p);
+  let type = null;
+  let value = null;
+  if (single) {
+    type = { 'ipv4-addr': 'ipv4', 'ipv6-addr': 'ipv6', 'domain-name': 'domain', url: 'url' }[single[1].toLowerCase()];
+    value = single[2];
+  } else if (singleFile) {
+    type = { 'SHA-256': 'sha256', 'SHA-1': 'sha1', MD5: 'md5' }[singleFile[1].toUpperCase()];
+    value = singleFile[2];
+  }
+  if (!type) {
+    throw new Error(
+      `Unsupported STIX pattern shape (expected a single [type:value = '...'] comparison): '${p.slice(0, 120)}'`
+    );
+  }
+  // The rebuild throws on malformed values (bad octets, bad hash length,
+  // bad domain, bad URL) — the pattern is only as trustworthy as its value.
+  buildStixPattern(value, type);
+  return p;
+}
 
 /**
  * Build a STIX 2.1 pattern from a raw value and its observable type.
@@ -476,7 +611,9 @@ function observableAddArg(type) {
  */
 export async function createOpenCtiIndicator({ value = null, type = null, pattern = null, name = null, description = null, score = null, validFrom = null, validUntil = null, ...options } = {}) {
   const cfg = resolveOpenCtiConfig(options);
-  const finalPattern = pattern || (value && type ? buildStixPattern(value, type) : null);
+  // A caller-supplied pattern is validated (R32) — a value + type is
+  // built by buildStixPattern, which validates the same way.
+  const finalPattern = pattern ? validateStixPattern(pattern) : (value && type ? buildStixPattern(value, type) : null);
   if (!finalPattern) {
     throw new Error('createOpenCtiIndicator requires a STIX pattern or a value + type');
   }
@@ -486,7 +623,7 @@ export async function createOpenCtiIndicator({ value = null, type = null, patter
     pattern: finalPattern,
     name: name || (value ? `${type || 'indicator'} ${value}` : 'Vigilante indicator'),
     description: description || null,
-    x_opencti_score: typeof score === 'number' ? score : null,
+    x_opencti_score: validateOpenCtiScore(score, null),
     valid_from: validFrom || new Date().toISOString(),
     valid_until: validUntil || null
   };
@@ -508,6 +645,9 @@ export async function createOpenCtiObservable({ value, type, score = null, descr
   const raw = String(value || '').trim();
   const t = String(type || '').toLowerCase();
   if (!raw) throw new Error('createOpenCtiObservable requires a value');
+  // Validated before it is interpolated into the mutation (R64): a NaN,
+  // Infinity, or out-of-range score used to produce invalid GraphQL.
+  const finalScore = validateOpenCtiScore(score, 50);
   const arg = observableAddArg(t);
   const typeLabel = { ipv4: 'IPv4-Addr', ipv6: 'IPv6-Addr', domain: 'Domain-Name', url: 'Url', sha256: 'StixFile', sha1: 'StixFile', md5: 'StixFile' }[t];
   let typedInput;
@@ -520,8 +660,10 @@ export async function createOpenCtiObservable({ value, type, score = null, descr
   }
   // Inline the typed input (JSON-escaped) so the request never depends on
   // the exact generated input-type name for the per-type argument.
+  // finalScore is a validated finite 0–100 number (R64), so the
+  // interpolation cannot produce invalid GraphQL.
   const mutation = `mutation {
-    stixCyberObservableAdd(type: ${JSON.stringify(typeLabel)}, ${arg}: ${JSON.stringify(typedInput)}, x_opencti_score: ${typeof score === 'number' ? score : 50}) {
+    stixCyberObservableAdd(type: ${JSON.stringify(typeLabel)}, ${arg}: ${JSON.stringify(typedInput)}, x_opencti_score: ${finalScore}) {
       id entity_type observable_value x_opencti_score
     }
   }`;
@@ -565,53 +707,109 @@ export async function createOpenCtiRelationship({ fromId, toId, relationshipType
  * IDs, and OpenCTI relationships need internal IDs, which requires a
  * separate resolution step. Per-object failures are collected, never fatal
  * to the rest of the bundle.
+ *
+ * Bounds (RosieVilla R35): the bundle is capped at
+ * OPENCTI_MAX_PUSH_OBJECTS objects and OPENCTI_MAX_PUSH_BUNDLE_BYTES of
+ * serialized JSON, requests run in bounded concurrent batches, and the
+ * whole push has an overall timeout (options.overallTimeoutMs, default
+ * OPENCTI_MAX_PUSH_TIME_MS) — a huge or stalled bundle can no longer
+ * exhaust time, memory, or upstream rate limits. Patterns are validated
+ * by createOpenCtiIndicator (R32): an invalid pattern fails that one
+ * object instead of poisoning the instance.
  */
 export async function pushStixBundleToOpenCti(bundle, options = {}) {
   const cfg = resolveOpenCtiConfig(options);
   const parsed = parseStixBundle(bundle);
+
+  const totalObjects = parsed.totalObjects || 0;
+  if (totalObjects > OPENCTI_MAX_PUSH_OBJECTS) {
+    throw new Error(`STIX bundle has ${totalObjects} objects, over the ${OPENCTI_MAX_PUSH_OBJECTS}-object push limit`);
+  }
+  let bundleBytes = 0;
+  try {
+    bundleBytes = typeof bundle === 'string' ? bundle.length : JSON.stringify(bundle).length;
+  } catch {
+    bundleBytes = Number.POSITIVE_INFINITY;
+  }
+  if (bundleBytes > OPENCTI_MAX_PUSH_BUNDLE_BYTES) {
+    throw new Error(`STIX bundle is ${bundleBytes} bytes, over the ${OPENCTI_MAX_PUSH_BUNDLE_BYTES}-byte push limit`);
+  }
+
+  const overallTimeoutMs = options.overallTimeoutMs ?? OPENCTI_MAX_PUSH_TIME_MS;
+  const deadline = Date.now() + overallTimeoutMs;
   const result = { pushed: { indicators: 0, observables: 0 }, skipped: { relationships: 0, other: 0 }, failures: [] };
 
   // parseStixBundle normalizes indicators (pattern, name, validFrom,
   // confidence) and groups the raw objects by type — there is no flat
   // `objects` array on the parsed result.
+  const tasks = [];
+  let attemptedIndicators = 0;
   for (const ind of parsed.indicators || []) {
-    try {
-      await createOpenCtiIndicator({
-        ...cfg,
-        pattern: ind.pattern,
-        name: ind.name || null,
-        score: typeof ind.confidence === 'number' ? ind.confidence : null,
-        validFrom: ind.validFrom || null
-      });
-      result.pushed.indicators += 1;
-    } catch (err) {
-      result.failures.push({ id: ind.id || null, type: 'indicator', error: err?.message || String(err) });
-    }
+    tasks.push(async () => {
+      attemptedIndicators += 1;
+      try {
+        await createOpenCtiIndicator({
+          ...cfg,
+          pattern: ind.pattern,
+          name: ind.name || null,
+          score: typeof ind.confidence === 'number' ? ind.confidence : null,
+          validFrom: ind.validFrom || null
+        });
+        result.pushed.indicators += 1;
+      } catch (err) {
+        result.failures.push({ id: ind.id || null, type: 'indicator', error: err?.message || String(err) });
+      }
+    });
   }
 
   const observableTypes = { 'ipv4-addr': 'ipv4', 'ipv6-addr': 'ipv6', 'domain-name': 'domain', url: 'url', file: 'file' };
   let observableCount = 0;
   for (const [stixType, kind] of Object.entries(observableTypes)) {
     for (const obj of parsed.objectsByType?.[stixType] || []) {
-      try {
-        if (kind === 'file') {
-          const hashes = obj.hashes || {};
-          const algo = ['SHA-256', 'SHA-1', 'MD5'].find((a) => hashes[a]);
-          if (!algo) { result.skipped.other += 1; continue; }
-          await createOpenCtiObservable({ ...cfg, value: hashes[algo], type: algo.toLowerCase(), score: 50, description: obj.name || null });
-        } else {
-          await createOpenCtiObservable({ ...cfg, value: obj.value, type: kind, score: 50, description: obj.name || null });
+      tasks.push(async () => {
+        try {
+          if (kind === 'file') {
+            const hashes = obj.hashes || {};
+            const algo = ['SHA-256', 'SHA-1', 'MD5'].find((a) => hashes[a]);
+            if (!algo) return; // counted as skipped.other by the arithmetic below
+            await createOpenCtiObservable({ ...cfg, value: hashes[algo], type: algo.toLowerCase(), score: 50, description: obj.name || null });
+          } else {
+            await createOpenCtiObservable({ ...cfg, value: obj.value, type: kind, score: 50, description: obj.name || null });
+          }
+          result.pushed.observables += 1;
+          observableCount += 1;
+        } catch (err) {
+          result.failures.push({ id: obj.id || null, type: stixType, error: err?.message || String(err) });
         }
-        result.pushed.observables += 1;
-        observableCount += 1;
-      } catch (err) {
-        result.failures.push({ id: obj.id || null, type: stixType, error: err?.message || String(err) });
-      }
+      });
     }
   }
 
+  // Bounded concurrent batches (OPENCTI_PUSH_CONCURRENCY at a time); the
+  // overall deadline is checked before each batch, and unattempted objects
+  // fall into skipped.other via the arithmetic below.
+  let timedOut = false;
+  for (let i = 0; i < tasks.length; i += OPENCTI_PUSH_CONCURRENCY) {
+    if (Date.now() > deadline) {
+      timedOut = true;
+      break;
+    }
+    await Promise.allSettled(tasks.slice(i, i + OPENCTI_PUSH_CONCURRENCY).map((t) => t()));
+  }
+  if (timedOut) {
+    result.failures.push({
+      id: null,
+      type: 'bundle',
+      error: `OpenCTI push exceeded the overall timeout (${overallTimeoutMs}ms); unattempted objects were not pushed`
+    });
+  }
+
   result.skipped.relationships = (parsed.relationships || []).length;
-  const handled = (parsed.indicators?.length || 0) + observableCount + result.skipped.relationships;
+  // Counted by ATTEMPTED indicators, not parsed ones: an indicator the
+  // overall timeout stopped us reaching was never handled, so it belongs
+  // in skipped.other. (In a full run attempted == parsed, so the
+  // arithmetic is unchanged there.)
+  const handled = attemptedIndicators + observableCount + result.skipped.relationships;
   result.skipped.other = Math.max(0, (parsed.totalObjects || 0) - handled);
   result.ok = result.failures.length === 0;
   return result;

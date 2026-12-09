@@ -176,9 +176,11 @@ async function runTests() {
   console.log(`✔ Test 10 passed: list_threat_playbooks returned ${parsedPlaybooks.playbooks.length} modular attack scenarios.`);
 
   // Test 11: Call new threat scanner tools via MCP
+  // run_nuclei_scan is destructive-gated (R02): active scanning requires
+  // an explicit confirm.
   const nucleiToolRes = await client.callTool({
     name: 'run_nuclei_scan',
-    arguments: { target: '127.0.0.1', profile: 'cves' }
+    arguments: { target: '127.0.0.1', profile: 'cves', confirm: true }
   });
   const parsedNuclei = JSON.parse(nucleiToolRes.content[0].text);
   if (parsedNuclei.status !== 'success' || !parsedNuclei.id) {
@@ -208,9 +210,11 @@ async function runTests() {
   console.log('✔ Test 13 passed: generate_mitre_report returned MITRE ATT&CK matrix via MCP.');
 
   // Test 14: Call spawn_ctf_sandbox via MCP
+  // spawn_ctf_sandbox is destructive-gated (R02): provisioning a sandbox
+  // requires an explicit confirm.
   const spawnRes = await client.callTool({
     name: 'spawn_ctf_sandbox',
-    arguments: { challengeId: 'web-flag-leak', teamId: 'mcp-test-team', mock: true }
+    arguments: { challengeId: 'web-flag-leak', teamId: 'mcp-test-team', mock: true, confirm: true }
   });
   const parsedSpawn = JSON.parse(spawnRes.content[0].text);
   if (!parsedSpawn.id || !parsedSpawn.connectionUrl) {
@@ -269,7 +273,7 @@ async function runTests() {
     try {
       await client.callTool({
         name: 'spawn_ctf_sandbox',
-        arguments: { challengeId: 'web-auth-bypass', teamId: `mcp-default-team-${process.pid}` }
+        arguments: { challengeId: 'web-auth-bypass', teamId: `mcp-default-team-${process.pid}`, confirm: true }
       });
     } catch {
       // Expected: the stub kubectl exits 1, so the real-mode apply fails
@@ -284,6 +288,176 @@ async function runTests() {
     }
     console.log('✔ Test 18 passed: spawn_ctf_sandbox defaults to real mode (mock is opt-in).');
   }
+
+  // Test 19 (R02): a destructive tool called WITHOUT confirm is rejected
+  // before its handler runs — no engine call happens, so this is safe to
+  // assert against isolate_workload (SOAR containment).
+  const noConfirmRes = await client.callTool({
+    name: 'isolate_workload',
+    arguments: { podName: 'never-should-isolate', namespace: 'default' }
+  });
+  if (!noConfirmRes.isError) {
+    throw new Error('isolate_workload without confirm must be rejected with isError');
+  }
+  const noConfirmText = noConfirmRes.content[0]?.text || '';
+  if (!noConfirmText.includes('isolate_workload') || !noConfirmText.includes('confirm: true')) {
+    throw new Error(`Confirmation rejection must name the tool and the confirm requirement, got: ${noConfirmText}`);
+  }
+  console.log('✔ Test 19 passed: destructive tool without confirm is rejected with a named error.');
+
+  // Test 20 (R02): the ListTools response marks every destructive tool
+  // with a `confirm` boolean argument and a description note.
+  const destructiveTools = [
+    'uninstall_module', 'reset_module', 'spin_up_challenge',
+    'spawn_ctf_sandbox', 'delete_ctf_challenge', 'bridge_redairange_to_ctf',
+    'isolate_workload', 'release_isolation', 'investigate_incident',
+    'deploy_canary_asset', 'deploy_ransomware_canaries',
+    'start_canary_webhook_listener', 'deploy_honeynet_mesh',
+    'plant_deception_breadcrumbs', 'capture_container_snapshot',
+    'run_nmap_scan', 'run_oob_scan', 'run_recon_scan', 'run_nuclei_scan',
+    'run_trivy_audit', 'run_kube_audit', 'run_netexec_audit', 'run_zap_scan',
+    'run_openvas_scan', 'run_triage_capture',
+    'run_threat_simulation', 'run_dynamic_adversary_simulation', 'replay_pcap',
+    'broadcast_mesh_threat', 'opencti_create_indicator', 'opencti_push_stix',
+    'ingest_bloodhound_data'
+  ];
+  const toolsByName = new Map(tools.map(t => [t.name, t]));
+  for (const toolName of destructiveTools) {
+    const tool = toolsByName.get(toolName);
+    if (!tool) throw new Error(`Destructive tool missing from listing: ${toolName}`);
+    if (tool.inputSchema?.properties?.confirm?.type !== 'boolean') {
+      throw new Error(`Destructive tool ${toolName} must declare a boolean confirm argument`);
+    }
+    if (!tool.description.includes('confirm: true')) {
+      throw new Error(`Destructive tool ${toolName} must note the confirm requirement in its description`);
+    }
+  }
+  // And a read-only tool must NOT carry the gate.
+  if (toolsByName.get('list_hosts')?.inputSchema?.properties?.confirm) {
+    throw new Error('Read-only tool list_hosts must not declare a confirm argument');
+  }
+  console.log(`✔ Test 20 passed: all ${destructiveTools.length} destructive tools declare confirm in the listing.`);
+
+  // Test 21 (R10): query_security_datalake rejects non-SELECT SQL, and
+  // accepts a plain SELECT (empty lake returns zero rows, not an error).
+  try {
+    await client.callTool({
+      name: 'query_security_datalake',
+      arguments: { sql: 'DROP TABLE security_events' }
+    });
+    throw new Error('query_security_datalake must reject DROP TABLE');
+  } catch (err) {
+    if (!/only a single SELECT/i.test(err.message)) throw err;
+  }
+  try {
+    await client.callTool({
+      name: 'query_security_datalake',
+      arguments: { sql: "SELECT * FROM security_events WHERE indicator = 'x'; DELETE FROM security_events" }
+    });
+    throw new Error('query_security_datalake must reject multi-statement SQL');
+  } catch (err) {
+    if (!/multiple statements|only a single SELECT/i.test(err.message)) throw err;
+  }
+  const selectRes = await client.callTool({
+    name: 'query_security_datalake',
+    arguments: { sql: 'SELECT count(*) as total FROM security_events' }
+  });
+  const parsedSelect = JSON.parse(selectRes.content[0].text);
+  if (!Array.isArray(parsedSelect.rows)) {
+    throw new Error('query_security_datalake did not return rows for a valid SELECT');
+  }
+  console.log('✔ Test 21 passed: query_security_datalake rejects DROP/multi-statement SQL and runs plain SELECTs.');
+
+  // Test 22 (R17): run_nmap_scan rejects disallowed custom args, and
+  // accepts allowlisted ones. The rejected call must fail on the
+  // allowlist (not the confirm gate — confirm is supplied). The accepted
+  // call passes the gate and the allowlist: nmap may or may not be
+  // installed here, so any failure after that point must not be about
+  // custom args or confirmation.
+  try {
+    await client.callTool({
+      name: 'run_nmap_scan',
+      arguments: { target: '127.0.0.1', profile: 'custom', customArgs: '--script vuln', confirm: true }
+    });
+    throw new Error('run_nmap_scan must reject --script in customArgs');
+  } catch (err) {
+    if (!/Custom args rejected/i.test(err.message)) throw err;
+  }
+  try {
+    await client.callTool({
+      name: 'run_nmap_scan',
+      arguments: { target: '127.0.0.1', profile: 'custom', customArgs: '-T4 --top-ports 10', confirm: true }
+    });
+  } catch (err) {
+    if (/Custom args rejected|confirm/i.test(err.message)) throw err;
+    // nmap missing (or another engine failure) is fine here: the point
+    // is the call got past the dispatcher gates to the engine.
+  }
+  try {
+    await client.callTool({
+      name: 'run_oob_scan',
+      arguments: { target: '127.0.0.1', profile: 'custom', customArgs: '-o /tmp/evil.out', confirm: true }
+    });
+    throw new Error('run_oob_scan must reject -o in customArgs');
+  } catch (err) {
+    if (!/Custom args rejected/i.test(err.message)) throw err;
+  }
+  console.log('✔ Test 22 passed: scanner customArgs are normalized and allowlisted in the dispatcher.');
+
+  // Test 23 (R11): a hostile SIGMA condition is rejected before any SQL
+  // runs, and a valid rule still transpiles and hunts.
+  try {
+    await client.callTool({
+      name: 'run_sigma_threat_hunt',
+      arguments: {
+        rule: JSON.stringify({
+          title: 'Hostile',
+          detection: {
+            selection: { 'destination.port': 445 },
+            condition: 'selection; DROP TABLE security_events'
+          }
+        })
+      }
+    });
+    throw new Error('run_sigma_threat_hunt must reject a hostile condition');
+  } catch (err) {
+    if (!/Invalid SIGMA condition/i.test(err.message)) throw err;
+  }
+  const sigmaRes = await client.callTool({
+    name: 'transpile_sigma_to_sql',
+    arguments: {
+      rule: JSON.stringify({
+        title: 'SMB lateral',
+        level: 'high',
+        tags: ['attack.t1021.002'],
+        detection: {
+          selection: { 'destination.port': 445, severity: 'HIGH' },
+          condition: 'selection'
+        }
+      })
+    }
+  });
+  const parsedSigma = JSON.parse(sigmaRes.content[0].text);
+  if (!parsedSigma.sql.includes('dest_port = 445')) {
+    throw new Error(`transpile_sigma_to_sql did not transpile the valid rule: ${parsedSigma.sql}`);
+  }
+  console.log('✔ Test 23 passed: hostile SIGMA conditions are rejected; valid rules still transpile.');
+
+  // Test 24 (R16): broadcast_mesh_threat reports honestly — local-only,
+  // nothing sent. The call itself is destructive-gated, so confirm is
+  // required to reach the handler at all.
+  const meshRes = await client.callTool({
+    name: 'broadcast_mesh_threat',
+    arguments: { indicator: '198.51.100.99', type: 'IP', severity: 'CRITICAL', reason: 'MCP test', peers: ['peer-a'], confirm: true }
+  });
+  const parsedMesh = JSON.parse(meshRes.content[0].text);
+  if (parsedMesh.broadcast.delivery !== 'local-only' || parsedMesh.broadcast.sentTo !== 0) {
+    throw new Error(`broadcast_mesh_threat must report local-only delivery, got: ${JSON.stringify(parsedMesh.broadcast)}`);
+  }
+  if (parsedMesh.broadcast.delivered[0]?.status !== 'NOT_SENT') {
+    throw new Error('broadcast_mesh_threat must report NOT_SENT per peer');
+  }
+  console.log('✔ Test 24 passed: broadcast_mesh_threat reports local-only delivery honestly.');
 
   await client.close();
   console.log('🎉 All Model Context Protocol (MCP) Server tests passed successfully!');

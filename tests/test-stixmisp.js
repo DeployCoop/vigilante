@@ -5,7 +5,11 @@ import {
   convertMispToStix,
   convertStixToMisp,
   mergeThreatFeeds,
-  filterIndicators
+  filterIndicators,
+  extractIocFromPattern,
+  escapeStixPatternValue,
+  unescapeStixPatternValue,
+  validateYaraRule
 } from '../src/engine/stixmisp.js';
 
 async function runTests() {
@@ -129,6 +133,49 @@ async function runTests() {
   assert.strictEqual(filtered.length, 1);
   assert.strictEqual(filtered[0].iocValue, '198.51.100.55');
   console.log('✔ Test 6 passed: filterIndicators queried indicators by IOC type and confidence.');
+
+  // Test 7: R33 — STIX pattern values are escaped on interpolation and
+  // unescaped on extraction, so a quote or backslash in a value cannot
+  // break out of the literal; YARA rules are validated before embedding.
+  assert.strictEqual(escapeStixPatternValue("o'brien"), "o\\'brien");
+  assert.strictEqual(escapeStixPatternValue('C:\\evil'), 'C:\\\\evil');
+  assert.strictEqual(unescapeStixPatternValue("o\\'brien"), "o'brien");
+  assert.strictEqual(unescapeStixPatternValue('C:\\\\evil'), 'C:\\evil');
+
+  const trickyMisp = {
+    Event: {
+      uuid: '64f7c1d3-3561-4822-b5e8-112233445566',
+      info: 'Escaping test',
+      timestamp: '1700000000',
+      Attribute: [
+        { type: 'domain', value: "o'brien.example.com", to_ids: true },
+        { type: 'url', value: 'https://example.com/a\\b?x=1', to_ids: true },
+        { type: 'ip-dst', value: '', to_ids: true },
+        { type: 'yara', value: 'rule TestRule { strings: $a = "evil" condition: $a }', to_ids: true }
+      ]
+    }
+  };
+  const trickyStix = convertMispToStix(trickyMisp);
+  // 1 report + domain + url + yara = 4 objects; the empty ip-dst is skipped.
+  assert.strictEqual(trickyStix.objects.length, 4, 'Empty attribute values must not produce indicators');
+  const domainObj = trickyStix.objects.find(o => o.pattern && o.pattern.includes('o\\\'brien'));
+  assert.ok(domainObj, 'Domain pattern must carry the escaped quote');
+  assert.strictEqual(extractIocFromPattern(domainObj.pattern).value, "o'brien.example.com", 'Extraction must unescape back to the original value');
+  const urlObj = trickyStix.objects.find(o => o.pattern && o.pattern.includes('example.com/a'));
+  assert.ok(urlObj, 'URL pattern must exist');
+  assert.strictEqual(extractIocFromPattern(urlObj.pattern).value, 'https://example.com/a\\b?x=1', 'Backslash must round-trip through escape/extract');
+  const yaraObj = trickyStix.objects.find(o => o.pattern_type === 'yara');
+  assert.ok(yaraObj, 'Valid YARA rule must be embedded as a yara pattern');
+  assert.strictEqual(yaraObj.pattern, 'rule TestRule { strings: $a = "evil" condition: $a }');
+
+  // Malformed YARA is refused, not embedded.
+  assert.throws(() => validateYaraRule('not a rule'), /Invalid YARA rule/);
+  assert.throws(() => validateYaraRule('rule Broken { strings: $a = "x" '), /unbalanced/);
+  assert.throws(
+    () => convertMispToStix({ Event: { uuid: 'x', info: 't', Attribute: [{ type: 'yara', value: 'rule { }' }] } }),
+    /Invalid YARA rule/
+  );
+  console.log('✔ Test 7 passed: STIX values with quotes/backslashes escape on interpolation and round-trip on extraction; empty values skipped; malformed YARA refused.');
 
   console.log('🎉 All Standardized STIX 2.1 / TAXII & MISP tests passed successfully!');
 }

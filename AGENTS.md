@@ -144,11 +144,15 @@ Registered in `modules/registry.js` and inheriting from `BaseModule` (`modules/b
 - Many security engines (`kubeaudit.js`, `nuclei.js`, `zap.js`, `openvas.js`, `trivy.js`) can operate in air-gapped or workstation environments where the underlying scanner binary is not installed.
 - Whenever an engine falls back to emulated/synthetic output, both the returned object and any persisted JSON artifact on disk **MUST** include `synthetic: true` and `runner: 'none'`. Compliance fallbacks must report check status as `'UNKNOWN'` (never fabricate `'PASS'` totals).
 
-### Rule 5: Web Portal API Route Authorization
-- Every page and API route in `apps/web` is guarded by `apps/web/src/middleware.ts` and `apps/web/src/lib/authz-server.ts`.
+### Rule 5: Web Portal Authorization (API Routes + Pages)
+- Enforcement model, as implemented (not aspirational):
+  - `apps/web/src/middleware.ts` is a CSRF/origin gate plus an optional `VIGILANTE_API_TOKEN` gate on **mutating `/api/*` requests only**. It registers no route/permission map and cannot validate sessions (Edge Runtime: no access to the authz store on disk). It also redirects unauthenticated browsers (no session cookie, no token) from pages other than `/` to `/`, where the sign-in/bootstrap prompt lives — a presence check only, not session validation.
+  - The authoritative check is per-route: every `/api/*` route must call `authorizeRequest(req, '<permission>', target?)` (or `requirePermission`) at the top of its handler, with the resource as `target` when the permission can be scope-limited (see `decide()` in `engine/authz.js` — scoped grants govern, role defaults do not rescue out-of-scope resources).
+  - There is no `apps/web/src/lib/authz-server.ts` — the server authz module is `apps/web/src/lib/authz.ts`.
+  - Pages are client-rendered shells: they hold no sensitive data themselves (all data arrives via authorized `/api/*` calls), and the sign-in prompt is a client-side overlay (`lib/ability.tsx`) — dismissing it does not grant access, because the API calls still return 401/403.
 - When adding a new `/api/*` route in `apps/web`, always:
-  1. Enforce `requirePermission(req, '<resource>:<action>', scope)` inside the route handler.
-  2. Register the route prefix and required permission in `apps/web/src/middleware.ts`.
+  1. Enforce `authorizeRequest(req, '<resource>:<action>', scope)` (or `requirePermission`) inside the route handler.
+  2. Pass the resource (e.g. `{ moduleId, namespace }`) as the scope target when the permission can be scope-limited.
 
 ### Rule 6: MDX Safety in `apps/githubio`
 - `apps/githubio` compiles `.mdx` files using `@next/mdx` and Turbopack without a LaTeX math plugin.

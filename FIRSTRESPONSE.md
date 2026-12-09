@@ -168,7 +168,15 @@ Vigilante executes non-destructive parallel forensic probes and records structur
 | `http_headers.txt` | Raw HTTP response headers & server tokens | Identifies attacker webshell headers, altered server versions, or injected reverse proxy banners. |
 | `triage_summary.json` | Master index with timestamps & SHA-256 hashes | Establishes the authoritative chain-of-custody timeline. |
 
-Every artifact is automatically signed with your responder GPG key:
+Every artifact is automatically signed with your responder GPG key — when a GPG keyId is configured in config.yaml (see §1.2). Without a configured key, artifacts are stored **unsigned**: treat an unsigned artifact as untrusted until it is verified. Verify a signature before trusting the artifact:
+
+```bash
+gpg --verify <artifact>.asc <artifact>
+# e.g. gpg --verify triage_summary.json.asc triage_summary.json
+```
+
+Signed artifacts carry a `.asc` sibling next to the original:
+
 ```
 $XDG_CONFIG_HOME/vigilante/evidence/10.0.1.0_24/10.0.1.15/
 ├── triage_summary.json        ├── triage_summary.json.asc  (🔏 Signed)
@@ -296,7 +304,7 @@ Select containment actions by evaluating:
 ### 3.2 Containment Execution Procedures
 - [ ] **1. Cryptographic Identity Revocation**:
   - Immediately revoke all compromised SSH public keys, API bearer tokens, AWS/GCP IAM credentials, and Kubernetes ServiceAccount secrets.
-  - Regenerate local TLS certificates and root CAs using `vigilante up --domain <domain>`.
+  - Regenerate local TLS certificates and root CAs: `vigilante up` **reuses** the existing certificates — it does not regenerate them. To actually regenerate, delete the existing certificate files under `$XDG_CONFIG_HOME/.vigilante/instances/<instance>/certs/` and re-run `vigilante up --domain <domain>`.
 - [ ] **2. Kubernetes NetworkPolicy Lockdown**:
   - Apply default-deny ingress/egress `NetworkPolicy` objects to isolate compromised pods:
     ```yaml

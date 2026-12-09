@@ -9,7 +9,11 @@ postgres:
     tag: "16-alpine"
   database: bloodhound
   username: bloodhound
-  password: "BloodHoundPostgresSecret123!"
+  # No default: the install generates a random password, stores it 0600
+  # under <configDir>/bloodhound/postgres-password, and passes it via a
+  # generated override values file that wins over this file. To rotate,
+  # delete the stored file and reinstall.
+  password: ""
   resources:
     requests:
       cpu: 100m
@@ -22,11 +26,19 @@ neo4j:
   image:
     repository: neo4j
     tag: "4.4.35"
-  password: "BloodHoundAdminSecret123!"
+  # No default: the install generates a random password, stores it 0600
+  # under <configDir>/bloodhound/neo4j-password, and passes it via a
+  # generated override values file that wins over this file. To rotate,
+  # delete the stored file and reinstall.
+  password: ""
 
 admin:
   principalName: admin
-  password: "BloodHoundAdminSecret123!"
+  # No default: the install generates a random password, stores it 0600
+  # under <configDir>/bloodhound/admin-password, and passes it via a
+  # generated override values file that wins over this file. To rotate,
+  # delete the stored file and reinstall.
+  password: ""
 
 service:
   type: ClusterIP

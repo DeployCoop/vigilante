@@ -50,6 +50,16 @@ spec:
               value: {{ include "opencti.fullname" . }}-redis
             - name: REDIS__PORT
               value: "6379"
+            - name: REDIS__PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencti-credentials
+                  key: REDIS_PASSWORD
+            # Trust the internal CA (templates/tls-secret.yaml) for the
+            # TLS backends below — Node's https stack reads this for both
+            # the MinIO S3 client and the RabbitMQ management client.
+            - name: NODE_EXTRA_CA_CERTS
+              value: /etc/opencti/tls/ca.crt
             - name: ELASTICSEARCH__ENGINE_CLIENT
               value: {{ .Values.opensearch.engineClient | quote }}
             - name: ELASTICSEARCH__URL
@@ -59,7 +69,7 @@ spec:
             - name: MINIO__PORT
               value: "9000"
             - name: MINIO__USE_SSL
-              value: "false"
+              value: "true"
             - name: MINIO__ACCESS_KEY
               value: {{ .Values.minio.rootUser | quote }}
             - name: MINIO__SECRET_KEY
@@ -74,7 +84,7 @@ spec:
             - name: RABBITMQ__PORT_MANAGEMENT
               value: "15672"
             - name: RABBITMQ__MANAGEMENT_SSL
-              value: "false"
+              value: "true"
             - name: RABBITMQ__USERNAME
               value: {{ .Values.rabbitmq.user | quote }}
             - name: RABBITMQ__PASSWORD
@@ -98,3 +108,14 @@ spec:
             periodSeconds: 10
           resources:
             {{- toYaml .Values.platform.resources | nindent 12 }}
+          volumeMounts:
+            - name: internal-tls-ca
+              mountPath: /etc/opencti/tls
+              readOnly: true
+      volumes:
+        - name: internal-tls-ca
+          secret:
+            secretName: opencti-internal-tls
+            items:
+              - key: ca.crt
+                path: ca.crt

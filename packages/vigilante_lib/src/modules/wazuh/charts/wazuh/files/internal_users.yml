@@ -1,7 +1,11 @@
 ---
-# Upstream Wazuh single-node demo users (wazuh-docker v4.14.7).
-# admin / SecretPassword
-# kibanaserver / kibanaserver
+# Wazuh single-node users (wazuh-docker v4.14.7).
+# The bcrypt hashes below are the UPSTREAM DEMO hashes. They are inert
+# unless the matching passwords are set — and no passwords ship in this
+# repo anymore. When you set credentials.indexerPassword /
+# dashboardPassword, regenerate these hashes to match (see README) and
+# replace the entries below; until then an install with empty passwords
+# fails loudly via the templates' `required` checks.
 _meta:
   type: "internalusers"
   config_version: 2

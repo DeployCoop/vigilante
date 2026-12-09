@@ -3,7 +3,7 @@ import { RedAiRangeModule } from 'vigilante_lib/modules/redairange/index.js';
 import { listBridgedAiChallenges, REDAIRANGE_SCENARIOS } from 'vigilante_lib/engine/redairange.js';
 import { loadConfig } from 'vigilante_lib/engine/config.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -32,6 +32,6 @@ export async function GET(req: Request) {
       bridgedCount: bridged.length
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

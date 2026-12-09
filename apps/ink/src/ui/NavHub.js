@@ -263,6 +263,12 @@ export const NavHub = memo(function NavHub({
 }) {
   const theme = useTheme();
   const [cursor, setCursor] = useState(0);
+  // Arm-then-confirm for the destructive teardown hotkey (R27): the first
+  // 'd' arms the DOWN action and shows a warning; only a second 'd'
+  // dispatches it. Any other key disarms. Enter on the cursor-selected
+  // down item still dispatches immediately (explicit selection), and
+  // App.js shows its own confirm dialog before anything is destroyed.
+  const [armedAction, setArmedAction] = useState(null);
 
   // Group items by section
   const sections = Array.from(new Set(HUB_ITEMS.map(i => i.section)));
@@ -270,10 +276,12 @@ export const NavHub = memo(function NavHub({
   useInput((input, key) => {
     // Navigation
     if (key.upArrow || input === 'k') {
+      setArmedAction(null);
       setCursor(c => (c > 0 ? c - 1 : HUB_ITEMS.length - 1));
       return;
     }
     if (key.downArrow || input === 'j') {
+      setArmedAction(null);
       setCursor(c => (c < HUB_ITEMS.length - 1 ? c + 1 : 0));
       return;
     }
@@ -289,6 +297,7 @@ export const NavHub = memo(function NavHub({
 
     // Close hub menu
     if (key.escape || key.tab || input === 'q' || input === 'Q') {
+      setArmedAction(null);
       if (onClose) {
         onClose();
       }
@@ -302,7 +311,19 @@ export const NavHub = memo(function NavHub({
     );
 
     if (matchedItem && onSelect) {
+      // Destructive action: arm first, dispatch only on the second press.
+      if (matchedItem.action === 'DOWN') {
+        if (armedAction !== 'DOWN') {
+          setArmedAction('DOWN');
+          return;
+        }
+        setArmedAction(null);
+      } else {
+        setArmedAction(null);
+      }
       onSelect(matchedItem.action);
+    } else {
+      setArmedAction(null);
     }
   });
 
@@ -345,7 +366,14 @@ export const NavHub = memo(function NavHub({
         Text,
         { color: theme.muted || 'gray' },
         `Central navigation menu: Select any destination with ↑/↓ or press direct hotkeys.`
-      )
+      ),
+      armedAction === 'DOWN'
+        ? React.createElement(
+            Text,
+            { color: 'red', bold: true },
+            '⚠ Teardown armed — press [d] again to confirm cluster destruction, or any other key to cancel.'
+          )
+        : null
     ),
 
     // Hub Sections Grid

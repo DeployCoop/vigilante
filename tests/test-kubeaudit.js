@@ -1,4 +1,5 @@
 import assert from 'node:assert';
+import fs from 'node:fs/promises';
 import {
   KUBEAUDIT_PROFILES,
   checkKubeAuditToolsInstalled,
@@ -7,6 +8,7 @@ import {
   runKubeAudit,
   listSavedKubeAudits
 } from '../src/engine/kubeaudit.js';
+import { getHostEvidenceDir } from '../src/engine/config.js';
 
 async function runTests() {
   console.log('🧪 Testing KubeAudit Engine (Kube-Bench & Kube-Hunter)...');
@@ -87,7 +89,16 @@ async function runTests() {
   assert(saved.length >= 1);
   console.log('✔ Test 5 passed: runKubeAudit ran audit, generated evidence, and listed saved records.');
 
-  console.log('🎉 ALL 5 KUBEAUDIT TESTS PASSED SUCCESSFULLY!\n');
+  // Test 6: R51 — the evidence file lands via the positional
+  // saveEvidenceFile(networkCidr, hostIp, fileName, content) signature.
+  const evidenceDir = getHostEvidenceDir('scans', 'cluster');
+  const evidenceFiles = await fs.readdir(evidenceDir);
+  assert(evidenceFiles.includes(`${audit.id}.json`), `Evidence file ${audit.id}.json must exist in ${evidenceDir}`);
+  const evidenceRecord = JSON.parse(await fs.readFile(`${evidenceDir}/${audit.id}.json`, 'utf8'));
+  assert.strictEqual(evidenceRecord.id, audit.id);
+  console.log('✔ Test 6 passed: runKubeAudit evidence saved at evidence/scans/cluster/<auditId>.json.');
+
+  console.log('🎉 ALL 6 KUBEAUDIT TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

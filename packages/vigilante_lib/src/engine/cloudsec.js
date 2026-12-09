@@ -89,6 +89,60 @@ export function auditWorkloadIdentity(workloads = []) {
 }
 
 /**
+ * Encryption algorithms / key references that count as an explicit
+ * encryption signal. Anything else — an empty object, 'none',
+ * 'disabled', or an unrecognized string — is the absence of
+ * encryption, not encryption.
+ */
+const KNOWN_SSE_ALGORITHMS = new Set([
+  'aes256',
+  'aes-256',
+  'aes-256-gcm',
+  'aws:kms',
+  'sse-s3',
+  'sse-kms',
+  'sse-c',
+  'kms',
+  'customer-managed',
+  'google-managed',
+  'microsoft.keyvault'
+]);
+
+const KMS_KEY_FIELDS = [
+  'kmsKeyId',
+  'kmsMasterKeyID',
+  'kmsKeyArn',
+  'defaultKmsKeyName',
+  'keyVaultUri',
+  'keyId'
+];
+
+/**
+ * Does this value positively assert server-side encryption?
+ * `true` and a recognized algorithm/KMS reference count; `false`,
+ * `null`, `''`, `{}`, `'none'`, `'disabled'` and anything unrecognized
+ * do not.
+ * @param {*} enc The encryption / sse value from a bucket config
+ * @returns {boolean}
+ */
+export function encryptionSignalPresent(enc) {
+  if (enc === true) return true;
+  if (typeof enc === 'string') {
+    return KNOWN_SSE_ALGORITHMS.has(enc.trim().toLowerCase());
+  }
+  if (enc !== null && typeof enc === 'object') {
+    if (enc.enabled === true) return true;
+    const algo = typeof enc.sseAlgorithm === 'string' ? enc.sseAlgorithm.trim().toLowerCase() : '';
+    if (algo && KNOWN_SSE_ALGORITHMS.has(algo)) return true;
+    for (const key of KMS_KEY_FIELDS) {
+      if (typeof enc[key] === 'string' && enc[key].length > 0) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
  * Audit Cloud Storage configurations for public exposure and encryption gaps
  * @param {Array<Object>} storageConfigs List of bucket configurations (AWS S3, GCP GCS, Azure Blob)
  * @returns {Array<Object>} Storage security findings
@@ -132,13 +186,14 @@ export function auditCloudStorageExposure(storageConfigs = []) {
       });
     }
 
-    // Check 2: Missing Server-Side Encryption. An encryption object
-    // with enabled: false is DISABLED encryption, not encryption.
-    const enc = b.encryption;
-    const encOn = enc === true
-      || (typeof enc === 'string' && enc.length > 0)
-      || (enc !== null && typeof enc === 'object' && enc.enabled !== false);
-    const isEncrypted = b.encryptionEnabled === true || Boolean(b.sse) || encOn;
+    // Check 2: Missing Server-Side Encryption. Only an explicit,
+    // recognized encryption signal counts as encrypted. An empty or
+    // unknown config — {} , 'none', 'disabled', or any unrecognized
+    // string — is NOT encryption: treating it as encrypted cleared
+    // buckets that have no encryption at all (fail-open in reverse).
+    const isEncrypted = b.encryptionEnabled === true
+      || encryptionSignalPresent(b.encryption)
+      || encryptionSignalPresent(b.sse);
     if (!isEncrypted) {
       findings.push({
         provider,

@@ -1,0 +1,12 @@
+hostname,ip,os,owner,role
+agent-meetbot,10.20.30.14,ubuntu-24.04,dana.ruiz,meeting scheduler
+agent-sweepbot,10.20.30.15,ubuntu-24.04,priya.shah,log sweeper
+agent-patchbot,10.20.30.12,ubuntu-24.04,dana.ruiz,patch assistant
+agent-reportbot,10.20.30.13,ubuntu-24.04,priya.shah,weekly reports
+gateway-01,10.20.40.10,ubuntu-24.04,soc-team,agent gateway
+mcp-hub-01,10.20.40.11,ubuntu-24.04,soc-team,mcp tool hub
+reports-01,10.20.40.20,ubuntu-24.04,soc-team,report store
+logstore-01,10.20.40.30,ubuntu-24.04,soc-team,log store
+dns-01,10.20.0.53,ubuntu-24.04,soc-team,dns resolver
+lt-dana,10.20.20.21,macos-15,dana.ruiz,analyst laptop
+lt-priya,10.20.20.22,macos-15,priya.shah,analyst laptop

@@ -6,7 +6,7 @@ import {
   generateFlowLadder
 } from 'vigilante_lib/engine/forensics.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -41,7 +41,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: errorMessage(err),
+        error: publicErrorMessage(err),
         files: []
       },
       { status: 500 }
@@ -71,7 +71,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: errorMessage(err)
+        error: publicErrorMessage(err)
       },
       { status: 500 }
     );

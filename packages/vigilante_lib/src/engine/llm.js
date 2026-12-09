@@ -21,6 +21,64 @@ export const DEFAULT_CHAT_TIMEOUT_MS = 120000;
 // forever grows fullContent without bound; abort past this many chars.
 export const MAX_STREAM_CONTENT_CHARS = 2000000;
 
+// R34: provider response bodies were read unbounded — response.json()
+// and response.text() buffer the entire body — so a compromised or
+// misbehaving provider endpoint could OOM the process with a
+// multi-gigabyte body. Every provider read below goes through the
+// capped reader: bytes are counted as they arrive and the stream is
+// cancelled past MAX_LLM_RESPONSE_BYTES. 10 MiB is generous for any
+// legitimate chat completion or model list; the streaming chat path
+// is already capped separately by MAX_STREAM_CONTENT_CHARS.
+export const MAX_LLM_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Read a fetch Response body as text, cancelling the stream past the cap.
+ * Test doubles (and some fetch shims) expose json()/text() without a
+ * body stream; those fall back to the plain read — the cap defends
+ * against real network bodies, not mocks.
+ * @param {Response} response
+ * @param {Object} [options]
+ * @param {number} [options.maxBytes]
+ * @param {string} [options.what]
+ * @returns {Promise<string>}
+ */
+export async function readCappedText(response, { maxBytes = MAX_LLM_RESPONSE_BYTES, what = 'response body' } = {}) {
+  if (!response.body) {
+    return response.text();
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf8');
+  let bytes = 0;
+  let text = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        try { await reader.cancel(); } catch { /* best effort */ }
+        throw new Error(`LLM ${what} exceeded the ${maxBytes}-byte cap; aborting a runaway provider response.`);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } finally {
+    try { reader.releaseLock(); } catch { /* best effort */ }
+  }
+  return text;
+}
+
+/**
+ * Read a fetch Response body as JSON through the capped reader.
+ * @param {Response} response
+ * @param {Object} [options]
+ * @returns {Promise<unknown>}
+ */
+export async function readCappedJson(response, options = {}) {
+  const text = await readCappedText(response, options);
+  return JSON.parse(text);
+}
+
 /**
  * System prompt definition for the Vigilante AI Security Analyst (NIST SP 800-61 Rev. 2 Compliant)
  */
@@ -231,7 +289,7 @@ export async function checkOllamaHealth(host = null) {
     clearTimeout(timeoutId);
 
     if (res.ok) {
-      const data = await res.json();
+      const data = await readCappedJson(res, { what: 'Ollama version response' });
       return { ok: true, version: data.version || 'unknown' };
     }
     return { ok: false, error: `HTTP ${res.status}: ${res.statusText}` };
@@ -264,7 +322,7 @@ export async function listOllamaModels(host = null) {
       throw new Error(`Ollama returned status ${res.status}`);
     }
 
-    const data = await res.json();
+    const data = await readCappedJson(res, { what: 'Ollama model list' });
     const rawModels = data.models || [];
 
     return rawModels.map((m) => {
@@ -328,12 +386,12 @@ export async function chatOllama({
   });
 
   if (!response.ok) {
-    const errBody = await response.text();
+    const errBody = await readCappedText(response, { what: 'Ollama error body' });
     throw new Error(`Ollama API error (${response.status}): ${errBody || response.statusText}`);
   }
 
   if (!isStreaming) {
-    const data = await response.json();
+    const data = await readCappedJson(response, { what: 'Ollama chat response' });
     if (data.error) {
       throw new Error(`Ollama error: ${data.error}`);
     }
@@ -465,11 +523,11 @@ export async function chatAnthropic({
   });
 
   if (!response.ok) {
-    const errBody = await response.text();
+    const errBody = await readCappedText(response, { what: 'Anthropic error body' });
     throw new Error(`Anthropic API error (${response.status}): ${errBody}`);
   }
 
-  const data = await response.json();
+  const data = await readCappedJson(response, { what: 'Anthropic chat response' });
   if (data.error) {
     throw new Error(`Anthropic error: ${data.error?.message || JSON.stringify(data.error)}`);
   }
@@ -524,11 +582,11 @@ export async function chatOpenAI({
   });
 
   if (!response.ok) {
-    const errBody = await response.text();
+    const errBody = await readCappedText(response, { what: 'OpenAI error body' });
     throw new Error(`OpenAI API error (${response.status}): ${errBody}`);
   }
 
-  const data = await response.json();
+  const data = await readCappedJson(response, { what: 'OpenAI chat response' });
   if (data.error) {
     throw new Error(`OpenAI error: ${data.error?.message || JSON.stringify(data.error)}`);
   }
@@ -591,20 +649,23 @@ export async function chatGemini({
     };
   }
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+  // R36: the API key used to ride in the URL query string (?key=...),
+  // where it lands in logs and proxies. Send it as the x-goog-api-key
+  // header instead, and encode the model name into the path.
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const response = await fetch(url, {
     method: 'POST',
     signal: effectiveSignal,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
     body: JSON.stringify(payload)
   });
 
   if (!response.ok) {
-    const errBody = await response.text();
+    const errBody = await readCappedText(response, { what: 'Gemini error body' });
     throw new Error(`Gemini API error (${response.status}): ${errBody}`);
   }
 
-  const data = await response.json();
+  const data = await readCappedJson(response, { what: 'Gemini chat response' });
   if (data.error) {
     throw new Error(`Gemini error: ${data.error?.message || JSON.stringify(data.error)}`);
   }
@@ -666,11 +727,11 @@ export async function chatOpenAICompatible({
   });
 
   if (!response.ok) {
-    const errBody = await response.text();
+    const errBody = await readCappedText(response, { what: `${providerName} error body` });
     throw new Error(`${providerName} API error (${response.status}): ${errBody}`);
   }
 
-  const data = await response.json();
+  const data = await readCappedJson(response, { what: `${providerName} chat response` });
   if (data.error) {
     throw new Error(`${providerName} error: ${data.error?.message || JSON.stringify(data.error)}`);
   }

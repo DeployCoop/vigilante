@@ -5,7 +5,7 @@ import { checkCertificates } from 'vigilante_lib/engine/certs.js';
 import { loadConfig } from 'vigilante_lib/engine/config.js';
 import { globalModuleRegistry } from 'vigilante_lib/modules/registry.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -43,7 +43,7 @@ export async function GET(req: Request) {
   } catch (err: unknown) {
     return NextResponse.json({
       success: false,
-      error: errorMessage(err),
+      error: publicErrorMessage(err),
       clusterName: 'vigilante-dev',
       domain: 'vigilante.local',
       modules: []

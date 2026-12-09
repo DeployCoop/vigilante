@@ -119,5 +119,6 @@ vigilante authz rotate <principal-id>
 vigilante authz revoke <principal-id> cluster:write
 
 # Evaluate permission check for testing
-vigilante authz check <principal-id> ctf:manage
+# (token via $VIGILANTE_AUTHZ_TOKEN, piped stdin, or hidden prompt — never argv)
+vigilante authz check ctf:manage
 ```

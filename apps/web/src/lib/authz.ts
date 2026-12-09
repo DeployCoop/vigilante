@@ -8,7 +8,9 @@ import {
   resolvePrincipalByToken,
   resolvePrincipalBySession,
   findPrincipalByLdapUid,
-  syncLdapPrincipal
+  syncLdapPrincipal,
+  ensureBootstrapOwnerPrincipal,
+  SESSION_TTL_MS
 } from 'vigilante_lib/engine/authz.js';
 import {
   getOidcConfig,
@@ -34,6 +36,42 @@ export {
 
 export const SESSION_COOKIE_NAME = 'vigilante_session';
 export const AUDIT_GENERATIONS = 3;
+
+/**
+ * Session cookie options (R25). `secure` is on when the app is served over
+ * HTTPS: explicitly via VIGILANTE_COOKIE_SECURE=1, implicitly when the
+ * request URL itself is https, or via x-forwarded-proto — but only when the
+ * operator has opted into trusting proxy headers (VIGILANTE_TRUST_PROXY=1),
+ * the same trust model isLocalBoardRequest uses. Plain-HTTP local dev keeps
+ * secure:false so the cookie is still set; set VIGILANTE_COOKIE_SECURE=1
+ * when serving behind TLS.
+ */
+export function sessionCookieOptions(req: Request): {
+  httpOnly: boolean;
+  sameSite: 'strict';
+  path: string;
+  secure: boolean;
+  maxAge: number;
+} {
+  let httpsUrl = false;
+  try {
+    httpsUrl = new URL(req.url).protocol === 'https:';
+  } catch {
+    httpsUrl = false;
+  }
+  const secure =
+    process.env.VIGILANTE_COOKIE_SECURE === '1' ||
+    httpsUrl ||
+    (process.env.VIGILANTE_TRUST_PROXY === '1' &&
+      req.headers.get('x-forwarded-proto') === 'https');
+  return {
+    httpOnly: true,
+    sameSite: 'strict',
+    path: '/',
+    secure,
+    maxAge: Math.floor(SESSION_TTL_MS / 1000)
+  };
+}
 
 export const REASON_MESSAGES = {
   allow_disabled: 'Authorization is disabled',
@@ -143,6 +181,7 @@ export const BOOTSTRAP_OWNER_PRINCIPAL = {
 };
 
 let warnedBootstrapToken = false;
+let warnedLocalBoard = false;
 
 /**
  * Extract token from request headers (Authorization: Bearer <t> or x-vigilante-token: <t>)
@@ -192,7 +231,7 @@ export function isLocalBoardRequest(req: Request): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
 }
 
-function timingSafeEqual(a: string, b: string): boolean {
+export function timingSafeEqual(a: string, b: string): boolean {
   try {
     const bufA = Buffer.from(a);
     const bufB = Buffer.from(b);
@@ -251,6 +290,16 @@ export async function resolveAuthzContext(req: Request): Promise<AuthzContext> {
       console.warn(
         '[authz] VIGILANTE_API_TOKEN was used as a bootstrap owner credential. Migrate to a store principal (`vigilante authz add`).'
       );
+    }
+    // R26: the synthetic bootstrap-owner must exist in the store, or
+    // decide() rejects it as unknown and createSession() throws (the old
+    // 500). Materialize it on first bootstrap-token use; a no-op once
+    // present. If materialization fails, fail closed below via decide() —
+    // the token alone grants nothing.
+    try {
+      await ensureBootstrapOwnerPrincipal();
+    } catch (err) {
+      console.error('[authz] failed to materialize bootstrap-owner principal:', err);
     }
     return { ...base, principal: BOOTSTRAP_OWNER_PRINCIPAL, authMethod: 'bootstrap' };
   }
@@ -325,7 +374,11 @@ export function rotateAuditIfNeeded(
 }
 
 function shouldAudit(permission: string, decision: AuthzDecision): boolean {
-  if (decision.reason === 'allow_disabled') return false;
+  // R22/R03: disabled-mode and empty-store loopback decisions are
+  // security-relevant — audit them even when they allow a read.
+  if (decision.reason === 'allow_disabled' || decision.reason === 'allow_local_board') {
+    return true;
+  }
   return !decision.allowed || !READ_PERMISSIONS.has(permission);
 }
 
@@ -432,6 +485,17 @@ export async function checkPermission(
   };
 
   const decision = decide(ctx.loaded, ctx.principal, permission, target, opts);
+  // R03: the empty-store loopback allowance is a bootstrap signal, not a
+  // normal grant — say so prominently, once per process. (It is also audited
+  // via shouldAudit above.)
+  if (decision.reason === 'allow_local_board' && !warnedLocalBoard) {
+    warnedLocalBoard = true;
+    console.warn(
+      '[authz] SECURITY: empty authz store — loopback requests are allowed as local board (bootstrap mode). ' +
+        'Create the first owner via POST /api/authz/init with the bootstrap token; ' +
+        'this allowance ends once the store is non-empty.'
+    );
+  }
   if (shouldAudit(permission, decision)) {
     recordAudit(req, permission, decision, target);
   }

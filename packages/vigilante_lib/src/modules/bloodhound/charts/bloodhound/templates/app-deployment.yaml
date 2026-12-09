@@ -26,7 +26,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             - name: bhe_database_connection
-              value: "postgresql://{{ .Values.postgres.username }}:{{ .Values.postgres.password }}@{{ include "bloodhound.fullname" . }}-postgres:5432/{{ .Values.postgres.database }}?sslmode=disable"
+              value: "postgresql://{{ .Values.postgres.username }}:{{ required "postgres.password is required: set it in your values override (install generates one when unset)" .Values.postgres.password }}@{{ include "bloodhound.fullname" . }}-postgres:5432/{{ .Values.postgres.database }}?sslmode=disable"
             - name: bhe_database_addr
               value: "{{ include "bloodhound.fullname" . }}-postgres:5432"
             - name: bhe_database_database
@@ -34,19 +34,19 @@ spec:
             - name: bhe_database_username
               value: {{ .Values.postgres.username | quote }}
             - name: bhe_database_password
-              value: {{ .Values.postgres.password | quote }}
+              value: {{ required "postgres.password is required: set it in your values override (install generates one when unset)" .Values.postgres.password | quote }}
             - name: bhe_neo4j_connection
-              value: "neo4j://neo4j:{{ .Values.neo4j.password }}@{{ include "bloodhound.fullname" . }}-neo4j:7687"
+              value: "neo4j://neo4j:{{ required "neo4j.password is required: set it in your values override (install generates one when unset)" .Values.neo4j.password }}@{{ include "bloodhound.fullname" . }}-neo4j:7687"
             - name: bhe_neo4j_addr
               value: "{{ include "bloodhound.fullname" . }}-neo4j:7687"
             - name: bhe_neo4j_username
               value: "neo4j"
             - name: bhe_neo4j_password
-              value: {{ .Values.neo4j.password | quote }}
+              value: {{ required "neo4j.password is required: set it in your values override (install generates one when unset)" .Values.neo4j.password | quote }}
             - name: bhe_default_admin_principal_name
               value: {{ .Values.admin.principalName | quote }}
             - name: bhe_default_admin_password
-              value: {{ .Values.admin.password | quote }}
+              value: {{ required "admin.password is required: set it in your values override (install generates one when unset)" .Values.admin.password | quote }}
           ports:
             - name: http
               containerPort: 8080

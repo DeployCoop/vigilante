@@ -263,14 +263,21 @@ export async function verifyFileSignature(filePath, signaturePath, { gnupgHome =
 }
 
 /**
- * Sign an evidence file automatically if GPG signing is enabled in config.yaml
+ * Sign an evidence file automatically if GPG signing is configured in config.yaml.
+ * Configuring a keyId is itself the opt-in: signing used to no-op
+ * unless `enabled` was ALSO true, while the playbook claimed every
+ * artifact is signed. A configured keyId now enables signing (unless
+ * autoSign is explicitly false); with no keyId and enabled:false the
+ * default stays off.
  * @param {string} filePath
  * @param {Object} [options]
  * @returns {Promise<{ isSigned: boolean, signaturePath?: string, keyId?: string, error?: string }>}
  */
 export async function autoSignIfConfigured(filePath, options = {}) {
   const config = loadConfig();
-  if (!config.gpg?.enabled || !config.gpg?.autoSign) {
+  const keyConfigured = Boolean(config.gpg?.keyId?.trim());
+  const signingEnabled = Boolean(config.gpg?.enabled) || keyConfigured;
+  if (!signingEnabled || config.gpg?.autoSign === false) {
     return { isSigned: false, reason: 'GPG signing disabled in config.yaml' };
   }
 

@@ -1,0 +1,20 @@
+{{- /*
+RabbitMQ configuration (R37): TLS on the management listener. The
+management API is what the platform talks to (RABBITMQ__MANAGEMENT_SSL);
+the AMQP listener stays plaintext on 5672 — OpenCTI exposes no env toggle
+for AMQP TLS, and the listener is ClusterIP-only. Certs come from the
+opencti-internal-tls Secret (templates/tls-secret.yaml).
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "opencti.fullname" . }}-rabbitmq-config
+  namespace: {{ include "opencti.namespace" . }}
+  labels:
+    {{- include "opencti.labels" . | nindent 4 }}
+data:
+  rabbitmq.conf: |
+    management.listener.port = 15672
+    management.listener.ssl = true
+    management.ssl.certfile = /etc/rabbitmq/certs/tls.crt
+    management.ssl.keyfile = /etc/rabbitmq/certs/tls.key

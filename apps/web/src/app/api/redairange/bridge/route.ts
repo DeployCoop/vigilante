@@ -8,7 +8,7 @@ import {
 } from 'vigilante_lib/engine/redairange.js';
 import { loadConfig, requireCtfFlagSecret } from 'vigilante_lib/engine/config.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { errorMessage, publicErrorMessage } from '@/lib/envelope';
 import { getTournamentEngine, persistTournamentState } from '@/lib/ctf-tournament-server';
 
 export const dynamic = 'force-dynamic';
@@ -33,7 +33,7 @@ export async function GET(req: NextRequest) {
       catalog
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }
 
@@ -58,7 +58,7 @@ export async function POST(req: NextRequest) {
     try {
       ctfSecret = requireCtfFlagSecret();
     } catch (secretErr: unknown) {
-      return NextResponse.json({ success: false, error: errorMessage(secretErr) }, { status: 503 });
+      return NextResponse.json({ success: false, error: publicErrorMessage(secretErr) }, { status: 503 });
     }
 
     const config = loadConfig();
@@ -119,7 +119,7 @@ export async function POST(req: NextRequest) {
       bridge: redactAiCtfRecord(record)
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }
 
@@ -149,6 +149,6 @@ export async function DELETE(req: NextRequest) {
 
     return NextResponse.json(result, { status: result.success ? 200 : 404 });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

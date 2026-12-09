@@ -19,9 +19,16 @@ import { getVigilanteAuthzFile } from '../engine/config.js';
 
 export const AUTHZ_USAGE = `Usage: vigilante authz <command> [options]
 
+Secrets (passwords, tokens) are NEVER accepted on the command line —
+they would be visible in \`ps\` and shell history. Supply them via
+$VIGILANTE_AUTHZ_PASSWORD / $VIGILANTE_AUTHZ_TOKEN, piped stdin
+(first line), or the hidden prompt instead.
+
 Commands:
-  init [--name <name>] [--password <password>] [--token <token>]
-                                  Create the store and its first owner principal
+  init [--name <name>]            Create the store and its first owner principal
+                                  (password via prompt/env/stdin; a specific
+                                  token only via $VIGILANTE_AUTHZ_TOKEN;
+                                  empty password generates a token)
   add <name> [options]            Add a principal (token printed once)
     --role <role>                 ${ROLES.join(' | ')} (default: viewer)
     --kind <kind>                 human | service (default: human)
@@ -34,8 +41,11 @@ Commands:
   list                            List principals (never prints secrets)
   revoke <principal-id>           Remove a principal
   rotate <principal-id>           Issue a replacement token or password (printed once)
-    --password <password>         Set a specific password instead of generated token
-  check <token> <permission>      Dry-run a permission check, prints the decision reason
+                                  (new password via prompt/env/stdin;
+                                  empty password generates a token)
+  check <permission>              Dry-run a permission check, prints the decision reason
+                                  (token via $VIGILANTE_AUTHZ_TOKEN, piped
+                                  stdin, or hidden prompt — never argv)
     --module <moduleId>           Target module
     --namespace <ns>              Target namespace
     --cluster <name>              Target cluster
@@ -48,12 +58,15 @@ Commands:
 `;
 
 /**
- * Read the ldap-test password without ever putting it in argv:
- * $VIGILANTE_LDAP_TEST_PASSWORD, else piped stdin (first line), else a
- * hidden TTY prompt (echo disabled). Returns '' when nothing was given.
+ * Read a secret without ever putting it in argv: $ENV_VAR, else piped
+ * stdin (first line), else a hidden TTY prompt (echo disabled).
+ * Returns '' when nothing was given.
+ * @param {string} envVar
+ * @param {string} prompt
+ * @returns {Promise<string>}
  */
-async function readLdapTestPassword() {
-  const fromEnv = process.env.VIGILANTE_LDAP_TEST_PASSWORD;
+async function readSecretFromEnvStdinOrPrompt(envVar, prompt) {
+  const fromEnv = process.env[envVar];
   if (fromEnv) return fromEnv;
 
   if (!process.stdin.isTTY) {
@@ -62,7 +75,7 @@ async function readLdapTestPassword() {
     return Buffer.concat(chunks).toString('utf8').split('\n')[0].trim();
   }
 
-  process.stdout.write('Password: ');
+  process.stdout.write(prompt);
   return new Promise(resolve => {
     const stdin = process.stdin;
     let password = '';
@@ -99,6 +112,21 @@ async function readLdapTestPassword() {
   });
 }
 
+/**
+ * A secret flag on the command line is visible in `ps` and shell
+ * history. Refuse every argv spelling of the named flags, including
+ * the --flag=value form the flag parser would otherwise misread as a
+ * key named "flag=value".
+ * @param {string[]} restArgs
+ * @param {...string} names
+ * @returns {boolean}
+ */
+function hasArgvSecret(restArgs, ...names) {
+  return names.some((name) =>
+    restArgs.some((a) => a === `--${name}` || a.startsWith(`--${name}=`))
+  );
+}
+
 export async function runAuthzCli(args = []) {
   const sub = args[0];
   const rest = args.slice(1);
@@ -130,10 +158,20 @@ export async function runAuthzCli(args = []) {
   const filePath = getVigilanteAuthzFile();
 
   if (sub === 'init') {
+    // R61: a password/token on the command line is visible in `ps` and
+    // shell history. Refuse every argv spelling, exactly as ldap-test
+    // does. The password comes from $VIGILANTE_AUTHZ_PASSWORD, piped
+    // stdin, or the hidden prompt; a specific token only from
+    // $VIGILANTE_AUTHZ_TOKEN. Empty password generates a token.
+    if (flags.password !== undefined || flags.token !== undefined || hasArgvSecret(rest, 'password', 'token')) {
+      console.error('✖ Error: `authz init` no longer accepts a password or token on the command line (visible in `ps` and shell history).');
+      console.error('  Set VIGILANTE_AUTHZ_PASSWORD / VIGILANTE_AUTHZ_TOKEN, pipe it via stdin, or type it at the prompt.');
+      return 1;
+    }
     try {
       const name = flags.name || positional[0] || 'Owner';
-      const password = flags.password;
-      const token = flags.token;
+      const password = await readSecretFromEnvStdinOrPrompt('VIGILANTE_AUTHZ_PASSWORD', 'Owner password (leave empty for a generated token): ');
+      const token = process.env.VIGILANTE_AUTHZ_TOKEN || '';
 
       const res = await initOwner({ name, password, token }, filePath);
       console.log(`\n🛡️  VIGILANTE AUTHZ INITIALIZED`);
@@ -254,8 +292,15 @@ export async function runAuthzCli(args = []) {
       console.error('✖ Error: Principal ID is required (`vigilante authz rotate <principal-id>`)');
       return 1;
     }
+    // R61: refuse the password on argv, like init and ldap-test.
+    if (flags.password !== undefined || hasArgvSecret(rest, 'password')) {
+      console.error('✖ Error: `authz rotate` no longer accepts a password on the command line (visible in `ps` and shell history).');
+      console.error('  Set VIGILANTE_AUTHZ_PASSWORD, pipe it via stdin, or type it at the prompt.');
+      return 1;
+    }
     try {
-      const res = await rotatePrincipalToken(id, { password: flags.password }, filePath);
+      const password = await readSecretFromEnvStdinOrPrompt('VIGILANTE_AUTHZ_PASSWORD', 'New password (leave empty for a generated token): ');
+      const res = await rotatePrincipalToken(id, { password }, filePath);
       console.log(`✔ Credential rotated for principal '${id}'.`);
       console.log(
         res.isCustomPassword
@@ -270,10 +315,30 @@ export async function runAuthzCli(args = []) {
   }
 
   if (sub === 'check') {
-    const secret = positional[0];
-    const permission = positional[1];
-    if (!secret || !permission) {
-      console.error('✖ Error: Token and permission are required (`vigilante authz check <token> <permission>`)');
+    // R61: the token used to be positional[0], visible in `ps` and
+    // shell history. The permission is now the only positional; the
+    // token comes from $VIGILANTE_AUTHZ_TOKEN, piped stdin, or the
+    // hidden prompt. The old two-positional form is refused, not
+    // silently reinterpreted — the first positional used to be a secret.
+    if (flags.token !== undefined || hasArgvSecret(rest, 'token')) {
+      console.error('✖ Error: `authz check` no longer accepts a token on the command line (visible in `ps` and shell history).');
+      console.error('  Set VIGILANTE_AUTHZ_TOKEN, pipe it via stdin, or type it at the prompt.');
+      return 1;
+    }
+    if (positional.length >= 2) {
+      console.error('✖ Error: `authz check` no longer takes the token as a positional argument.');
+      console.error('  Use: VIGILANTE_AUTHZ_TOKEN=<token> vigilante authz check <permission>');
+      console.error('  or:  echo "$TOKEN" | vigilante authz check <permission>');
+      return 1;
+    }
+    const permission = positional[0];
+    if (!permission) {
+      console.error('✖ Error: Permission is required (`vigilante authz check <permission>`)');
+      return 1;
+    }
+    const secret = await readSecretFromEnvStdinOrPrompt('VIGILANTE_AUTHZ_TOKEN', 'Token: ');
+    if (!secret) {
+      console.error('✖ Error: No token provided (stdin, $VIGILANTE_AUTHZ_TOKEN, or prompt).');
       return 1;
     }
     const loaded = loadAuthzStore(filePath);
@@ -336,7 +401,7 @@ export async function runAuthzCli(args = []) {
       console.error('✖ Error: Usage: `vigilante authz ldap-test <username>`');
       return 1;
     }
-    const password = await readLdapTestPassword();
+    const password = await readSecretFromEnvStdinOrPrompt('VIGILANTE_LDAP_TEST_PASSWORD', 'Password: ');
     if (!password) {
       console.error('✖ Error: No password provided (stdin, $VIGILANTE_LDAP_TEST_PASSWORD, or prompt).');
       return 1;

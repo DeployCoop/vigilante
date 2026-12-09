@@ -21,6 +21,19 @@ export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * Client-safe message for unexpected (5xx) failures (R58). Engine error
+ * text routinely contains filesystem paths and kubectl/LDAP internals, so it
+ * must never reach the caller: the original error is logged server-side and
+ * a generic message is returned instead. Use this in catch blocks that
+ * return 500s; 4xx validation messages (written for the caller) keep using
+ * errorMessage().
+ */
+export function publicErrorMessage(err: unknown, fallback = 'Internal server error'): string {
+  console.error('[api] unexpected server error:', err);
+  return fallback;
+}
+
 export function errorBody(
   code: string,
   message: string,

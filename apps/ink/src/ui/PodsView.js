@@ -169,11 +169,15 @@ export const PodsView = memo(function PodsView({
       return;
     }
 
-    // [r] -> Manual refresh
+    // [r] -> Manual refresh (getPodsWide throws on a dead cluster since
+    // the M5 fix — a rejection here must not crash the TUI; log it and
+    // keep the previous list, like the watcher's onError below).
     if (keyChar === 'r') {
       getPodsWide({ clusterName }).then(latest => {
         setPods(latest);
         setLastUpdated(new Date());
+      }).catch((err) => {
+        logger.debug('PODS:VIEW:REFRESH', err.message);
       });
       return;
     }

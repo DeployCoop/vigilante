@@ -1,10 +1,11 @@
 import { NextResponse } from 'next/server';
-import { buildAbilityFor } from 'vigilante_lib/engine/authz.js';
+import { buildAbilityFor, getBootstrapToken } from 'vigilante_lib/engine/authz.js';
 import {
   recordAuthEvent,
   resolveAuthzContext,
   resolveVigilanteLdapConfig,
-  SESSION_COOKIE_NAME
+  SESSION_COOKIE_NAME,
+  sessionCookieOptions
 } from '@/lib/authz';
 import { apiError } from '@/lib/route-error';
 
@@ -19,12 +20,16 @@ export async function GET(req: Request) {
   const ctx = await resolveAuthzContext(req);
   const ldapCfg = resolveVigilanteLdapConfig();
   // LDAP internals (URI, base DN, source, break-glass flag) go only to
-  // authenticated callers. Anonymous callers — including the login probe —
-  // get just `enabled`, which the sign-in UI needs to choose the LDAP tab
-  // and reveals nothing beyond "LDAP login exists".
+  // owner/admin principals (R60). PR #21 gated them to authenticated
+  // callers; any authenticated viewer could still read directory
+  // infrastructure details. Everyone else — anonymous callers (including
+  // the login probe, which only needs to know LDAP login exists) and
+  // non-admin principals — gets just `enabled`.
+  const isPrivileged =
+    !!ctx.principal && (ctx.principal.role === 'owner' || ctx.principal.role === 'admin');
   const ldapSummary = !ldapCfg.enabled
     ? undefined
-    : ctx.principal
+    : ctx.principal && isPrivileged
       ? {
           enabled: true,
           uri: ldapCfg.uri,
@@ -60,6 +65,11 @@ export async function GET(req: Request) {
   if (!ctx.principal) {
     // Bootstrap mode: empty store + local request = implicit local board
     if (store.principals.length === 0 && ctx.localBoard) {
+      // R03: mint the one-time bootstrap token now (idempotent, logged
+      // prominently once) so the operator can read it from the server log
+      // before attempting POST /api/authz/init. The token is never returned
+      // in a response.
+      getBootstrapToken();
       return NextResponse.json({
         authzEnabled: false,
         principal: null,
@@ -80,9 +90,7 @@ export async function GET(req: Request) {
 
     if (ctx.expiredSession) {
       res.cookies.set(SESSION_COOKIE_NAME, '', {
-        httpOnly: true,
-        sameSite: 'strict',
-        path: '/',
+        ...sessionCookieOptions(req),
         maxAge: 0
       });
     }

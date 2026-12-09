@@ -19,7 +19,39 @@ export function stripAnsi(str) {
 }
 
 /**
- * Clipboard Provider that manages mouse click tracking and copy notifications
+ * Redact secret-looking content for display (R62). The clipboard itself
+ * keeps the full text — copying is an explicit user action — but the toast
+ * echo must never display a secret on screen (or into a screenshot/log).
+ * Covers PEM private-key blocks, secret-like key=value pairs, AWS access
+ * keys, GitHub tokens, JWTs, and Bearer tokens.
+ */
+export function redactSecrets(text) {
+  if (typeof text !== 'string') return '';
+  let redacted = text;
+  // PEM private-key blocks (multi-line)
+  redacted = redacted.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]');
+  // Secret-like key=value pairs (password=..., api_key=..., token=...).
+  // Only the value is redacted; the key name stays so the user can tell
+  // which field was copied.
+  redacted = redacted.replace(/((?:password|passwd|pwd|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key)\s*[:=]\s*)[^\s"']+/gi, '$1[REDACTED]');
+  // AWS access key ids
+  redacted = redacted.replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED AWS KEY]');
+  // GitHub classic + fine-grained tokens
+  redacted = redacted.replace(/\bghp_[A-Za-z0-9]{20,}\b/g, '[REDACTED TOKEN]');
+  redacted = redacted.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED TOKEN]');
+  // JWTs (three base64url segments)
+  redacted = redacted.replace(/\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED JWT]');
+  // Bearer tokens
+  redacted = redacted.replace(/(\bBearer\s+)[A-Za-z0-9._~+/-]+/g, '$1[REDACTED]');
+  return redacted;
+}
+
+/**
+ * Clipboard Provider that manages explicit copy actions and notifications.
+ * Copying happens ONLY on an explicit keyboard action (number keys 1-9 or
+ * 'c') — never on a plain mouse click (R62): the old SGR mouse tracking
+ * copied the whole pane under any click, which could silently exfiltrate
+ * secrets to the system clipboard.
  */
 export const ClipboardProvider = ({ children, isInteractive = true }) => {
   const [copiedToast, setCopiedToast] = useState(null);
@@ -52,9 +84,13 @@ export const ClipboardProvider = ({ children, isInteractive = true }) => {
     if (!cleanText) return;
 
     await copyToClipboard(cleanText);
+    // The toast echoes a redacted preview only (R62): the clipboard keeps
+    // the full text (explicit user action), but secrets must never be
+    // displayed in the toast.
+    const toastText = redactSecrets(cleanText);
     setCopiedToast({
       title: paneTitle,
-      text: cleanText.length > 40 ? cleanText.substring(0, 37) + '...' : cleanText,
+      text: toastText.length > 40 ? toastText.substring(0, 37) + '...' : toastText,
       timestamp: Date.now()
     });
   }, []);
@@ -63,78 +99,10 @@ export const ClipboardProvider = ({ children, isInteractive = true }) => {
     panesRef.current = newPanes || [];
   }, []);
 
-  // Enable/disable SGR mouse tracking in interactive terminal mode
-  useEffect(() => {
-    if (!isInteractive || !process.stdin.isTTY || !process.stdout.isTTY) {
-      return;
-    }
-
-    // Enable normal tracking (1000) and SGR extended mode (1006)
-    try {
-      process.stdout.write('\x1b[?1000h\x1b[?1006h');
-    } catch {
-      // Ignore
-    }
-
-    const handleData = (chunk) => {
-      const str = chunk.toString();
-      // Match SGR mouse sequence: \x1b[<button;col;rowM (press) or m (release)
-      const regex = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
-      let match;
-
-      while ((match = regex.exec(str)) !== null) {
-        const button = parseInt(match[1], 10);
-        const col = parseInt(match[2], 10);
-        const row = parseInt(match[3], 10);
-        const type = match[4];
-
-        // Left button down event
-        if (button === 0 && type === 'M') {
-          const currentPanes = panesRef.current || [];
-          if (currentPanes.length === 0) return;
-
-          let matched = false;
-          for (const pane of currentPanes) {
-            if (pane.startRow && pane.endRow) {
-              if (row >= pane.startRow && row <= pane.endRow) {
-                copyPane(pane);
-                matched = true;
-                break;
-              }
-            }
-          }
-
-          // Fallback: If click was outside strict row bounds, prioritize active error/logs/focused pane
-          if (!matched) {
-            const prioritizedPane = currentPanes.find(p => p.id === 'fatal-error' || p.id === 'logs' || p.id === 'tasks') || currentPanes[0];
-            if (prioritizedPane) {
-              copyPane(prioritizedPane);
-            }
-          }
-        }
-      }
-    };
-
-    process.stdin.on('data', handleData);
-
-    const cleanup = () => {
-      try {
-        process.stdin.removeListener('data', handleData);
-        if (process.stdout.isTTY) {
-          process.stdout.write('\x1b[?1000l\x1b[?1006l');
-        }
-      } catch {
-        // Ignore
-      }
-    };
-
-    process.on('exit', cleanup);
-
-    return () => {
-      cleanup();
-      process.removeListener('exit', cleanup);
-    };
-  }, [isInteractive, copyPane]);
+  // No mouse tracking (R62): SGR mouse mode used to copy the whole pane
+  // under any click — including clicks outside any pane, which fell back
+  // to the error/logs pane — silently sending arbitrary pane content to
+  // the system clipboard. Copying is keyboard-only below.
 
   // Keyboard shortcut support: Press number keys 1-9 or 'c' to copy corresponding pane
   useInput((input, key) => {

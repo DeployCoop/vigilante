@@ -152,11 +152,62 @@ export function parseNetexecOutput(rawOutput) {
   return findings;
 }
 
+// R50: a scan against a blackholed target must not run indefinitely, and
+// a chatty tool must not grow the captured output without limit.
+const DEFAULT_NETEXEC_TIMEOUT_MS = 120000;
+const NETEXEC_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+
+/**
+ * R50: NetExec's `-p` accepts a password OR a file containing passwords,
+ * so the secret never needs to appear in argv (visible via
+ * /proc/<pid>/cmdline). Stage an operator password into a 0600 temp file
+ * and pass the file path instead; the file is deleted after the run.
+ * @param {object} opts - May carry `password` (secret) or `passwordFile`
+ *   (operator-managed file path, passed through as-is).
+ * @param {string} netexecDir - Directory for the temp password file
+ * @returns {Promise<{ passwordArg: string|null, cleanup: () => Promise<void> }>}
+ */
+export async function stageNetexecPassword(opts = {}, netexecDir) {
+  const noop = async () => {};
+  if (opts.passwordFile) return { passwordArg: opts.passwordFile, cleanup: noop };
+  if (!opts.password) return { passwordArg: null, cleanup: noop };
+  const fileName = `netexec-pass-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`;
+  const filePath = path.join(netexecDir, fileName);
+  await fs.writeFile(filePath, `${opts.password}\n`, { mode: 0o600 });
+  return {
+    passwordArg: filePath,
+    cleanup: async () => { await fs.unlink(filePath).catch(() => {}); }
+  };
+}
+
+/**
+ * Build fallback findings from the native port-reachability probe. An open
+ * port proves only that something listens — relay exposure is UNKNOWN, not
+ * false (R50: the old code claimed `isVulnerableToRelay: false` for
+ * merely-open ports, a fabricated negative).
+ * @param {string} target
+ * @param {Array<{ protocol: string, port: number, open: boolean }>} reachable
+ * @returns {Array<object>}
+ */
+export function nativeFallbackFindings(target, reachable) {
+  return reachable.filter((r) => r.open).map((r) => ({
+    protocol: r.protocol,
+    ip: target,
+    port: r.port,
+    hostname: target,
+    detail: `Native probe: ${r.protocol} listening on port ${r.port}`,
+    smbSigning: 'unknown',
+    isVulnerableToRelay: null
+  }));
+}
+
 /**
  * Run a defensive network protocol / credential audit
- * @param {string} target 
- * @param {string} [profileId='smb-signing'] 
- * @param {object} [opts={}]
+ * @param {string} target
+ * @param {string} [profileId='smb-signing']
+ * @param {object} [opts={}] - May carry `password` (staged to a 0600 temp
+ *   file, never passed on argv) or `passwordFile` (operator-managed file
+ *   passed to `-p` as-is).
  * @returns {Promise<object>}
  */
 export async function runNetexecAudit(target, profileId = 'smb-signing', opts = {}) {
@@ -171,44 +222,51 @@ export async function runNetexecAudit(target, profileId = 'smb-signing', opts = 
   let rawOutput = '';
   let findings = [];
 
-  if (tool.runner === 'host') {
-    try {
-      const res = await execa(tool.bin, profile.buildArgs(target, opts));
-      rawOutput = res.stdout;
-      findings = parseNetexecOutput(rawOutput);
-    } catch (err) {
-      rawOutput = (err.stdout || '') + '\n' + (err.stderr || '');
-      findings = parseNetexecOutput(rawOutput);
+  // R50: the password travels as a 0600 file path on argv, never as the
+  // secret itself. buildArgs receives the staged path via scanOpts.
+  const staged = await stageNetexecPassword(opts, netexecDir);
+  const scanOpts = staged.passwordArg !== null ? { ...opts, password: staged.passwordArg } : opts;
+  try {
+    if (tool.runner === 'host') {
+      try {
+        const res = await execa(tool.bin, profile.buildArgs(target, scanOpts), { timeout: DEFAULT_NETEXEC_TIMEOUT_MS, maxBuffer: NETEXEC_MAX_BUFFER_BYTES });
+        rawOutput = res.stdout;
+        findings = parseNetexecOutput(rawOutput);
+      } catch (err) {
+        rawOutput = (err.stdout || '') + '\n' + (err.stderr || '');
+        findings = parseNetexecOutput(rawOutput);
+      }
+    } else if (tool.runner === 'docker') {
+      try {
+        const res = await execa('docker', ['run', '--rm', 'netexec/netexec:latest', ...profile.buildArgs(target, scanOpts)], { timeout: DEFAULT_NETEXEC_TIMEOUT_MS, maxBuffer: NETEXEC_MAX_BUFFER_BYTES });
+        rawOutput = res.stdout;
+        findings = parseNetexecOutput(rawOutput);
+      } catch (err) {
+        rawOutput = err.stdout || '';
+        findings = parseNetexecOutput(rawOutput);
+      }
+    } else {
+      // Native protocol reachability fallback (R50: marked synthetic below)
+      const reachable = await probeAuthProtocolsNative(target);
+      findings = nativeFallbackFindings(target, reachable);
+      rawOutput = JSON.stringify(findings, null, 2);
     }
-  } else if (tool.runner === 'docker') {
-    try {
-      const res = await execa('docker', ['run', '--rm', 'netexec/netexec:latest', ...profile.buildArgs(target, opts)]);
-      rawOutput = res.stdout;
-      findings = parseNetexecOutput(rawOutput);
-    } catch (err) {
-      rawOutput = err.stdout || '';
-      findings = parseNetexecOutput(rawOutput);
-    }
-  } else {
-    // Native protocol reachability fallback
-    const reachable = await probeAuthProtocolsNative(target);
-    findings = reachable.filter((r) => r.open).map((r) => ({
-      protocol: r.protocol,
-      ip: target,
-      port: r.port,
-      hostname: target,
-      detail: `Native probe: ${r.protocol} listening on port ${r.port}`,
-      smbSigning: 'unknown',
-      isVulnerableToRelay: false
-    }));
-    rawOutput = JSON.stringify(findings, null, 2);
+  } finally {
+    await staged.cleanup();
   }
 
+  // R50: only the 'host'/'docker' runners execute the tool. The native
+  // fallback only proves ports are open, so the record must say so (AGENTS.md
+  // Rule 4) and never fabricate a clean result.
+  const ranForReal = tool.runner === 'host' || tool.runner === 'docker';
   const record = {
     id: scanId,
     target,
     profile: profile.id,
     timestamp,
+    synthetic: !ranForReal,
+    runner: ranForReal ? tool.runner : 'none',
+    status: ranForReal ? 'COMPLETED' : 'UNKNOWN',
     findings,
     rawOutput
   };
@@ -220,11 +278,11 @@ export async function runNetexecAudit(target, profileId = 'smb-signing', opts = 
   await autoSignIfConfigured(filePath);
 
   // Evidence file
+  // R51: saveEvidenceFile is positional (networkCidr, hostIp, fileName,
+  // content) — see evidence.js.
   try {
-    await saveEvidenceFile(target, `${scanId}.json`, JSON.stringify(record, null, 2), {
-      source: 'netexec',
-      profile: profile.id
-    });
+    const cleanTarget = target.replace(/^https?:\/\//, '').split(/[:/]/)[0] || 'target';
+    await saveEvidenceFile('scans', cleanTarget, `${scanId}.json`, record);
   } catch (err) {
     logger.warn('NETEXEC', `Could not save evidence file: ${err.message}`);
   }

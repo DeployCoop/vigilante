@@ -73,6 +73,37 @@ async function runTests() {
     await fs.rm(fakeBinDir, { recursive: true, force: true });
   }
 
+  // Test 5: R55 — safeKubectlApply no longer passes --validate=false
+  // (client-side OpenAPI validation stays on). A fake kubectl records
+  // its argv; the apply must succeed with validation enabled.
+  const fakeBinDir2 = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-fake-kubectl-argv-'));
+  const fakeKubectl2 = path.join(fakeBinDir2, 'kubectl');
+  const argvLog = path.join(fakeBinDir2, 'argv.log');
+  await fs.writeFile(fakeKubectl2, `#!/bin/sh\ncat >/dev/null\necho "$@" >> "${argvLog}"\necho "configmap/validate-test created"\n`, 'utf8');
+  await fs.chmod(fakeKubectl2, 0o755);
+  const origPath2 = process.env.PATH;
+  process.env.PATH = `${fakeBinDir2}:${origPath2}`;
+  try {
+    const out = await safeKubectlApply('apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: validate-test\n', {
+      maxRetries: 1,
+      retryDelayMs: 0
+    });
+    if (!out.includes('configmap/validate-test created')) {
+      throw new Error(`Unexpected apply output: ${out}`);
+    }
+    const recordedArgv = await fs.readFile(argvLog, 'utf8');
+    if (recordedArgv.includes('--validate=false')) {
+      throw new Error(`kubectl apply must not pass --validate=false, got argv: ${recordedArgv}`);
+    }
+    if (!recordedArgv.includes('apply -f -')) {
+      throw new Error(`Expected 'apply -f -' in argv, got: ${recordedArgv}`);
+    }
+    console.log('✔ Test 5 passed: safeKubectlApply applies with validation on (no --validate=false).');
+  } finally {
+    process.env.PATH = origPath2;
+    await fs.rm(fakeBinDir2, { recursive: true, force: true });
+  }
+
   console.log('🎉 All Kubernetes Reliability & Safe Apply tests passed successfully!');
 }
 

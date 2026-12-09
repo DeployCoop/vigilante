@@ -6,7 +6,7 @@ import {
 } from 'vigilante_lib/engine/threats.js';
 import { loadConfig } from 'vigilante_lib/engine/config.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,7 +28,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: false,
-        error: errorMessage(err),
+        error: publicErrorMessage(err),
         playbooks: []
       },
       { status: 500 }
@@ -69,6 +69,6 @@ export async function POST(request: Request) {
       logs
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 500 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }

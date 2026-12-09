@@ -31,8 +31,11 @@ async function runTests() {
   assert.strictEqual(tst.tstInfo.policy, OID_VIGILANTE_TSA_POLICY);
   assert.strictEqual(tst.tstInfo.messageImprint.hashAlgorithm, OID_SHA256);
   assert.strictEqual(tst.tstInfo.messageImprint.hashedMessage, sampleHash);
-  assert.ok(tst.pemFormatted.includes('BEGIN RFC3161 TIME-STAMP TOKEN'));
-  console.log('✔ Test 1 passed: generateRfc3161Timestamp created RFC 3161 TST token and PEM wrapper.');
+  // R46: the token is an HMAC-signed time-stamp, not an RFC 3161 TST —
+  // the PEM label must say so (the old label claimed RFC 3161).
+  assert.ok(tst.pemFormatted.includes('BEGIN VIGILANTE HMAC TIME-STAMP TOKEN'), 'PEM label must name the HMAC token, not RFC 3161');
+  assert.ok(!tst.pemFormatted.includes('RFC3161'), 'PEM must not claim an RFC 3161 token');
+  console.log('✔ Test 1 passed: generateRfc3161Timestamp created HMAC time-stamp token and PEM wrapper (not RFC 3161).');
 
   // Test 2: generateChainOfCustodyRecord
   const coc = generateChainOfCustodyRecord({
@@ -43,7 +46,23 @@ async function runTests() {
   assert.strictEqual(coc.standard, 'ISO/IEC 27037:2012');
   assert.strictEqual(coc.caseNumber, 'CASE-2026-US-001');
   assert.strictEqual(coc.investigator.name, 'Forensic Agent Carter');
-  console.log('✔ Test 2 passed: generateChainOfCustodyRecord synthesized ISO/IEC 27037 chain-of-custody.');
+  // R46: hardwareUUID must be derived from the evidence content hash,
+  // not MD5(seizureTime). Same evidence hash + same time => same UUID;
+  // different evidence hash => different UUID; no evidence hash =>
+  // a random UUID (never MD5 of the timestamp).
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  const evidenceHash = crypto.createHash('sha256').update('bundle content').digest('hex');
+  const cocA = generateChainOfCustodyRecord({ caseNumber: 'CASE-X', timestamp: '2026-12-03T00:00:00.000Z', evidenceHash });
+  const cocB = generateChainOfCustodyRecord({ caseNumber: 'CASE-X', timestamp: '2026-12-03T00:00:00.000Z', evidenceHash });
+  assert.ok(uuidRe.test(cocA.hardwareUUID), `hardwareUUID must be UUID-formatted, got ${cocA.hardwareUUID}`);
+  assert.strictEqual(cocA.hardwareUUID, cocB.hardwareUUID, 'Same evidence hash + time must derive the same hardwareUUID');
+  const cocC = generateChainOfCustodyRecord({ caseNumber: 'CASE-X', timestamp: '2026-12-03T00:00:00.000Z', evidenceHash: crypto.createHash('sha256').update('different content').digest('hex') });
+  assert.notStrictEqual(cocA.hardwareUUID, cocC.hardwareUUID, 'Different evidence hash must derive a different hardwareUUID');
+  const md5OfTime = crypto.createHash('md5').update('2026-12-03T00:00:00.000Z').digest('hex');
+  assert.notStrictEqual(cocA.hardwareUUID.replace(/-/g, ''), md5OfTime, 'hardwareUUID must never be MD5(seizureTime)');
+  const cocRandom = generateChainOfCustodyRecord({ caseNumber: 'CASE-X', timestamp: '2026-12-03T00:00:00.000Z' });
+  assert.ok(uuidRe.test(cocRandom.hardwareUUID), 'Without an evidence hash the hardwareUUID must be a random UUID');
+  console.log('✔ Test 2 passed: generateChainOfCustodyRecord synthesized ISO/IEC 27037 chain-of-custody with evidence-derived hardwareUUID.');
 
   // Test 3: createEvidenceBundle
   const mockEvidence = [

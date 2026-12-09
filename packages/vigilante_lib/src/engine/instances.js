@@ -246,9 +246,14 @@ export async function listInstances() {
 
       const clusterName = meta.clusterName || instanceName;
       const provider = meta.provider || 'k3s';
-      const matchingCluster = liveClusters.find(c =>
-        c.name === clusterName || (provider === 'k3s' && c.provider === 'k3s')
-      );
+      // M3: the old match also accepted ANY k3s live entry for ANY k3s
+      // instance (`provider === 'k3s' && c.provider === 'k3s'`), so the
+      // host's single synthetic k3s entry made every k3s instance report
+      // the same cluster status. Match by name only, like k3d: an
+      // instance whose clusterName is not a live cluster reports
+      // 'not_created', even when the host k3s service is running under a
+      // different name.
+      const matchingCluster = liveClusters.find(c => c.name === clusterName);
 
       // Check certs
       let hasCerts = false;

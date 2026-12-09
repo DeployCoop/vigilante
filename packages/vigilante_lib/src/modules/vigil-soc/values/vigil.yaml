@@ -12,7 +12,6 @@ global:
 
 config:
   DEV_MODE: "true"
-  ENVIRONMENT: "development"
   VIGIL_COOKIE_SECURE: "false"
   BIND_HOST: "0.0.0.0"
 
@@ -115,12 +114,5 @@ ingress:
         - "vigil.{{DOMAIN}}"
 
 secrets:
-  anthropicApiKey: "dummy-key-for-local-dev"
-  postgresPassword: "vigil_dev_password_123"
-  vigilAppPassword: "vigil_app_dev_password_123"
-  jwtSecretKey: "vigil-local-dev-jwt-secret-key-change-in-prod"
-  agentInternalToken: "vigil-local-dev-agent-internal-token"
-
-upgrade:
-  acknowledgeVersion: "1.1.2"
-  acknowledgeReason: "local-dev-upgrade"
+  anthropicApiKey: ""  # Set a real key to enable Anthropic-backed features; empty omits the key.
+  postgresPassword: ""  # Generated at install by the vigil-soc module; never ship a default here.

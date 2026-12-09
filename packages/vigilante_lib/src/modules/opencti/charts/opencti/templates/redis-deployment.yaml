@@ -23,10 +23,21 @@ spec:
             - redis-server
             - --appendonly
             - "yes"
+            # Authenticated Redis (R37): the password comes from the
+            # credentials Secret; kubelet expands $(REDIS_PASSWORD) from
+            # this container's env — no shell wrapper is involved.
+            - --requirepass
+            - "$(REDIS_PASSWORD)"
           ports:
             - name: redis
               containerPort: 6379
               protocol: TCP
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencti-credentials
+                  key: REDIS_PASSWORD
           volumeMounts:
             {{- if .Values.redis.persistence.enabled }}
             - name: data

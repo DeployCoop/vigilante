@@ -83,6 +83,46 @@ async function runTests() {
     }
     console.log(`✔ Test 6 passed: runFullTriageCapture executed all parallel forensic probes in ${liveTriage.durationMs}ms.`);
 
+    // Test 8: readEvidenceContent is contained inside the vault (R41).
+    // The old implementation read any caller-supplied path verbatim.
+    let threwOutside = false;
+    try {
+      await readEvidenceContent('/etc/passwd');
+    } catch {
+      threwOutside = true;
+    }
+    if (!threwOutside) throw new Error('readEvidenceContent must reject paths outside the evidence vault');
+    let threwEscape = false;
+    try {
+      await readEvidenceContent(path.join(getVigilanteEvidenceDir(), '..', '..', 'etc', 'passwd'));
+    } catch {
+      threwEscape = true;
+    }
+    if (!threwEscape) throw new Error('readEvidenceContent must reject .. escapes out of the evidence vault');
+    // Positive check with a file this test owns: the triage bundle in
+    // Test 3 overwrites mtr.txt, so read a fresh artifact instead.
+    await saveEvidenceFile('10.0.1.0/24', '10.0.1.5', 'vault-read-check.txt', 'vault-internal-marker-123');
+    const vaultInternal = await readEvidenceContent(path.join(getHostEvidenceDir('10.0.1.0/24', '10.0.1.5'), 'vault-read-check.txt'));
+    if (!vaultInternal.includes('vault-internal-marker-123')) throw new Error('readEvidenceContent must still read vault-internal paths');
+    console.log('✔ Test 8 passed: readEvidenceContent rejects paths outside the evidence vault and reads vault-internal paths.');
+
+    // Test 9: isSigned requires a cryptographically valid signature (R41).
+    // A forged .asc file next to an artifact must NOT make it look signed,
+    // and an artifact with no signature file is unsigned.
+    const forgedHostDir = getHostEvidenceDir('10.0.1.0/24', '10.0.1.6');
+    await saveEvidenceFile('10.0.1.0/24', '10.0.1.6', 'notes.txt', 'tampered evidence notes');
+    await fs.writeFile(path.join(forgedHostDir, 'notes.txt.asc'), '-----BEGIN PGP SIGNATURE-----\nforged\n-----END PGP SIGNATURE-----\n', 'utf8');
+    const forgedArtifacts = await listHostEvidence('10.0.1.0/24', '10.0.1.6');
+    const forgedNotes = forgedArtifacts.find(a => a.name === 'notes.txt');
+    if (!forgedNotes) throw new Error('Expected notes.txt artifact in host evidence');
+    if (forgedNotes.signaturePresent !== true) throw new Error('Forged .asc must be reported as signaturePresent');
+    if (forgedNotes.isSigned !== false) throw new Error('Forged .asc must NOT be reported as signed');
+    const unsignedArtifacts = await listHostEvidence('10.0.1.0/24', '10.0.1.5');
+    const mtrArtifact = unsignedArtifacts.find(a => a.name === 'mtr.txt');
+    if (!mtrArtifact || mtrArtifact.isSigned !== false) throw new Error('Artifact without a signature file must be reported unsigned');
+    await deleteHostEvidence('10.0.1.0/24', '10.0.1.6');
+    console.log('✔ Test 9 passed: listHostEvidence reports isSigned only for cryptographically valid signatures (forged .asc is unsigned).');
+
     // Test 7: Delete host evidence
     await deleteHostEvidence('10.0.1.0/24', '10.0.1.5');
     const remaining = await listHostEvidence('10.0.1.0/24', '10.0.1.5');

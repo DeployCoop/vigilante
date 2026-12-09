@@ -30,5 +30,6 @@ extraEnvs:
     value: "true"
   - name: DISABLE_INSTALL_DEMO_CONFIG
     value: "true"
+  # Replace with a strong password — never commit a real one.
   - name: OPENSEARCH_INITIAL_ADMIN_PASSWORD
-    value: "Admin123456!"
+    value: "<your-strong-admin-password>"

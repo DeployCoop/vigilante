@@ -547,9 +547,14 @@ if (command === 'mcp') {
   Promise.all([
     import('../src/engine/remediation.js'),
     import('../src/engine/audit.js'),
-    import('node:fs/promises')
-  ]).then(async ([remed, auditMod, fs]) => {
+    import('node:fs/promises'),
+    import('node:path')
+  ]).then(async ([remed, auditMod, fs, path]) => {
     const targetPath = cli.input[1] || '.';
+    // R56: the audit target is the containment boundary for --apply
+    // patches — without it, applyPatchToFile defaults to the working
+    // directory and fails closed on any target outside it.
+    const auditBaseDir = path.resolve(targetPath);
     console.log(`\n🛠️  SELF-HEALING AUTO-REMEDIATOR ("AUTO-PATCH ENGINE")`);
     console.log('='.repeat(70));
     console.log(`Auditing and patching target: ${targetPath}`);
@@ -573,7 +578,7 @@ if (command === 'mcp') {
         if (patchRes.modified) {
           console.log(`[PATCH] ${f.file} (${f.ruleId}): ${patchRes.description}`);
           if (cli.flags.apply) {
-            await remed.applyPatchToFile(f.file, patchRes.patchedContent, { backup: true });
+            await remed.applyPatchToFile(f.file, patchRes.patchedContent, { backup: true, baseDir: auditBaseDir });
             console.log(`  ✔ Applied patch to ${f.file} (with backup).`);
             patchedCount++;
           } else {
@@ -795,7 +800,9 @@ if (command === 'mcp') {
         { nodeId: node.nodeId, publicKey: node.publicKey }
       );
       const res = fed.broadcastThreatIndicator(envelope, node.peers.length > 0 ? node.peers : ['cluster-peer-alpha']);
-      console.log(`✔ Broadcast ${res.broadcastId} dispatched to ${res.sentTo} peer clusters for indicator: ${indicator}`);
+      // R85: broadcast is local-only — nothing is sent. Report the honest
+      // status instead of claiming a dispatch to peer clusters.
+      console.log(`✔ Broadcast ${res.broadcastId} recorded locally only — ${res.delivered.length} peer(s) NOT sent (no peer transport) for indicator: ${indicator}`);
     } else {
       console.log(`Unknown mesh subcommand: '${sub}'. Supported: status, broadcast`);
     }
@@ -1331,7 +1338,8 @@ Usage:
       syncOpenCtiIndicators,
       readOpenCtiIndicatorCache,
       createOpenCtiIndicator,
-      pushStixBundleToOpenCti
+      pushStixBundleToOpenCti,
+      OPENCTI_MAX_PUSH_BUNDLE_BYTES
     } = opencti;
     const sub = cli.input[1] || 'status';
     const cfg = resolveOpenCtiConfig({ url: cli.flags.openctiUrl || undefined });
@@ -1398,7 +1406,14 @@ Usage:
           process.exit(1);
         }
         requireToken();
-        const { readFile } = await import('node:fs/promises');
+        const { readFile, stat } = await import('node:fs/promises');
+        // Size-check before reading: a multi-hundred-MB file must not be
+        // pulled into memory only to be rejected by the engine (R35).
+        const bundleStat = await stat(bundleFile);
+        if (bundleStat.size > OPENCTI_MAX_PUSH_BUNDLE_BYTES) {
+          console.error(`STIX bundle file exceeds the ${OPENCTI_MAX_PUSH_BUNDLE_BYTES}-byte push limit (${bundleStat.size} bytes)`);
+          process.exit(1);
+        }
         const bundle = JSON.parse(await readFile(bundleFile, 'utf8'));
         const result = await pushStixBundleToOpenCti(bundle, { url: cfg.url, token: cfg.token });
         console.log(`\n🛰️  OPENCTI PUSH: ${result.pushed.indicators} indicator(s), ${result.pushed.observables} observable(s) pushed`);
@@ -1486,14 +1501,16 @@ The token is never accepted on the command line.
 } else if (command === 'ctf' || command === 'kctf') {
   Promise.all([
     import('../src/engine/tournament.js'),
+    import('../src/engine/tournament-state.js'),
     import('../src/engine/ctf-client.js'),
     import('../src/engine/ctf-tools.js'),
     import('../src/engine/kctf.js'),
+    import('../src/engine/hunt.js'),
     import('../src/engine/llm.js'),
     import('../src/engine/wasm.js'),
     import('node:fs/promises'),
     import('node:path')
-  ]).then(async ([tournamentMod, ctfClientMod, ctfToolsMod, kctfMod, llmMod, wasmMod, fsMod, pathMod]) => {
+  ]).then(async ([tournamentMod, tournamentStateMod, ctfClientMod, ctfToolsMod, kctfMod, huntMod, llmMod, wasmMod, fsMod, pathMod]) => {
     const domain = cli.flags.domain || 'vigilante.local';
 
     if (subCommand === 'host') {
@@ -1507,7 +1524,97 @@ The token is never accepted on the command line.
       console.log('='.repeat(70) + '\n');
       process.exit(0);
     } else if (subCommand === 'scoreboard') {
-      console.log(`\n🏆 Embedded Cluster Scoreboard: https://ctf.${domain}\n`);
+      // Live standings from the persisted tournament state the web portal
+      // writes. When nothing has been persisted yet there is no tournament
+      // to report — say so instead of printing a bare URL.
+      const engine = await tournamentStateMod.loadTournamentEngineFromDisk();
+      if (!engine) {
+        console.log('\n🏆 No tournament data yet — the web portal has not persisted a tournament.');
+        console.log('Standings appear here after the first scored flag submission.');
+        console.log(`Embedded Cluster Scoreboard: https://ctf.${domain}\n`);
+        process.exit(0);
+      }
+      const leaderboard = engine.getLeaderboard();
+      console.log(`\n🏆 ${engine.title}`);
+      console.log(`State: ${engine.state} · Mode: ${engine.activeMode} · Teams: ${engine.teams.size} · Solves: ${engine.solves.length} · AD tick #${engine.adState.currentTick} · KoTH tick #${engine.kothState.currentTick}`);
+      console.log('='.repeat(70));
+      if (leaderboard.length === 0) {
+        console.log('No teams have registered yet.');
+      } else {
+        leaderboard.forEach(e => {
+          console.log(`#${e.rank} ${e.name} — ${e.totalScore} pts (${e.solvesCount} solves) · J:${e.jeopardyScore} AD atk:${e.adAttackScore} def:${e.adDefenseScore} sla:${e.adSlaScore} KoTH:${e.kothScore}`);
+        });
+      }
+      for (const hill of engine.kothState.hills) {
+        const king = hill.currentKing ? engine.teams.get(hill.currentKing)?.name || hill.currentKing : 'Unclaimed';
+        const reign = hill.currentKing ? ` (${hill.totalReignTicks[hill.currentKing] || 0} ticks)` : '';
+        console.log(`👑 ${hill.name}: ${king}${reign}`);
+      }
+      console.log(`\nEmbedded Cluster Scoreboard: https://ctf.${domain}\n`);
+      process.exit(0);
+    } else if (subCommand === 'hunts') {
+      // Static telemetry investigations: list hunts, show one hunt's
+      // findings, or download its dataset (logs, briefing, hints) for
+      // offline solving. The manifest — with the canonical answers — is
+      // never written out: the loader only serves dataset/ files.
+      const arg = cli.input[2];
+      if (!arg) {
+        const hunts = await huntMod.listHunts();
+        console.log(`\n🕵️  Agent Hunts (${hunts.length} available):`);
+        console.log('='.repeat(70));
+        if (hunts.length === 0) {
+          console.log('No hunts installed.');
+        } else {
+          hunts.forEach(h => {
+            console.log(`• [${h.id}] ${h.title} | ${'★'.repeat(h.stars)}${'☆'.repeat(6 - h.stars)} ${h.difficulty} | ~${h.estimatedMinutes} min | ${h.findings.length} findings`);
+          });
+          console.log('\nShow one hunt: vigilante ctf hunts <hunt-id>');
+          console.log('Download its dataset: vigilante ctf hunts download <hunt-id>');
+        }
+        console.log();
+        process.exit(0);
+      }
+      if (arg === 'download') {
+        const huntId = cli.input[3];
+        if (!huntId) {
+          console.error('Usage: vigilante ctf hunts download <hunt-id> [--output <dir>]');
+          process.exit(1);
+        }
+        const targetDir = cli.flags.output || `./hunt-${huntId}`;
+        try {
+          const files = await huntMod.listHuntDatasetFiles(huntId);
+          for (const rel of files) {
+            const served = await huntMod.readHuntDatasetFile(huntId, rel);
+            const dest = pathMod.join(targetDir, rel);
+            await fsMod.mkdir(pathMod.dirname(dest), { recursive: true });
+            await fsMod.writeFile(dest, served.content, 'utf8');
+          }
+          console.log(`\n✔ Downloaded hunt '${huntId}' dataset (${files.length} files) to: ${targetDir}`);
+          console.log('  Read BRIEFING.md to start, HINTS.md when stuck. Submit answers via the web portal.\n');
+        } catch (err) {
+          console.error(`✖ Hunt download failed: ${err.message}\n`);
+          process.exit(1);
+        }
+        process.exit(0);
+      }
+      try {
+        const manifest = await huntMod.loadHuntManifest(arg);
+        const meta = huntMod.publicHuntMetadata(manifest);
+        const files = await huntMod.listHuntDatasetFiles(arg);
+        console.log(`\n🕵️  ${meta.title} [${meta.id}]`);
+        console.log('='.repeat(70));
+        console.log(`${'★'.repeat(meta.stars)}${'☆'.repeat(6 - meta.stars)} ${meta.difficulty} | ~${meta.estimatedMinutes} min`);
+        console.log(`${meta.description}\n`);
+        console.log('Findings (100 pts each — submit answers via the web portal):');
+        meta.findings.forEach(f => {
+          console.log(`• [${f.challengeId}] ${f.title}: ${f.question}`);
+        });
+        console.log(`\nDataset files (${files.length}): ${files.join(', ')}`);
+        console.log(`Download: vigilante ctf hunts download ${meta.id}\n`);
+      } catch (err) {
+        console.error(`✖ Hunt '${arg}' not found: ${err.message}\n`);
+        process.exit(1);
+      }
       process.exit(0);
     } else if (subCommand === 'join') {
       const url = cli.input[2] || `https://ctf.${domain}`;

@@ -10,6 +10,9 @@ import { resolveChartValuesArgs } from '../../engine/helm.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// R44: pin the vendored chart version (Chart.yaml version: 0.1.0).
+export const ZEEK_CHART_VERSION = '0.1.0';
+
 export class ZeekModule extends BaseModule {
   constructor() {
     super({
@@ -75,6 +78,7 @@ export class ZeekModule extends BaseModule {
 
     const helmArgs = [
       'upgrade', '--install', '--wait', releaseName, chartPath,
+      '--version', ZEEK_CHART_VERSION,
       '--namespace', targetNamespace,
       ...valuesArgs,
       '--set', `ingress.hosts[0].host=${ingressHost}`,

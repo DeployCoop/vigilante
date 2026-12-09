@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
+import Image from 'next/image';
 import {
   Flag,
   Play,
@@ -49,6 +50,89 @@ interface CrashDiagnosis {
   socraticQuestions?: string[];
 }
 
+interface ScoreboardEntry {
+  rank: number;
+  id: string;
+  name: string;
+  totalScore: number;
+  jeopardyScore: number;
+  adAttackScore: number;
+  adDefenseScore: number;
+  adSlaScore: number;
+  kothScore: number;
+  solvesCount: number;
+  lastSolveTimestamp: number;
+}
+
+interface ScoreboardSolve {
+  teamId: string;
+  teamName: string;
+  challengeId: string;
+  challengeName: string;
+  category: string;
+  points: number;
+  bloodBadge?: string | null;
+  timestamp: number;
+}
+
+interface ScoreboardMatrixCell {
+  solved: boolean;
+  badge?: string | null;
+  points?: number;
+  solveTime?: number;
+}
+
+interface ScoreboardMatrix {
+  challenges: { id: string; name: string; category: string; points: number }[];
+  matrix: {
+    teamId: string;
+    teamName: string;
+    score: number;
+    challenges: Record<string, ScoreboardMatrixCell>;
+  }[];
+}
+
+interface ScoreboardAnnouncement {
+  id: string;
+  title: string;
+  content: string;
+  timestamp: string;
+}
+
+interface ScoreboardHill {
+  id: string;
+  name: string;
+  currentKing: string | null;
+  currentKingName: string | null;
+  kingSinceTick: number | null;
+  totalReignTicks: number;
+  pointsPerTick: number;
+}
+
+interface ScoreboardData {
+  tournament: {
+    id: string;
+    title: string;
+    state: string;
+    activeMode: string;
+    startTime: number | null;
+    totalTeams: number;
+    totalSolves: number;
+  };
+  leaderboard: ScoreboardEntry[];
+  recentSolves: ScoreboardSolve[];
+  solveMatrix: ScoreboardMatrix;
+  announcements: ScoreboardAnnouncement[];
+  koth: { currentTick: number; tickDurationSeconds: number; hills: ScoreboardHill[] };
+  ad: { currentTick: number; tickDurationSeconds: number; services: { id: string; name: string; port: number }[] };
+  svgChart: string;
+}
+
+function formatSolveTime(timestamp: number): string {
+  if (!timestamp) return '—';
+  return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
 export default function CTFArenaPage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [challenges, setChallenges] = useState<Challenge[]>([]);
@@ -56,6 +140,21 @@ export default function CTFArenaPage() {
   const [sandboxes, setSandboxes] = useState<Sandbox[]>([]);
   const [, setLoading] = useState<boolean>(true);
   const [selectedChallenge, setSelectedChallenge] = useState<Challenge | null>(null);
+
+  // Live scoreboard state (GET /api/ctf/scoreboard, polled every 20s).
+  // All standings come from the live tournament engine; there is no
+  // demo or placeholder data anywhere in this section.
+  const [scoreboard, setScoreboard] = useState<ScoreboardData | null>(null);
+  const [scoreboardError, setScoreboardError] = useState<string | null>(null);
+  const [scoreboardLoading, setScoreboardLoading] = useState<boolean>(true);
+  const [scoreboardUpdatedAt, setScoreboardUpdatedAt] = useState<number | null>(null);
+
+  // Flag-submit form state (POST /api/ctf/challenges, the scoring path).
+  const [submitChallengeId, setSubmitChallengeId] = useState<string>('');
+  const [submitFlag, setSubmitFlag] = useState<string>('');
+  const [submitResult, setSubmitResult] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitLoading, setSubmitLoading] = useState<boolean>(false);
 
   // Socratic Mentor modal state
   const [mentorOpen, setMentorOpen] = useState<boolean>(false);
@@ -69,6 +168,63 @@ export default function CTFArenaPage() {
   const [crashLoading, setCrashLoading] = useState<boolean>(false);
   const [mentorLoading, setMentorLoading] = useState<boolean>(false);
 
+
+  // Fetch the live scoreboard on mount and poll every 20s. No websocket
+  // or SSE exists in this app, so polling is the live-update mechanism.
+  // Written with .then() chains (the pods page pattern): setState happens
+  // only in promise callbacks, never synchronously in the effect body.
+  const fetchScoreboard = useCallback(() => {
+    fetch('/api/ctf/scoreboard')
+      .then((res) => res.json().then((data) => ({ res, data })))
+      .then(({ res, data }) => {
+        if (!res.ok || !data.success) {
+          setScoreboardError(data.error || `Scoreboard request failed (${res.status})`);
+        } else {
+          setScoreboard(data as ScoreboardData);
+          setScoreboardError(null);
+          setScoreboardUpdatedAt(Date.now());
+        }
+        setScoreboardLoading(false);
+      })
+      .catch(() => {
+        setScoreboardError('Scoreboard unavailable — could not reach the API');
+        setScoreboardLoading(false);
+      });
+  }, []);
+
+  useEffect(() => {
+    fetchScoreboard();
+    const timer = setInterval(fetchScoreboard, 20000);
+    return () => clearInterval(timer);
+  }, [fetchScoreboard]);
+
+  const handleSubmitFlag = async () => {
+    if (!submitChallengeId || !submitFlag.trim()) return;
+    setSubmitLoading(true);
+    setSubmitResult(null);
+    setSubmitError(null);
+    try {
+      const res = await fetch('/api/ctf/challenges', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challengeId: submitChallengeId, flag: submitFlag.trim() })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setSubmitResult(`Flag accepted — ${data.points ?? 0} points for ${data.teamName || 'your team'} on ${submitChallengeId}`);
+        setSubmitFlag('');
+        // Standings change on a solve: refresh immediately, don't wait
+        // for the next 20s poll.
+        fetchScoreboard();
+      } else {
+        setSubmitError(data.error || `Flag submission failed (${res.status})`);
+      }
+    } catch {
+      setSubmitError('Flag submission failed — could not reach the API');
+    } finally {
+      setSubmitLoading(false);
+    }
+  };
 
   // Fetch challenges and active sandboxes
   useEffect(() => {
@@ -204,6 +360,228 @@ export default function CTFArenaPage() {
             <Clock className="w-4 h-4 text-cyan-400" />
             <span>Active Sandboxes: <strong className="text-white">{sandboxes.length}/3</strong></span>
           </div>
+        </div>
+      </div>
+
+      {/* Live Scoreboard — standings from GET /api/ctf/scoreboard, polled every 20s */}
+      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+          <h2 className="text-base font-bold text-white flex items-center gap-2">
+            🏆 Live Scoreboard
+            {scoreboard && (
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-950 border border-cyan-800 text-cyan-300">
+                {scoreboard.tournament.state} · {scoreboard.tournament.activeMode}
+              </span>
+            )}
+          </h2>
+          <span className="text-[11px] font-mono text-slate-500">
+            {scoreboardUpdatedAt
+              ? `Updated ${new Date(scoreboardUpdatedAt).toLocaleTimeString()} · refreshes every 20s`
+              : 'Polling every 20s'}
+          </span>
+        </div>
+
+        {scoreboardLoading && !scoreboard && !scoreboardError && (
+          <p className="text-xs font-mono text-slate-400">Loading scoreboard…</p>
+        )}
+
+        {scoreboardError && (
+          <div className="p-3 rounded-xl border border-rose-800 bg-rose-950/40 text-rose-300 font-mono text-xs">
+            Scoreboard unavailable: {scoreboardError}
+          </div>
+        )}
+
+        {scoreboard && scoreboard.tournament.totalTeams === 0 && (
+          <p className="text-xs font-mono text-slate-400">
+            No tournament running — no teams have registered yet. Standings will appear here once teams register and solves are scored.
+          </p>
+        )}
+
+        {scoreboard && scoreboard.tournament.totalTeams > 0 && (
+          <>
+            <div className="flex flex-wrap gap-4 text-xs font-mono text-slate-400">
+              <span>Teams: <strong className="text-white">{scoreboard.tournament.totalTeams}</strong></span>
+              <span>Solves: <strong className="text-white">{scoreboard.tournament.totalSolves}</strong></span>
+              <span>AD tick: <strong className="text-white">#{scoreboard.ad.currentTick}</strong></span>
+              <span>KoTH tick: <strong className="text-white">#{scoreboard.koth.currentTick}</strong></span>
+              {scoreboard.koth.hills.map((hill) => (
+                <span key={hill.id}>
+                  👑 {hill.name}: <strong className="text-amber-300">{hill.currentKingName || 'Unclaimed'}</strong>
+                  {hill.currentKingName && ` (${hill.totalReignTicks} ticks)`}
+                </span>
+              ))}
+            </div>
+
+            {/* Leaderboard */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs font-mono">
+                <thead>
+                  <tr className="text-left text-slate-500 border-b border-slate-800">
+                    <th className="py-1.5 pr-3">#</th>
+                    <th className="py-1.5 pr-3">Team</th>
+                    <th className="py-1.5 pr-3 text-right">Total</th>
+                    <th className="py-1.5 pr-3 text-right">Jeopardy</th>
+                    <th className="py-1.5 pr-3 text-right">AD Atk</th>
+                    <th className="py-1.5 pr-3 text-right">AD Def</th>
+                    <th className="py-1.5 pr-3 text-right">AD SLA</th>
+                    <th className="py-1.5 pr-3 text-right">KoTH</th>
+                    <th className="py-1.5 pr-3 text-right">Solves</th>
+                    <th className="py-1.5 text-right">Last Solve</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {scoreboard.leaderboard.map((entry) => (
+                    <tr key={entry.id} className="border-b border-slate-800/60 text-slate-300">
+                      <td className="py-1.5 pr-3 text-slate-500">{entry.rank}</td>
+                      <td className="py-1.5 pr-3 font-bold text-white">{entry.name}</td>
+                      <td className="py-1.5 pr-3 text-right font-bold text-amber-300">{entry.totalScore}</td>
+                      <td className="py-1.5 pr-3 text-right">{entry.jeopardyScore}</td>
+                      <td className="py-1.5 pr-3 text-right">{entry.adAttackScore}</td>
+                      <td className="py-1.5 pr-3 text-right">{entry.adDefenseScore}</td>
+                      <td className="py-1.5 pr-3 text-right">{entry.adSlaScore}</td>
+                      <td className="py-1.5 pr-3 text-right">{entry.kothScore}</td>
+                      <td className="py-1.5 pr-3 text-right">{entry.solvesCount}</td>
+                      <td className="py-1.5 text-right">{formatSolveTime(entry.lastSolveTimestamp)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Score curves (SVG from the scoreboard API, rendered unoptimized — it is already a finished image) */}
+            {scoreboard.svgChart && (
+              <div className="overflow-x-auto">
+                <Image
+                  src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(scoreboard.svgChart)}`}
+                  alt="Score progression over time"
+                  width={720}
+                  height={260}
+                  unoptimized
+                  className="max-w-full"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Recent solves */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold text-slate-300 font-mono">Recent Solves</h3>
+                {scoreboard.recentSolves.length === 0 ? (
+                  <p className="text-xs font-mono text-slate-500">No solves yet.</p>
+                ) : (
+                  <ul className="space-y-1 text-xs font-mono text-slate-300">
+                    {scoreboard.recentSolves.map((solve, i) => (
+                      <li key={`${solve.teamId}-${solve.challengeId}-${solve.timestamp}-${i}`} className="flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          <strong className="text-white">{solve.teamName}</strong> solved{' '}
+                          <span className="text-cyan-300">{solve.challengeName}</span>
+                          {solve.bloodBadge ? ` ${solve.bloodBadge}` : ''}
+                        </span>
+                        <span className="shrink-0 text-amber-300">+{solve.points} · {formatSolveTime(solve.timestamp)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {/* Announcements */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold text-slate-300 font-mono">Announcements</h3>
+                {scoreboard.announcements.length === 0 ? (
+                  <p className="text-xs font-mono text-slate-500">No announcements.</p>
+                ) : (
+                  <ul className="space-y-1.5 text-xs font-mono text-slate-300">
+                    {scoreboard.announcements.map((ann) => (
+                      <li key={ann.id}>
+                        <strong className="text-white">{ann.title}</strong>
+                        <span className="text-slate-400"> — {ann.content}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+
+            {/* Solve matrix */}
+            {scoreboard.solveMatrix.matrix.length > 0 && scoreboard.solveMatrix.challenges.length > 0 && (
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold text-slate-300 font-mono">Solve Matrix</h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs font-mono">
+                    <thead>
+                      <tr className="text-left text-slate-500 border-b border-slate-800">
+                        <th className="py-1.5 pr-3">Team</th>
+                        {scoreboard.solveMatrix.challenges.map((chal) => (
+                          <th key={chal.id} className="py-1.5 pr-3 text-center" title={chal.name}>{chal.id}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {scoreboard.solveMatrix.matrix.map((row) => (
+                        <tr key={row.teamId} className="border-b border-slate-800/60 text-slate-300">
+                          <td className="py-1.5 pr-3 font-bold text-white">{row.teamName}</td>
+                          {scoreboard.solveMatrix.challenges.map((chal) => {
+                            const cell = row.challenges[chal.id];
+                            return (
+                              <td key={chal.id} className="py-1.5 pr-3 text-center">
+                                {cell?.solved ? (
+                                  <span className="text-emerald-400" title={`${cell.points ?? 0} pts`}>
+                                    {cell.badge || '✔'}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-700">·</span>
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        {/* Flag submit — the scoring path (POST /api/ctf/challenges) */}
+        <div className="pt-3 border-t border-slate-800/80 space-y-2">
+          <h3 className="text-xs font-bold text-slate-300 font-mono">Submit a Flag</h3>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <select
+              value={submitChallengeId}
+              onChange={(e) => setSubmitChallengeId(e.target.value)}
+              className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 outline-none focus:border-amber-500"
+            >
+              <option value="">Select a challenge…</option>
+              {challenges.map((chal) => (
+                <option key={chal.id} value={chal.id}>{chal.name} ({chal.id})</option>
+              ))}
+            </select>
+            <input
+              value={submitFlag}
+              onChange={(e) => setSubmitFlag(e.target.value)}
+              placeholder="VIGILANTE{...}"
+              className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 outline-none focus:border-amber-500"
+            />
+            <button
+              onClick={handleSubmitFlag}
+              disabled={submitLoading || !submitChallengeId || !submitFlag.trim()}
+              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs font-mono transition-colors disabled:opacity-50"
+            >
+              {submitLoading ? 'Submitting…' : 'Submit Flag'}
+            </button>
+          </div>
+          {submitResult && (
+            <div className="p-3 rounded-xl border border-emerald-800 bg-emerald-950/40 text-emerald-300 font-mono text-xs">
+              {submitResult}
+            </div>
+          )}
+          {submitError && (
+            <div className="p-3 rounded-xl border border-rose-800 bg-rose-950/40 text-rose-300 font-mono text-xs">
+              {submitError}
+            </div>
+          )}
         </div>
       </div>
 

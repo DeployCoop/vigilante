@@ -1,4 +1,6 @@
 import { execa } from 'execa';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BaseModule } from '../base.js';
@@ -6,9 +8,40 @@ import { execStream } from '../../utils/exec.js';
 import { applyK8sTlsSecret } from '../../engine/certs.js';
 import { ensureNamespace } from '../../engine/k8s.js';
 import { resolveChartValuesArgs } from '../../engine/helm.js';
+import { getVigilanteConfigDir } from '../../engine/config.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// R44: pin the vendored chart version (Chart.yaml version: 1.0.0).
+export const WAZUH_CHART_VERSION = '1.0.0';
+
+// R06: the API password is generated once at install, persisted 0600
+// under the vigilante config dir, and reused on reinstall. It is never
+// printed or logged. The indexer/dashboard passwords cannot be
+// generated the same way — their bcrypt hashes in the chart's
+// files/internal_users.yml must match — so those stay operator-supplied
+// (the templates fail loudly when they are empty).
+export const WAZUH_API_PASSWORD_FILE = 'wazuh/api-password';
+
+export function getWazuhApiPasswordFile() {
+  return path.join(getVigilanteConfigDir(), WAZUH_API_PASSWORD_FILE);
+}
+
+export async function resolveWazuhApiPassword() {
+  const passwordFile = getWazuhApiPasswordFile();
+  try {
+    const existing = (await fs.readFile(passwordFile, 'utf8')).trim();
+    if (existing) return existing;
+  } catch {
+    // No stored password yet — generate one below.
+  }
+  // base64url: no ',' or '=' so it survives a helm --set value verbatim.
+  const password = crypto.randomBytes(24).toString('base64url');
+  await fs.mkdir(path.dirname(passwordFile), { recursive: true, mode: 0o700 });
+  await fs.writeFile(passwordFile, `${password}\n`, { mode: 0o600 });
+  return password;
+}
 
 export class WazuhModule extends BaseModule {
   constructor() {
@@ -76,18 +109,23 @@ export class WazuhModule extends BaseModule {
 
     const helmArgs = [
       'upgrade', '--install', releaseName, chartPath,
+      '--version', WAZUH_CHART_VERSION,
       '--namespace', targetNamespace,
       ...valuesArgs,
       '--set', `ingress.hosts[0].host=${ingressHost}`,
       '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`,
+      // R06: the API password is generated at install (no hash coupling,
+      // so it can be random); --set comes after the -f values so it wins
+      // over the empty default in the values files.
+      '--set', `credentials.apiPassword=${await resolveWazuhApiPassword()}`
     ];
 
     await execStream('helm', helmArgs, { onLog });
 
     if (onLog) {
       onLog(`[wazuh] Successfully deployed Wazuh in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
-      onLog('[wazuh] Dashboard login (upstream single-node demo): admin / SecretPassword');
+      onLog(`[wazuh] Dashboard login: admin (password from your values override — see README; API password stored at ${getWazuhApiPasswordFile()} (0600), never printed).`);
     }
   }
 
@@ -190,7 +228,7 @@ export class WazuhModule extends BaseModule {
         name: `Wazuh Dashboard (${targetNamespace})`,
         url: webUrl,
         namespace: targetNamespace,
-        description: 'Wazuh open-source XDR/SIEM dashboard (lab login admin / SecretPassword)'
+        description: 'Wazuh open-source XDR/SIEM dashboard (log in as admin with the password from your values override)'
       },
       {
         name: `Wazuh Indexer API (Internal, ${targetNamespace})`,

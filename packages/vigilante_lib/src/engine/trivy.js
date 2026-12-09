@@ -216,12 +216,20 @@ export async function runTrivyAudit(target, profileId = 'image', opts = {}) {
     rawOutput = JSON.stringify(parsedData);
   }
 
+  // R14: the native fallback only probes whether the image service is
+  // reachable — that is not a completed scan. Mark it synthetic with no
+  // runner (AGENTS.md Rule 4: never fabricate PASS) and an UNKNOWN status,
+  // following the nuclei.js/kubeaudit.js fallback convention.
+  const ranForReal = tool.runner === 'host' || tool.runner === 'docker';
   const record = {
     id: scanId,
     target,
     profile: profile.id,
     timestamp,
     ...parsedData,
+    synthetic: !ranForReal,
+    runner: ranForReal ? tool.runner : 'none',
+    status: ranForReal ? 'COMPLETED' : 'UNKNOWN',
     rawOutput
   };
 

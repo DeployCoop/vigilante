@@ -10,8 +10,8 @@ This document details all 12 modular security packages supported by **Vigilante*
 | :--- | :--- | :--- | :--- | :--- |
 | **`vigil-soc`** | AI SOC | AI-Native SOC Investigation & Multi-Agent Triage | `https://vigil.vigilante.local` | `admin` / `admin` |
 | **`vigil-local`** | Local SOC | Lightweight Local Agent Sandbox for Developers | `https://local.vigilante.local` | None |
-| **`opensearch`** | SIEM / Log | OpenSearch SIEM Analytics & Dashboards | `https://siem.vigilante.local` | `admin` / `Admin123456!` |
-| **`wazuh`** | XDR / SIEM | Wazuh Endpoint Security, Indexer & Manager | `https://wazuh.vigilante.local` | `admin` / `SecretPassword` |
+| **`opensearch`** | SIEM / Log | OpenSearch SIEM Analytics & Dashboards | `https://siem.vigilante.local` | `admin` / generated at install |
+| **`wazuh`** | XDR / SIEM | Wazuh Endpoint Security, Indexer & Manager | `https://wazuh.vigilante.local` | Operator-supplied (see profile) |
 | **`bloodhound`**| Attack Graph| BloodHound CE + Neo4j Active Directory/K8s Paths| `https://bloodhound.vigilante.local` | `admin` / `BloodHound123!` |
 | **`falco`** | Runtime | eBPF Kernel Threat Detection & Container Escapes | In-Cluster DaemonSet | N/A |
 | **`suricata`** | Network IDS | High-Speed Deep Packet Inspection & Threat Rules| In-Cluster DaemonSet / Ingress | N/A |
@@ -46,7 +46,7 @@ This document details all 12 modular security packages supported by **Vigilante*
   - OpenSearch Dashboards pre-configured with security analytics indices and SIGMA detection rule collections.
   - Automated threat ingestion pipeline mapped to SIEM indices.
 - **Ingress**: `https://siem.vigilante.local`
-- **Default Credentials**: `admin` / `Admin123456!`
+- **Credentials**: `admin` / generated at install (stored in `$XDG_CONFIG_HOME/vigilante/opensearch/admin-password`, mode 0600; never printed). The security plugin is on, so authentication is required.
 
 ---
 
@@ -58,10 +58,7 @@ This document details all 12 modular security packages supported by **Vigilante*
   - **Wazuh Dashboard**: Kibana-based web console for threat exploration.
   - Agent event port `1514/TCP`, enrollment port `1515/TCP`, and Manager API port `55000/TCP`.
 - **Ingress**: `https://wazuh.vigilante.local`
-- **Default Credentials**:
-  - Dashboard: `admin` / `SecretPassword`
-  - Internal Service Account: `kibanaserver` / `kibanaserver`
-  - Manager API: `wazuh-wui` / `MyS3cr37P450r.*-`
+- **Credentials**: operator-supplied — there are no defaults. Set `credentials.indexerPassword`, `credentials.dashboardPassword`, and `credentials.apiPassword` in your values override before installing (the API password is generated at install if unset). The indexer/dashboard passwords must match the bcrypt hashes in the chart's `files/internal_users.yml` — regenerate them with `htpasswd -bnBC 12 "" '<password>'` when you change a password.
 
 ---
 

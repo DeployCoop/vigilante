@@ -12,3 +12,11 @@ next-env.d.ts
 
 # GitNexus local index (see AGENTS.md)
 .gitnexus/
+
+# Secrets and local operator state (never commit)
+.env*
+*.pem
+config.yaml
+authz.yaml
+evidence/
+datalake/

@@ -3,6 +3,7 @@ import {
   generateCloudHoneytoken,
   plantDecoyBreadcrumbs,
   startCanaryWebhookListener,
+  signCanaryCallback,
   listActiveCanaries
 } from '../src/engine/deception.js';
 
@@ -34,9 +35,12 @@ async function runTests() {
   const trapListener = await startCanaryWebhookListener({ autoIsolate: true });
   console.log(`✔ Test 4a: Webhook listener active on port ${trapListener.port}`);
 
-  // Simulate an intruder sending a GET request with the canary ID
+  // Simulate an intruder sending a GET request with the canary ID. R18:
+  // the callback must carry the HMAC of the canary id under the
+  // listener's secret — an unsigned ?cid= is rejected, not tripped.
+  const trapSig = signCanaryCallback(trapListener.callbackSecret, awsToken.id);
   await new Promise((resolve, reject) => {
-    const req = http.get(`http://127.0.0.1:${trapListener.port}/canary?cid=${awsToken.id}`, (res) => {
+    const req = http.get(`http://127.0.0.1:${trapListener.port}/canary?cid=${awsToken.id}&sig=${trapSig}`, (res) => {
       let data = '';
       res.on('data', chunk => { data += chunk; });
       res.on('end', () => {

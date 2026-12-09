@@ -103,19 +103,51 @@ export async function checkHosts({
 }
 
 /**
+ * Validate one (ip, hostname) pair before it is written into the hosts
+ * file (R15). Block lines are written verbatim (as root on the sudo path):
+ * an unvalidated hostname containing a newline would inject arbitrary
+ * additional hosts entries. Validate, never sanitize silently.
+ */
+export function validateManagedEntry(ip, hostname) {
+  if (!net.isIP(ip)) {
+    throw new Error(`Invalid IP address '${ip}' for hosts block`);
+  }
+  if (!isValidHostname(hostname)) {
+    throw new Error(`Invalid hostname '${hostname}': expected a dotted hostname without whitespace`);
+  }
+}
+
+/**
+ * Keep only the entries that pass validation, dropping invalid ones with
+ * an onLog warning. Used for preserved entries read back out of the
+ * managed block itself: they live inside vigilante's own block, so
+ * dropping an invalid one repairs the block rather than destroying user
+ * data. Target entries are never filtered — they throw (see
+ * validateManagedEntry), because silently dropping a requested mapping
+ * would lie about the sync result.
+ */
+function filterValidManagedEntries(entries, onLog) {
+  const valid = [];
+  for (const e of entries) {
+    try {
+      validateManagedEntry(e.ip, e.hostname);
+      valid.push(e);
+    } catch (err) {
+      if (onLog) onLog(`[hostr] Dropping invalid preserved hosts entry '${e.ip} ${e.hostname}': ${err.message}`);
+    }
+  }
+  return valid;
+}
+
+/**
  * Generate managed block text for the target hostnames
  */
 export function generateManagedBlock(hostnames = [], ip = '127.0.0.1') {
-  // Block lines are written verbatim into the hosts file (as root on the
-  // sudo path): an unvalidated hostname containing a newline would inject
-  // arbitrary additional hosts entries. Validate, never sanitize silently.
   if (!net.isIP(ip)) {
     throw new Error(`Invalid IP address '${ip}' for hosts block`);
   }
   for (const h of hostnames) {
-    if (!isValidHostname(h)) {
-      throw new Error(`Invalid hostname '${h}': expected a dotted hostname without whitespace`);
-    }
+    validateManagedEntry(ip, h);
   }
   const lines = [
     BLOCK_START,
@@ -276,12 +308,24 @@ export async function syncHosts({
 } = {}) {
   const targetHosts = hostnames || getDomainHosts({ domain });
   const currentContent = await readHostsContent(hostsPath);
+  // Route every entry through the same validation as generateManagedBlock
+  // (R15): the old code built this block inline and bypassed it, so a
+  // newline in a domain/hostname or an invalid IP wrote arbitrary
+  // /etc/hosts lines as root. Target entries throw on invalid input;
+  // preserved entries are dropped with a warning (they live inside
+  // vigilante's own managed block, so dropping repairs it).
+  for (const h of targetHosts) {
+    validateManagedEntry(ip, h);
+  }
   // The managed block is shared by every instance: keep entries that
   // belong to OTHER domains (with their recorded IPs) and replace only
   // this domain's slice. Previously a sync rebuilt the block from the
   // current domain alone, evicting every other instance's mappings.
-  const preserved = extractManagedEntries(currentContent)
-    .filter(e => !hostnameBelongsToDomain(e.hostname, domain) && !targetHosts.includes(e.hostname));
+  const preserved = filterValidManagedEntries(
+    extractManagedEntries(currentContent)
+      .filter(e => !hostnameBelongsToDomain(e.hostname, domain) && !targetHosts.includes(e.hostname)),
+    onLog
+  );
   const newBlock = [
     BLOCK_START,
     ...targetHosts.map(h => `${ip} ${h}`),
@@ -352,7 +396,13 @@ export async function removeHosts({
       if (onLog) onLog(`[hostr] No managed entries for *.${domain} found in '${hostsPath}'.`);
       return { removed: false, reason: `No managed entries for domain '${domain}'`, domain };
     }
-    const remaining = allEntries.filter(e => !hostnameBelongsToDomain(e.hostname, domain));
+    // Rebuilt block must pass the same validation as a sync (R15):
+    // invalid preserved entries are dropped with a warning instead of
+    // being written back verbatim.
+    const remaining = filterValidManagedEntries(
+      allEntries.filter(e => !hostnameBelongsToDomain(e.hostname, domain)),
+      onLog
+    );
     const strippedScoped = stripManagedHostsBlocks(currentContent);
     const baseLines = [...strippedScoped.lines];
     while (baseLines.length > 0 && baseLines[baseLines.length - 1].trim() === '') {

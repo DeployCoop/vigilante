@@ -276,7 +276,8 @@ console.log('✔ Group 10 passed: instance metadata writes are serialized; no lo
 
 // ---------------------------------------------------------------------------
 // 11. evidence: triage total equals the returned artifact count;
-//     signaturePath names the signature file that exists.
+//     signaturePath names the signature file that exists; a forged
+//     signature file is signaturePresent but NOT isSigned (R41).
 // ---------------------------------------------------------------------------
 {
   const bundle = {
@@ -297,11 +298,15 @@ console.log('✔ Group 10 passed: instance metadata writes are serialized; no lo
   await fsp.writeFile(path.join(hostDir, 'sig-only.json.sig'), 'FAKESIG');
   const listed = await listHostEvidence('10.0.0.0/24', '192.0.2.10');
   const entry = listed.find(a => a.name === 'sig-only.json');
-  assert.ok(entry && entry.isSigned === true);
+  // R41: this group used to write a FAKE 'FAKESIG' and assert isSigned
+  // true, pinning the bug. isSigned now requires a valid signature;
+  // signaturePresent reports the file's existence.
+  assert.ok(entry && entry.isSigned === false, 'A forged .sig file must NOT be reported as signed');
+  assert.ok(entry.signaturePresent === true, 'A present .sig file must be reported as signaturePresent');
   assert.ok(entry.signaturePath.endsWith('sig-only.json.sig'), entry.signaturePath);
   assert.ok(fs.existsSync(entry.signaturePath));
 }
-console.log('✔ Group 11 passed: evidence counts are exact and signature paths point at real files.');
+console.log('✔ Group 11 passed: evidence counts are exact, signature paths point at real files, and a forged signature is unsigned.');
 
 // ---------------------------------------------------------------------------
 // 12. forensics: stream packet lengths match the byte totals, stream

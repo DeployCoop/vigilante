@@ -3,6 +3,7 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { TournamentEngine, TOURNAMENT_STATES } from 'vigilante_lib/engine/tournament.js';
 import { CHALLENGE_TEMPLATES } from 'vigilante_lib/engine/kctf.js';
+import { listHunts, loadHuntManifest } from 'vigilante_lib/engine/hunt.js';
 import { buildAiCtfChallengeCatalog } from 'vigilante_lib/engine/redairange.js';
 import { getVigilanteConfigDir, resolveCtfFlagSecret } from 'vigilante_lib/engine/config.js';
 import { errorMessage } from '@/lib/envelope';
@@ -74,6 +75,20 @@ export async function getTournamentEngine(): Promise<TournamentEngine> {
     }
   }
 
+  // Seed built-in hunt scenarios (static telemetry investigations):
+  // each finding registers as a tournament challenge worth
+  // HUNT_FINDING_POINTS. Registration runs before the state restore
+  // below, so saved solve counts for hunt findings restore by id like
+  // any other challenge. A hunt whose manifest fails to load is skipped
+  // with a warning — one broken hunt must not keep the arena down.
+  for (const meta of await listHunts()) {
+    try {
+      engine.registerHunt(await loadHuntManifest(meta.id));
+    } catch (err) {
+      console.warn('[tournament] Could not load hunt', meta.id, errorMessage(err));
+    }
+  }
+
   // Ensure tournament is active so submissions are processed
   engine.state = TOURNAMENT_STATES.ACTIVE;
   if (!engine.startTime) {
@@ -126,7 +141,12 @@ export async function persistTournamentState(engine: TournamentEngine): Promise<
     await fs.mkdir(path.dirname(file), { recursive: true });
     const tmp = `${file}.tmp`;
     const state = engine.exportState();
-    await fs.writeFile(tmp, JSON.stringify(state, null, 2), 'utf8');
+    // The state file holds team/challenge data and must not be
+    // world-readable: write the temp file at 0600 and chmod it before
+    // the rename (writeFile's mode only applies at creation, and the
+    // tmp file may already exist from an earlier run).
+    await fs.writeFile(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+    await fs.chmod(tmp, 0o600);
     await fs.rename(tmp, file);
   } catch (err: unknown) {
     console.warn('[tournament] Could not persist state:', errorMessage(err));

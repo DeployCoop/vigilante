@@ -33,8 +33,8 @@ async function runTests() {
   assert(result.containment.type === 'NETWORK_ISOLATION');
   const activeList = await listActiveContainments();
   const contained = activeList.find(c => c.containmentId === result.containment.containmentId);
-  assert(contained && contained.active === true, 'Containment record must be active in vault');
-  console.log(`✔ Test 2 passed: Automated SOAR containment confirmed active (${result.containment.containmentId}).`);
+  assert(contained && contained.status === 'STAGED' && contained.appliedToCluster === false, 'Containment record must be staged (not applied) in vault when no cluster is present');
+  console.log(`✔ Test 2 passed: Automated SOAR containment honestly staged (${result.containment.containmentId}).`);
 
   // Test 3: Verify NIST Incident Record Created
   const incidents = await listNistIncidents();

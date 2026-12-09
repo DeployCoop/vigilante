@@ -233,6 +233,104 @@ export async function matchCtiIndicators(indicatorsInput = [], options = {}) {
   return matches;
 }
 
+// R34: the ET Open ruleset is ~25MB today, so the download cap must exceed
+// it — 32 MiB leaves headroom while still bounding a runaway or hostile
+// response. fetchWithTimeout's other callers (Feodo/URLhaus) are NOT given
+// this cap: URLhaus payloads can be multi-MB and a shared default would
+// break them.
+export const MAX_SURICATA_RULES_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Fetch text with a hard size cap: the Content-Length is checked before
+ * reading, and the streamed body is cut off at maxBytes. Returns null on
+ * any fetch failure, including an oversized response.
+ * @param {string} url
+ * @param {number} [timeoutMs=10000]
+ * @param {number} [maxBytes=MAX_SURICATA_RULES_BYTES]
+ * @returns {Promise<string|null>} Body text, or null on failure
+ */
+export async function fetchTextCapped(url, timeoutMs = 10000, maxBytes = MAX_SURICATA_RULES_BYTES) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    const declared = res.headers.get('content-length');
+    if (declared !== null && Number(declared) > maxBytes) return null;
+    if (!res.body) {
+      const text = await res.text();
+      if (Buffer.byteLength(text, 'utf8') > maxBytes) return null;
+      return text;
+    }
+    const reader = res.body.getReader();
+    const chunks = [];
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.length;
+      if (received > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+// A Suricata rule line: an action, six header tokens, then a parenthesized
+// option block carrying at least msg: and sid:. Continuation lines end in
+// '\' and join with the next line. 'var' definitions and comments are
+// allowed; anything else is not a rule.
+const RULE_LINE_RE = /^(alert|drop|pass|reject|sdrop|log)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\([^)]*\bmsg\s*:[\s\S]*\bsid\s*:\s*\d+\s*;[^)]*\)/i;
+const VAR_LINE_RE = /^\s*var\s+\S+\s+\S+\s*$/i;
+const MAX_SURICATA_RULE_CHARS = 100000;
+
+/**
+ * Validate downloaded Suricata ruleset content before it is written to
+ * disk and later loaded by Suricata: every non-empty, non-comment line
+ * must parse as a rule line, a var definition, or a continuation of one.
+ * Returns a list of offending line numbers (empty = valid).
+ * @param {string} content
+ * @returns {number[]} 1-based line numbers that do not parse
+ */
+export function validateSuricataRulesContent(content) {
+  const badLines = [];
+  if (typeof content !== 'string' || content.length === 0) return [1];
+  const lines = content.split('\n');
+  // Join backslash continuations into logical lines first: a rule's
+  // option block (msg:/sid:) may span two physical lines, so validating
+  // each physical line alone would reject valid multi-line rules.
+  // badLines reports the physical line where a logical line starts.
+  const logicalLines = [];
+  let current = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (current === null) {
+      current = { text: line, startLine: i + 1 };
+    } else {
+      current.text += `\n${line}`;
+    }
+    if (line.trimEnd().endsWith('\\')) continue;
+    logicalLines.push(current);
+    current = null;
+  }
+  if (current !== null) logicalLines.push(current);
+  for (const { text, startLine } of logicalLines) {
+    const trimmed = text.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
+    if (trimmed.length > MAX_SURICATA_RULE_CHARS) {
+      badLines.push(startLine);
+      continue;
+    }
+    if (VAR_LINE_RE.test(trimmed)) continue;
+    if (RULE_LINE_RE.test(trimmed)) continue;
+    badLines.push(startLine);
+  }
+  return badLines;
+}
+
 /**
  * Download or update Emerging Threats (ET Open) rules for Suricata
  * @param {Object} [options]
@@ -252,17 +350,33 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
 `.trim();
 
   let ruleContent = defaultRules;
+  let source = 'baseline';
+  let validated = false;
+  let status = 'fallback';
   try {
-    const resp = await fetchWithTimeout('https://rules.emergingthreats.net/open/suricata-7.0.0/emerging-all.rules', 2500);
-    if (resp.ok) {
-      const text = await resp.text();
-      if (text.length > 1000) {
+    // R34: capped download (the old fetchWithTimeout + resp.text() read
+    // the whole body unbounded) + structural validation before anything
+    // is written to disk. A bad or oversized payload falls back to the
+    // baseline instead of landing an unparseable ruleset. No published
+    // checksum exists for the ET Open feed, so validation is the check.
+    // Timeout raised 2500ms -> 10000ms: a ~25MB ruleset cannot arrive
+    // inside 2.5s on most links, so the old value made remote sync
+    // nearly unreachable.
+    const text = await fetchTextCapped('https://rules.emergingthreats.net/open/suricata-7.0.0/emerging-all.rules', 10000, MAX_SURICATA_RULES_BYTES);
+    if (text && text.length > 1000) {
+      const badLines = validateSuricataRulesContent(text);
+      if (badLines.length === 0) {
         ruleContent = text;
+        source = 'remote';
+        validated = true;
+        status = 'synced';
         logger.info('CTI', `Updated Suricata signatures (${(text.length / 1024).toFixed(1)} KB)`);
+      } else {
+        logger.warn('CTI', `ET ruleset failed validation (${badLines.length} bad lines, first: ${badLines.slice(0, 5).join(',')}); using baseline rule set`);
       }
     }
   } catch (err) {
-    logger.warn('CTI', `Remote ET Open rules download timed out, using baseline rule set: ${err.message}`);
+    logger.warn('CTI', `Remote ET Open rules download failed, using baseline rule set: ${err.message}`);
   }
 
   await fs.writeFile(rulesFile, ruleContent, 'utf8');
@@ -276,6 +390,8 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
     ruleCount: ruleLines.length > 0 ? ruleLines.length : 4,
     sizeBytes: Buffer.byteLength(ruleContent, 'utf8'),
     updatedAt: new Date().toISOString(),
-    status: 'synced'
+    status,
+    source,
+    validated
   };
 }

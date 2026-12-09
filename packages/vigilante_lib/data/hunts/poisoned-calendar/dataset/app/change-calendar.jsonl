@@ -1,0 +1,3 @@
+{"timestamp": "2026-12-03T17:30:00.000Z", "ticket": "CHG-118", "title": "Rotate operator api-token", "owner": "patchbot", "approved_by": "dana.ruiz", "status": "approved", "window": "18:00-18:15 UTC"}
+{"timestamp": "2026-12-03T19:00:00.000Z", "ticket": "CHG-121", "title": "Nightly log sweep (sweepbot)", "owner": "sweepbot", "approved_by": "priya.shah", "status": "approved", "window": "20:00-21:00 UTC"}
+{"timestamp": "2026-12-03T20:30:00.000Z", "ticket": "CHG-124", "title": "Weekly report upload (reportbot)", "owner": "reportbot", "approved_by": "dana.ruiz", "status": "approved", "window": "21:00-21:15 UTC"}
