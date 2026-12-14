@@ -110,9 +110,14 @@ console.log('✔ Test 6 passed: List/spawn surfaces redact flag and manifest; in
   const oldPath = process.env.PATH;
   process.env.PATH = stubDir + ':' + oldPath;
   try {
+    // The kubectl stub fails every invocation, so spawn now rejects even
+    // earlier than the apply: getClusterContextArgs fails closed when the
+    // context cannot be resolved (no ambient-kubectl fallback). Either
+    // rejection proves the spawn failed honestly instead of fabricating
+    // success; which one fires depends on how far resolution gets.
     await assert.rejects(
       () => spawnEphemeralSandbox({ teamId: 'team_applyfail', challengeId: 'pwn-nsjail-echo', mock: false }),
-      /Kubernetes apply failed/
+      /Unable to resolve kubectl context|Kubernetes apply failed/
     );
   } finally {
     process.env.PATH = oldPath;

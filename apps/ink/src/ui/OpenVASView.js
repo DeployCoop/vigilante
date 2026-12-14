@@ -48,10 +48,17 @@ export const OpenVASView = memo(function OpenVASView({
 
   // Poll cluster health on mount
   const refreshStatus = useCallback(async () => {
-    const status = await checkOpenVasStatus({ namespace, clusterName });
-    setClusterStatus(status);
-    const creds = await getOpenVasCredentials({ namespace: status.namespace || namespace, clusterName });
-    if (creds) setCredentials(creds);
+    try {
+      const status = await checkOpenVasStatus({ namespace, clusterName });
+      setClusterStatus(status);
+      const creds = await getOpenVasCredentials({ namespace: status.namespace || namespace, clusterName });
+      if (creds) setCredentials(creds);
+    } catch (err) {
+      // No cluster / unresolved context: report Unknown in-view instead
+      // of an unhandled rejection killing the process (headless view
+      // commands must exit 0).
+      setClusterStatus({ installed: false, ready: false, reachable: false, status: 'Unknown', error: err.message, pods: [] });
+    }
   }, [namespace, clusterName]);
 
   // Load discovered hosts from saved Nmap scans
@@ -75,14 +82,14 @@ export const OpenVASView = memo(function OpenVASView({
           if (foundIdx !== -1) setSelectedHostIdx(foundIdx);
         }
       }
-    });
+    }).catch(() => {});
 
     // Check for prior reports
     listSavedOpenVasReports('local_network', initialTargetHost || '127.0.0.1').then(reports => {
       if (reports.length > 0) {
         setScanResult(reports[0]);
       }
-    });
+    }).catch(() => {});
   }, [refreshStatus, initialTargetHost]);
 
   // Execute scan

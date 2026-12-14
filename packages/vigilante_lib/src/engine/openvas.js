@@ -85,7 +85,16 @@ export async function getOpenVasCredentials({
   clusterName = 'vigilante-dev',
   provider = null
 } = {}) {
-  const ctxArgs = await getClusterContextArgs(clusterName, provider);
+  let ctxArgs;
+  try {
+    ctxArgs = await getClusterContextArgs(clusterName, provider);
+  } catch {
+    // Cluster unreachable / context unresolved (fail-closed resolver):
+    // credentials are simply unavailable, same as a missing Secret.
+    // Callers degrade on null — the view/API report not-configured and
+    // the scan path refuses to fall back to a default password.
+    return null;
+  }
   const candidateNamespaces = namespace ? [namespace] : ['openvas', 'default'];
 
   for (const ns of candidateNamespaces) {
@@ -183,9 +192,12 @@ export async function checkOpenVasStatus({
       }
     } catch (err) {
       if (namespace) {
+        // kubectl failed: install state is unknown, not "not installed".
         return {
           installed: false,
           ready: false,
+          reachable: false,
+          status: 'Unknown',
           pods: [],
           namespace: ns,
           error: err.message
