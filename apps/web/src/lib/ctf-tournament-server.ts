@@ -104,8 +104,10 @@ export async function getTournamentEngine(): Promise<TournamentEngine> {
       const saved = JSON.parse(raw);
       if (saved && Array.isArray(saved.teams)) {
         for (const t of saved.teams) {
-          // R29: legacy state files may carry plaintext team tokens.
-          const { token: _legacyToken, ...safeTeam } = t || {};
+          // R29: legacy state files may carry plaintext team tokens;
+          // strip the token before the team record enters the engine.
+          const safeTeam = { ...(t || {}) };
+          delete safeTeam.token;
           if (safeTeam.id) engine.teams.set(safeTeam.id, safeTeam);
         }
       }

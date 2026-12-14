@@ -67,32 +67,38 @@ export default function ArtexPage() {
   const [maxTurns, setMaxTurns] = useState(25);
   const [approvalMode, setApprovalMode] = useState<'human-in-the-loop' | 'auto'>('human-in-the-loop');
 
-  const refreshAll = useCallback(async () => {
-    try {
-      const [stRes, campRes, findRes] = await Promise.all([
-        fetch('/api/artex/status').then((r) => r.json()),
-        fetch('/api/artex/campaigns').then((r) => r.json()),
-        fetch('/api/artex/findings').then((r) => r.json())
-      ]);
-      // Surface partial/upstream failures instead of rendering them as
-      // Not Installed / Offline / 0 (V06); still show whatever data arrived.
-      if (stRes && (stRes.success || stRes.status)) setStatusData(stRes);
-      if (campRes && Array.isArray(campRes.campaigns)) setCampaigns(campRes.campaigns);
-      if (findRes && Array.isArray(findRes.findings)) setFindings(findRes.findings);
-      const problems = [
-        stRes?.success === false ? stRes.error || 'status request failed' : null,
-        stRes?.degraded ? 'ARTEX degraded or unreachable' : null,
-        campRes?.success === false ? campRes.error || 'campaigns request failed' : null,
-        findRes?.success === false
-          ? findRes.stale ? 'Showing stale cached findings (ARTEX unavailable)' : findRes.error || 'findings request failed'
-          : null
-      ].filter(Boolean);
-      setError(problems.length > 0 ? problems.join('; ') : null);
-    } catch {
-      setError('Failed to query ARTEX endpoints');
-    } finally {
-      setLoading(false);
-    }
+  // Promise-chain (not async/await) so the mount effect below performs no
+  // synchronous setState — every setState runs in a .then/.catch/.finally
+  // callback (react-hooks/set-state-in-effect; same pattern as falco/page).
+  // `loading` starts true via useState; handlers re-set it as needed.
+  const refreshAll = useCallback(() => {
+    return Promise.all([
+      fetch('/api/artex/status').then((r) => r.json()),
+      fetch('/api/artex/campaigns').then((r) => r.json()),
+      fetch('/api/artex/findings').then((r) => r.json())
+    ])
+      .then(([stRes, campRes, findRes]) => {
+        // Surface partial/upstream failures instead of rendering them as
+        // Not Installed / Offline / 0 (V06); still show whatever data arrived.
+        if (stRes && (stRes.success || stRes.status)) setStatusData(stRes);
+        if (campRes && Array.isArray(campRes.campaigns)) setCampaigns(campRes.campaigns);
+        if (findRes && Array.isArray(findRes.findings)) setFindings(findRes.findings);
+        const problems = [
+          stRes?.success === false ? stRes.error || 'status request failed' : null,
+          stRes?.degraded ? 'ARTEX degraded or unreachable' : null,
+          campRes?.success === false ? campRes.error || 'campaigns request failed' : null,
+          findRes?.success === false
+            ? findRes.stale ? 'Showing stale cached findings (ARTEX unavailable)' : findRes.error || 'findings request failed'
+            : null
+        ].filter(Boolean);
+        setError(problems.length > 0 ? problems.join('; ') : null);
+      })
+      .catch(() => {
+        setError('Failed to query ARTEX endpoints');
+      })
+      .finally(() => {
+        setLoading(false);
+      });
   }, []);
 
   useEffect(() => {

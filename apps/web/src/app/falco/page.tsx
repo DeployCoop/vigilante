@@ -1,10 +1,8 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import Link from 'next/link';
 import {
   ShieldCheck,
-  ShieldAlert,
   Terminal,
   Activity,
   Play,
@@ -12,17 +10,12 @@ import {
   CheckCircle2,
   AlertTriangle,
   FileCode,
-  Flame,
   Cpu,
-  Layers,
   Search,
-  ExternalLink,
   ChevronDown,
   ChevronRight,
   Shield,
   Zap,
-  Check,
-  Copy
 } from 'lucide-react';
 import { errorMessage } from '@/lib/envelope';
 
@@ -141,9 +134,6 @@ export default function FalcoDashboardPage() {
   const [validationLoading, setValidationLoading] = useState<boolean>(false);
   const [validationResult, setValidationResult] = useState<FalcoValidationResult | null>(null);
 
-  // Copied indicator
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
   // Loading flags start true via useState and are (re-)set by the button /
   // filter handlers that call these fetchers — never here, so the mount
   // effect below performs no synchronous setState (react-hooks/set-state-in-effect).
@@ -221,12 +211,6 @@ export default function FalcoDashboardPage() {
     } finally {
       setValidationLoading(false);
     }
-  };
-
-  const handleCopy = (text: string, key: string) => {
-    navigator.clipboard?.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 2000);
   };
 
   const filteredRules = rules.filter((r) => {
