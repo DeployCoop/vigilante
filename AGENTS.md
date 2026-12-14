@@ -76,8 +76,8 @@ vigilante/
 │   │   └── src/
 │   │       ├── app/              # 28 UI views (/event, /ctf, /battlestation, etc.) & 36 /api/* routes
 │   │       ├── components/       # AppShell, CommandPalette, AuthzProvider
-│   │       ├── lib/              # Server/client authz bridges (authz-server.ts, ability.ts)
-│   │       └── middleware.ts     # Fail-closed session/token authentication & route guard
+│   │       ├── lib/              # Server/client authz bridges (authz.ts, ability.tsx)
+│   │       └── middleware.ts     # CSRF/origin + optional token gate (mutating /api/*); page presence-check redirect
 │   └── githubio/                 # githubio — Next.js 16 (Turbopack) + MDX Documentation Site
 │       ├── public/images/        # Cyberpunk operative & badge artwork
 │       └── src/app/              # Landing page & 14 MDX documentation manuals (/docs/*)

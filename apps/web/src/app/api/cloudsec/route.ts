@@ -14,37 +14,11 @@ export async function GET(req: Request) {
   if (denied) return denied;
 
   try {
-    const mockWorkloads = [
-
-      {
-        metadata: {
-          name: 'payment-gateway',
-          namespace: 'prod',
-          annotations: { 'eks.amazonaws.com/role-arn': 'arn:aws:iam::123456789012:role/AdministratorAccess' }
-        }
-      },
-      {
-        metadata: {
-          name: 'report-pipeline',
-          namespace: 'data',
-          annotations: { 'iam.gke.io/gcp-service-account': 'analytics@corp.iam.gserviceaccount.com' }
-        }
-      },
-      {
-        metadata: {
-          name: 'auth-broker',
-          namespace: 'security',
-          annotations: { 'azure.workload.identity/client-id': '00000000-0000-0000-0000-000000000000' }
-        }
-      }
-    ];
-
-    const mockBuckets = [
-      { bucketName: 'prod-db-dumps', provider: 'AWS', isPublic: true, encryptionEnabled: false },
-      { bucketName: 'customer-contracts', provider: 'AWS', isPublic: false, encryptionEnabled: false },
-      { bucketName: 'app-assets', provider: 'GCP', isPublic: true, encryptionEnabled: true },
-      { bucketName: 'secure-vault-backups', provider: 'GCP', isPublic: false, encryptionEnabled: true }
-    ];
+    // V35: no mock workloads/buckets scored as real findings (a public
+    // prod-db-dumps bucket + AdministratorAccess role were previously
+    // returned unflagged). Empty until real cloud inventory is wired.
+    const mockWorkloads: unknown[] = [];
+    const mockBuckets: unknown[] = [];
 
     const idFindings = auditWorkloadIdentity(mockWorkloads);
     const storageFindings = auditCloudStorageExposure(mockBuckets);
@@ -52,6 +26,7 @@ export async function GET(req: Request) {
 
     return NextResponse.json({
       success: true,
+      synthetic: false,
       risk,
       idFindings,
       storageFindings,

@@ -213,13 +213,54 @@ export function extractSessionId(req: Request): string | null {
   }
 }
 
+function isLoopbackAddress(addr: string): boolean {
+  const a = addr.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/^::ffff:/, '');
+  if (a === '::1') return true;
+  const m = a.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  return !!m && Number(m[1]) === 127 && m.slice(1).every((o) => Number(o) <= 255);
+}
+
 /**
- * Check if request originated from loopback interface
+ * Check if request originated from loopback interface (V33).
+ *
+ * The Host header / request URL hostname is attacker-controlled and must
+ * never decide loopback trust: a remote client sending `Host: localhost`
+ * was previously classified as local board (empty-store bootstrap +
+ * loopback-scoped grants). Trust is decided only by the actual peer
+ * address when the runtime exposes one (`req.ip`, socket remoteAddress),
+ * or — when the operator has opted into a trusted proxy that overwrites
+ * forwarding headers (VIGILANTE_TRUST_PROXY=1) — the first
+ * x-forwarded-for hop. If no peer address is available this fails
+ * closed, unless the operator explicitly sets
+ * VIGILANTE_TRUST_LOOPBACK_HOST=1, which is only safe when the server is
+ * bound to loopback or a trusted proxy strips/sets Host itself.
  */
 export function isLocalBoardRequest(req: Request): boolean {
-  if (req.headers.get('x-forwarded-for') && process.env.VIGILANTE_TRUST_PROXY !== '1') {
+  const anyReq = req as unknown as {
+    ip?: unknown;
+    socket?: { remoteAddress?: unknown };
+    connection?: { remoteAddress?: unknown };
+  };
+  const peer =
+    (typeof anyReq.ip === 'string' && anyReq.ip) ||
+    (typeof anyReq.socket?.remoteAddress === 'string' && anyReq.socket.remoteAddress) ||
+    (typeof anyReq.connection?.remoteAddress === 'string' && anyReq.connection.remoteAddress) ||
+    null;
+  if (peer) return isLoopbackAddress(peer);
+
+  if (process.env.VIGILANTE_TRUST_PROXY === '1') {
+    const xff = req.headers.get('x-forwarded-for');
+    if (xff) return isLoopbackAddress(xff.split(',')[0]);
+    const realIp = req.headers.get('x-real-ip');
+    if (realIp) return isLoopbackAddress(realIp);
     return false;
   }
+  // Any forwarding header without proxy trust means a proxy/client chain
+  // we cannot verify — not loopback.
+  if (req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip')) {
+    return false;
+  }
+  if (process.env.VIGILANTE_TRUST_LOOPBACK_HOST !== '1') return false;
   let hostname = '';
   try {
     hostname = new URL(req.url).hostname;
@@ -261,25 +302,28 @@ export async function resolveAuthzContext(req: Request): Promise<AuthzContext> {
     return base;
   }
 
-  // 1. Browser session cookie
+  // 1. Browser session cookie. An expired session must not short-circuit
+  // token fallback (V45): remember it (so callers can clear the cookie)
+  // and keep trying the token/OIDC credentials below.
+  let expiredSession = false;
   const sessionId = extractSessionId(req);
   if (sessionId) {
     const res = resolvePrincipalBySession(loaded.store, sessionId);
     if (res.expired) {
-      return { ...base, expiredSession: true };
-    }
-    if (res.principal) {
+      expiredSession = true;
+    } else if (res.principal) {
       return { ...base, principal: res.principal, authMethod: 'session' };
     }
   }
+  const withExpired = { ...base, expiredSession };
 
   // 2. Token header
   const token = extractRequestToken(req);
-  if (!token) return base;
+  if (!token) return withExpired;
 
   const byToken = resolvePrincipalByToken(loaded.store, token);
   if (byToken) {
-    return { ...base, principal: byToken, authMethod: 'token' };
+    return { ...withExpired, principal: byToken, authMethod: 'token' };
   }
 
   // 3. Static bootstrap token (VIGILANTE_API_TOKEN)
@@ -301,7 +345,7 @@ export async function resolveAuthzContext(req: Request): Promise<AuthzContext> {
     } catch (err) {
       console.error('[authz] failed to materialize bootstrap-owner principal:', err);
     }
-    return { ...base, principal: BOOTSTRAP_OWNER_PRINCIPAL, authMethod: 'bootstrap' };
+    return { ...withExpired, principal: BOOTSTRAP_OWNER_PRINCIPAL, authMethod: 'bootstrap' };
   }
 
   // 4. OIDC JWT Bearer
@@ -309,12 +353,12 @@ export async function resolveAuthzContext(req: Request): Promise<AuthzContext> {
   if (oidc && token.split('.').length === 3) {
     const verified = await verifyOidcToken(token, loaded.store);
     if (verified) {
-      return { ...base, principal: verified, authMethod: 'oidc' };
+      return { ...withExpired, principal: verified, authMethod: 'oidc' };
     }
-    return { ...base, unknownPrincipal: true, authMethod: 'oidc' };
+    return { ...withExpired, unknownPrincipal: true, authMethod: 'oidc' };
   }
 
-  return base;
+  return withExpired;
 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +483,8 @@ export function recordAuthEvent(req: Request, event: string, principalId: string
 }
 
 export function readAuditEntries(limit = 200): AuditEntry[] {
+  // Clamp: a negative/NaN limit made slice(-limit) return odd windows.
+  limit = Number.isFinite(limit) ? Math.min(10000, Math.max(0, Math.floor(limit))) : 200;
   try {
     const base = getVigilanteAuditLogFile();
     const lines: string[] = [];

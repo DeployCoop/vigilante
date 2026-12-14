@@ -2,7 +2,7 @@ import { execa } from 'execa';
 import fsSync from 'node:fs';
 import { execStream, commandExists } from '../utils/exec.js';
 import { logger } from '../utils/logger.js';
-import { waitForApiServerReady, getClusterContextArgs, getKubeExecutionEnv, KUBECTL_TIMEOUT_MS } from './k8s.js';
+import { waitForApiServerReady, getClusterContextArgs, getKubeExecutionEnv, pickClusterContext, KUBECTL_TIMEOUT_MS } from './k8s.js';
 import { assertCliTarget } from './config.js';
 
 export { getClusterContextArgs, getKubeExecutionEnv, KUBECTL_TIMEOUT_MS };
@@ -111,30 +111,11 @@ export async function listK3sClusters() {
  * @returns {Promise<string|null>}
  */
 export async function resolveKubeContext(clusterName = 'axonwall-k3s', provider = null) {
+  let contexts;
   try {
     const kubeEnv = getKubeExecutionEnv();
     const { stdout } = await execa('kubectl', ['config', 'get-contexts', '-o', 'name'], { env: kubeEnv, timeout: KUBECTL_TIMEOUT_MS });
-    const contexts = stdout.split('\n').map(c => c.trim()).filter(Boolean);
-
-    if (provider === 'k3s') {
-      if (contexts.includes(`k3s-${clusterName}`)) return `k3s-${clusterName}`;
-      if (contexts.includes('k3s')) return 'k3s';
-      if (contexts.includes('default')) return 'default';
-      const { stdout: cur } = await execa('kubectl', ['config', 'current-context'], { env: kubeEnv, timeout: KUBECTL_TIMEOUT_MS });
-      return cur.trim() || null;
-    }
-
-    if (provider === 'k3d') {
-      return `k3d-${clusterName}`;
-    }
-
-    // Auto-detect based on context name precedence:
-    if (contexts.includes(`k3d-${clusterName}`)) return `k3d-${clusterName}`;
-    if (contexts.includes(`k3s-${clusterName}`)) return `k3s-${clusterName}`;
-    if (contexts.includes('k3s')) return 'k3s';
-    if (contexts.includes('default')) return 'default';
-    const { stdout: cur } = await execa('kubectl', ['config', 'current-context'], { env: kubeEnv, timeout: KUBECTL_TIMEOUT_MS });
-    return cur.trim() || 'default';
+    contexts = stdout.split('\n').map(c => c.trim()).filter(Boolean);
   } catch (err) {
     // M2: a failed context lookup must ERROR, never silently fall back
     // to 'default' (or 'k3d-<name>'). A bad KUBECONFIG used to resolve
@@ -144,6 +125,24 @@ export async function resolveKubeContext(clusterName = 'axonwall-k3s', provider 
     // error, MCP tools surface an SDK error); nothing here guesses.
     throw new Error(`Unable to resolve kubectl context for cluster '${clusterName}': ${err.message}`);
   }
+  // E2/E3: no-match throws the same way. Previously a readable
+  // kubeconfig with no matching context fell back to 'default' /
+  // current-context (whatever cluster was ambient), and the k3d
+  // branch returned 'k3d-<name>' without verifying it exists — so
+  // createK3sCluster could use-context a guessed cluster and
+  // getClusterInfo could probe/report a cluster that was never named.
+  // Provider is a hard constraint; the only 'default' accepted is the
+  // host k3s single-cluster kubeconfig (see pickClusterContext).
+  const picked = pickClusterContext(contexts, clusterName, provider);
+  if (!picked) {
+    throw new Error(
+      `No kubectl context found for cluster '${clusterName}'` +
+      `${provider ? ` (provider '${provider}')` : ''}. ` +
+      `Available contexts: ${contexts.length ? contexts.join(', ') : '(none)'}. ` +
+      'Refusing to fall back to the ambient current-context.'
+    );
+  }
+  return picked;
 }
 
 /**
@@ -152,11 +151,20 @@ export async function resolveKubeContext(clusterName = 'axonwall-k3s', provider 
  * @param {string} [provider='k3s']
  * @returns {string}
  */
-export function getClusterContext(clusterName = 'axonwall-k3s', provider = 'k3s') {
+export function getClusterContext(clusterName = 'axonwall-k3s', provider = null) {
+  // E3: no silent k3s default — a caller that omits provider on a k3d
+  // deployment used to get a k3s context name. This helper cannot
+  // verify existence (sync); prefer resolveKubeContext /
+  // getClusterContextArgs, which verify against kubeconfig and throw
+  // on no-match. Retained only for callers that must format the
+  // expected name for an explicitly known provider.
   if (provider === 'k3s') {
     return `k3s-${clusterName}`;
   }
-  return `k3d-${clusterName}`;
+  if (provider === 'k3d') {
+    return `k3d-${clusterName}`;
+  }
+  throw new Error(`getClusterContext: provider must be explicitly 'k3s' or 'k3d' (got '${provider}'); use resolveKubeContext() to auto-detect from kubeconfig.`);
 }
 
 /**
@@ -220,7 +228,7 @@ export async function createK3sCluster(clusterName = 'axonwall-k3s', options = {
   // Ensure Kubernetes API server is fully warmed up and responsive.
   // Its boolean used to be discarded, so a dead API server still
   // reported 'ready'.
-  const apiReady = await waitForApiServerReady(clusterName, readyTimeoutMs, onLog);
+  const apiReady = await waitForApiServerReady(clusterName, readyTimeoutMs, onLog, 'k3s');
 
   if (!nodesReady || !apiReady) {
     const reasons = [];
@@ -441,14 +449,14 @@ export async function createK3dCluster(clusterName = 'vigilante-dev', options = 
   let nodesReady = false;
   if (onLog) onLog('Waiting for Kubernetes nodes to reach Ready state...');
   try {
-    await execa('kubectl', ['wait', '--for=condition=Ready', 'nodes', '--all', '--timeout=120s'], { timeout: KUBECTL_WAIT_TIMEOUT_MS });
+    await execa('kubectl', ['--context', `k3d-${clusterName}`, 'wait', '--for=condition=Ready', 'nodes', '--all', '--timeout=120s'], { timeout: KUBECTL_WAIT_TIMEOUT_MS });
     nodesReady = true;
   } catch (err) {
     if (onLog) onLog(`Note: Nodes status check returned: ${err.message}`);
   }
 
   // Ensure Kubernetes API server is fully warmed up and responsive
-  const apiReady = await waitForApiServerReady(clusterName, readyTimeoutMs, onLog);
+  const apiReady = await waitForApiServerReady(clusterName, readyTimeoutMs, onLog, 'k3d');
 
   if (!nodesReady || !apiReady) {
     const reasons = [];
@@ -532,7 +540,7 @@ export async function getClusterInfo(clusterName = 'vigilante-dev', provider = n
       error: err.message
     };
   }
-  const isK3s = provider === 'k3s' || (targetContext && !targetContext.startsWith('k3d-'));
+  const isK3s = provider === 'k3s' || targetContext.startsWith('k3s-') || targetContext === 'k3s' || targetContext === 'default';
 
   if (isK3s) {
     const k3sClusters = await listK3sClusters();
@@ -562,7 +570,7 @@ export async function getClusterInfo(clusterName = 'vigilante-dev', provider = n
     let kubectlConnected = false;
 
     try {
-      const ctxArgs = targetContext ? ['--context', targetContext] : [];
+      const ctxArgs = ['--context', targetContext];
       const { stdout } = await execa('kubectl', [
         'get', 'nodes',
         ...ctxArgs,
@@ -618,7 +626,7 @@ export async function getClusterInfo(clusterName = 'vigilante-dev', provider = n
 
   if (cluster.serversRunning > 0) {
     try {
-      const ctxArgs = targetContext ? ['--context', targetContext] : ['--context', `k3d-${clusterName}`];
+      const ctxArgs = ['--context', targetContext];
       const { stdout } = await execa('kubectl', [
         'get', 'nodes',
         ...ctxArgs,

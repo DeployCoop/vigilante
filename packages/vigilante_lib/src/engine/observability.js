@@ -12,8 +12,8 @@ import { EventEmitter } from 'node:events';
  */
 export class ObservabilityRingBuffer {
   constructor(capacity = 1000) {
-    if (capacity <= 0) {
-      throw new Error('Capacity must be a positive integer');
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100000) {
+      throw new Error('Capacity must be an integer in 1..100000');
     }
     this.capacity = capacity;
     this.buffer = new Array(capacity);
@@ -303,19 +303,29 @@ function isPrivateIp(ip) {
 }
 
 /**
- * Stream live observability events (synthetic/eBPF probe harness)
+ * Stream SIMULATED observability events (synthetic harness, NOT real eBPF;
+ * every event carries synthetic:true, source:'simulated-ebpf')
  * @param {Object} options - { intervalMs, maxEvents, capacity }
  * @param {Function} onEvent - Callback invoked on each event
  * @returns {Object} Stream controller { stop: Function, ringBuffer: ObservabilityRingBuffer }
  */
 export function streamLiveEvents(options = {}, onEvent) {
   const emitter = new EventEmitter();
-  const ringBuffer = new ObservabilityRingBuffer(options.capacity || 500);
-  const intervalMs = options.intervalMs || 500;
+  // R53: validate sizing — huge capacity was an allocation DoS and
+  // intervalMs:0 a tight loop. Events are synthetic (see evt.synthetic).
+  const capacity = options.capacity ?? 500;
+  const intervalMs = options.intervalMs ?? 500;
+  if (!Number.isInteger(intervalMs) || intervalMs < 10 || intervalMs > 60000) {
+    throw new Error('intervalMs must be an integer in 10..60000');
+  }
+  const ringBuffer = new ObservabilityRingBuffer(capacity);
   // M-events: maxEvents was documented but ignored, so a stream never
   // stopped on its own and a dropped controller leaked the interval
   // forever. Default 1000 events, then the stream stops itself.
   const maxEvents = options.maxEvents ?? 1000;
+  if (!Number.isInteger(maxEvents) || maxEvents < 1 || maxEvents > 100000) {
+    throw new Error('maxEvents must be an integer in 1..100000');
+  }
   let active = true;
   let timer = null;
   let delivered = 0;
@@ -336,6 +346,9 @@ export function streamLiveEvents(options = {}, onEvent) {
     const namespace = namespaces[Math.floor(Math.random() * namespaces.length)];
 
     const evt = {
+      // R53: fabricated telemetry must be unmistakable.
+      synthetic: true,
+      source: 'simulated-ebpf',
       syscall,
       pod,
       namespace,

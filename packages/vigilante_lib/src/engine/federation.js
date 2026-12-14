@@ -36,7 +36,9 @@ export async function createFederationNode(nodeConfig = {}) {
       const data = JSON.parse(await fs.readFile(nodeFile, 'utf8'));
       if (nodeConfig.peers && Array.isArray(nodeConfig.peers)) {
         data.peers = Array.from(new Set([...(data.peers || []), ...nodeConfig.peers]));
-        await fs.writeFile(nodeFile, JSON.stringify(data, null, 2), 'utf8');
+        // node.json holds the private key: keep 0600 on rewrite too.
+        await fs.writeFile(nodeFile, JSON.stringify(data, null, 2), { mode: 0o600, encoding: 'utf8' });
+        await fs.chmod(nodeFile, 0o600).catch(() => {});
       }
       return data;
     } catch {
@@ -374,7 +376,7 @@ export async function ingestFederatedThreatRecord(signedRecord, options = {}) {
   };
 
   const threatFilePath = path.join(threatsDir, `${recordId}.json`);
-  await fs.writeFile(threatFilePath, JSON.stringify(storedRecord, null, 2), 'utf8');
+  await fs.writeFile(threatFilePath, JSON.stringify(storedRecord, null, 2), { mode: 0o600, encoding: 'utf8' });
 
   logger.info('FEDERATION', `Successfully ingested federated threat ${recordId} [${indicator}]. Actions executed: ${actionsTaken.length}`);
 

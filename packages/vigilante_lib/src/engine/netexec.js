@@ -237,13 +237,40 @@ export async function runNetexecAudit(target, profileId = 'smb-signing', opts = 
         findings = parseNetexecOutput(rawOutput);
       }
     } else if (tool.runner === 'docker') {
+      // R50 follow-up: the staged password file lives on the host, and
+      // the container cannot see it — passing the host path to -p made
+      // password auth fail inside the container. Bind-mount the netexec
+      // dir read-only and rewrite the staged path for the container, so
+      // the secret still never appears on argv. An operator-managed
+      // passwordFile outside the netexec dir is staged as a 0600 copy
+      // inside it first, for the same reason; a missing operator file
+      // fails loudly here instead of silently running a passwordless scan.
+      let dockerScanOpts = scanOpts;
+      let dockerMountArgs = [];
+      let dockerPasswordCleanup = async () => {};
+      if (staged.passwordArg !== null) {
+        const containerNetexecDir = '/vigilante-netexec';
+        dockerMountArgs = ['-v', `${netexecDir}:${containerNetexecDir}:ro`];
+        if (staged.passwordArg.startsWith(netexecDir + path.sep)) {
+          dockerScanOpts = { ...scanOpts, password: staged.passwordArg.replace(netexecDir, containerNetexecDir) };
+        } else {
+          const copyName = `netexec-pass-docker-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`;
+          const copyPath = path.join(netexecDir, copyName);
+          await fs.copyFile(staged.passwordArg, copyPath);
+          await fs.chmod(copyPath, 0o600);
+          dockerScanOpts = { ...scanOpts, password: path.join(containerNetexecDir, copyName) };
+          dockerPasswordCleanup = async () => { await fs.unlink(copyPath).catch(() => {}); };
+        }
+      }
       try {
-        const res = await execa('docker', ['run', '--rm', 'netexec/netexec:latest', ...profile.buildArgs(target, scanOpts)], { timeout: DEFAULT_NETEXEC_TIMEOUT_MS, maxBuffer: NETEXEC_MAX_BUFFER_BYTES });
+        const res = await execa('docker', ['run', '--rm', ...dockerMountArgs, 'netexec/netexec:latest', ...profile.buildArgs(target, dockerScanOpts)], { timeout: DEFAULT_NETEXEC_TIMEOUT_MS, maxBuffer: NETEXEC_MAX_BUFFER_BYTES });
         rawOutput = res.stdout;
         findings = parseNetexecOutput(rawOutput);
       } catch (err) {
         rawOutput = err.stdout || '';
         findings = parseNetexecOutput(rawOutput);
+      } finally {
+        await dockerPasswordCleanup();
       }
     } else {
       // Native protocol reachability fallback (R50: marked synthetic below)

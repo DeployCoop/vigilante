@@ -59,6 +59,46 @@ export function escapeLdapDnValue(value) {
   return out;
 }
 
+/**
+ * Parse the first RDN of a DN (RFC 4514): handles escaped commas and
+ * other escaped chars, \XX hex escapes, and multi-valued RDNs (a+b).
+ * The old /^cn=([^,]+)/ regex truncated values at escaped commas, so
+ * 'cn=ops\,eu,ou=groups' mapped to group 'ops\' (V31).
+ * @returns {{attr: string, value: string} | null}
+ */
+export function parseLdapDnFirstRdn(dn) {
+  const s = String(dn || '').trim();
+  if (!s) return null;
+  // First unescaped '=' separates attr from value.
+  let eq = -1;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') { i++; continue; }
+    if (s[i] === '=') { eq = i; break; }
+    if (s[i] === ',' || s[i] === '+') break;
+  }
+  if (eq === -1) return null;
+  const attr = s.slice(0, eq).trim().toLowerCase();
+  if (!attr) return null;
+  const bytes = [];
+  for (let i = eq + 1; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      const hex = s.slice(i + 1, i + 3);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        bytes.push(parseInt(hex, 16));
+        i += 2;
+      } else if (i + 1 < s.length) {
+        for (const b of Buffer.from(s[i + 1], 'utf8')) bytes.push(b);
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === ',' || ch === '+') break;
+    for (const b of Buffer.from(ch, 'utf8')) bytes.push(b);
+  }
+  return { attr, value: Buffer.from(bytes).toString('utf8').trim() };
+}
+
 function splitCsv(val) {
   if (!val) return [];
   if (Array.isArray(val)) return val.map(x => String(x).trim()).filter(Boolean);
@@ -170,9 +210,17 @@ export function resolveVigilanteLdapConfig(overrides = {}) {
         yamlLdap?.bindDn ||
         '';
 
+  // V29: an overridden URI must not inherit the stored bind password.
+  // Mixing sources let a caller point `uri` at an attacker server and
+  // exfiltrate the configured bind password on bind. If the caller
+  // overrides the target, they must also supply the password for it;
+  // otherwise the password is dropped (bind then fails closed as
+  // half-configured rather than leaking).
   const bindPassword =
     overrides.bindPassword !== undefined
       ? overrides.bindPassword
+      : overrides.uri
+      ? ''
       : envBindPassword ||
         fileBinding?.bindPassword ||
         yamlLdap?.bindPassword ||
@@ -377,8 +425,8 @@ export function mapLdapGroupsToRole(groups = [], roleMapping = DEFAULT_ROLE_MAPP
   const normalized = new Set(
     (groups || []).map(g => {
       const s = String(g).trim();
-      const match = /^cn=([^,]+)/i.exec(s);
-      return (match ? match[1] : s).toLowerCase();
+      const rdn = parseLdapDnFirstRdn(s);
+      return (rdn && rdn.attr === 'cn' ? rdn.value : s).toLowerCase();
     })
   );
 
@@ -601,10 +649,27 @@ function buildUnbindRequest(messageId) {
 }
 
 export function parseLdapTarget(uri) {
-  const u = new URL(uri.includes('://') ? uri : `ldap://${uri}`);
+  // V29: only ldap:/ldaps: are LDAP. Any other scheme used to be
+  // silently treated as plain LDAP (so https://host became a cleartext
+  // bind to host:389), and userinfo/path/query were silently ignored.
+  const raw = String(uri || '').trim();
+  if (!raw) throw new Error('LDAP URI is required.');
+  const u = new URL(raw.includes('://') ? raw : `ldap://${raw}`);
+  if (u.protocol !== 'ldap:' && u.protocol !== 'ldaps:') {
+    throw new Error(`Unsupported LDAP URI scheme '${u.protocol}': expected ldap:// or ldaps://.`);
+  }
+  if (u.username || u.password) {
+    throw new Error('LDAP URI must not contain userinfo credentials; configure bindDN/bindPassword separately.');
+  }
+  if ((u.pathname && u.pathname !== '/') || u.search || u.hash) {
+    throw new Error('LDAP URI must not contain a path, query, or fragment (they would be silently ignored).');
+  }
   const isTls = u.protocol === 'ldaps:';
   const host = u.hostname || '127.0.0.1';
   const port = u.port ? Number(u.port) : isTls ? 636 : 389;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid LDAP port '${u.port}'.`);
+  }
   return { isTls, host, port };
 }
 
@@ -676,6 +741,15 @@ class MinimalLdapSession {
       this.socket.on('error', onError);
       this.socket.on('data', chunk => {
         this.buffer = Buffer.concat([this.buffer, chunk]);
+        // V30: cap the BER buffer. A hostile/broken server could grow
+        // it unboundedly by never completing a message.
+        if (this.buffer.length > 16 * 1024 * 1024) {
+          const p = this.pending;
+          this.pending = null;
+          if (p) { clearTimeout(p.timer); p.reject(new Error('LDAP response exceeded 16 MiB cap; aborting.')); }
+          this.close();
+          return;
+        }
         this._drainBuffer();
       });
       this.socket.on('close', () => {
@@ -699,6 +773,18 @@ class MinimalLdapSession {
       const opEl = children[1];
 
       if (!this.pending) continue;
+
+      if (opEl.tag === 0x73 && this.pending.type === 'search') {
+        // V18: SearchResultReference (referral). Ignoring referrals
+        // silently returned a partial entry set, which the sync
+        // reconciler read as "everyone else was removed" and mass-
+        // deactivated. Referrals are an error, never partial success.
+        const p = this.pending;
+        this.pending = null;
+        clearTimeout(p.timer);
+        p.reject(new Error('LDAP search returned a referral (SearchResultReference); refusing partial results. Configure a search base that does not require referral chasing.'));
+        continue;
+      }
 
       if (opEl.tag === 0x61 && this.pending.type === 'bind') {
         // BindResponse [APPLICATION 1]
@@ -724,6 +810,13 @@ class MinimalLdapSession {
               attrs[attrName] = valEls.map(v => v.value.toString('utf8'));
             }
           }
+        }
+        if (this.pending.entries.length >= 100000) {
+          const p = this.pending;
+          this.pending = null;
+          clearTimeout(p.timer);
+          p.reject(new Error('LDAP search exceeded 100000 entries; aborting.'));
+          continue;
         }
         this.pending.entries.push({ dn: objectName, attributes: attrs });
       } else if (opEl.tag === 0x65 && this.pending.type === 'search') {
@@ -815,6 +908,15 @@ export async function authenticateLdapUser(username, password, configOverrides =
       ok: false,
       code: 'LDAP_DISABLED',
       error: 'OpenLDAP authentication is not enabled.'
+    };
+  }
+  // V18: half-configured service bind must fail closed, not silently
+  // change the auth path (anonymous/direct-DN) the operator configured.
+  if (Boolean(cfg.bindDN) !== Boolean(cfg.bindPassword)) {
+    return {
+      ok: false,
+      code: 'SERVICE_BIND_INCOMPLETE',
+      error: 'LDAP bindDN and bindPassword must be configured together.'
     };
   }
 
@@ -959,8 +1061,8 @@ export async function authenticateLdapUser(username, password, configOverrides =
       new Set(
         groups
           .map(g => {
-            const m = /^cn=([^,]+)/i.exec(String(g).trim());
-            return m ? m[1] : String(g).trim();
+            const rdn = parseLdapDnFirstRdn(String(g).trim());
+            return rdn && rdn.attr === 'cn' ? rdn.value : String(g).trim();
           })
           .filter(Boolean)
       )
@@ -1051,15 +1153,19 @@ export async function getVigilanteLdapStatus(configOverrides = {}) {
 function extractCnName(rawGroupValue) {
   const trimmed = String(rawGroupValue || '').trim();
   if (!trimmed) return '';
-  const match = /^cn=([^,]+)/i.exec(trimmed);
-  return match ? match[1].trim() : trimmed;
+  const rdn = parseLdapDnFirstRdn(trimmed);
+  return rdn && rdn.attr === 'cn' ? rdn.value : trimmed;
 }
 
 function extractUsernameFromMemberDn(rawMemberDn) {
   const trimmed = String(rawMemberDn || '').trim();
   if (!trimmed) return '';
-  const uidMatch = /^(?:uid|cn)=([^,]+)/i.exec(trimmed);
-  return uidMatch ? uidMatch[1].trim() : trimmed;
+  const rdn = parseLdapDnFirstRdn(trimmed);
+  // Only uid=/cn= RDNs name a user; other RDN types (ou=, dc=) do not,
+  // and must not be mistaken for a username (V31).
+  if (rdn && (rdn.attr === 'uid' || rdn.attr === 'cn')) return rdn.value;
+  if (rdn) return '';
+  return trimmed;
 }
 
 function extractMemberUsernamesFromGroupEntry(entry) {
@@ -1083,6 +1189,17 @@ async function withAuthenticatedLdapSession(configOverrides, fn) {
       ok: false,
       code: 'LDAP_DISABLED',
       error: 'OpenLDAP integration is not enabled.'
+    };
+  }
+
+  // V18: half-configured bind fails closed. Previously bindDN without
+  // a password (or vice versa) silently fell back to anonymous search,
+  // whose ACL-hidden empty result then mass-deactivated synced users.
+  if (Boolean(cfg.bindDN) !== Boolean(cfg.bindPassword)) {
+    return {
+      ok: false,
+      code: 'SERVICE_BIND_INCOMPLETE',
+      error: 'LDAP bindDN and bindPassword must be configured together; refusing anonymous fallback.'
     };
   }
 
@@ -1187,23 +1304,36 @@ export async function listLdapUsersForVigilSync(configOverrides = {}) {
       };
     }
 
-    const groupMembersMap = new Map();
+    // V24/V31: group CNs and member uids match case-insensitively
+    // (LDAP caseIgnoreMatch). Keying by exact case meant a CN case
+    // difference ('Vigil' vs 'vigil') silently emptied the group.
+    // Canonical CN (first-seen spelling) is preserved for output.
+    const groupMembersMap = new Map(); // lowerCn -> { cn, members:Set<lowerUid>, memberNames:Map<lowerUid,uid> }
+    const ensureGroup = (cn) => {
+      const key = cn.toLowerCase();
+      if (!groupMembersMap.has(key)) {
+        groupMembersMap.set(key, { cn, members: new Set(), memberNames: new Map() });
+      }
+      return groupMembersMap.get(key);
+    };
+    const addMember = (group, uid) => {
+      const key = uid.toLowerCase();
+      group.members.add(key);
+      if (!group.memberNames.has(key)) group.memberNames.set(key, uid);
+    };
     for (const entry of groupRes.entries || []) {
       const cn = entry.attributes?.cn?.[0] ? String(entry.attributes.cn[0]).trim() : '';
       if (!cn) continue;
-      if (!groupMembersMap.has(cn)) {
-        groupMembersMap.set(cn, new Set());
-      }
-      const set = groupMembersMap.get(cn);
+      const group = ensureGroup(cn);
       for (const m of extractMemberUsernamesFromGroupEntry(entry)) {
-        set.add(m);
+        addMember(group, m);
       }
     }
 
     const userRes = await session.search(
       cfg.userSearchBase,
       '(uid=*)',
-      ['uid', 'cn', 'displayName', 'mail', 'memberOf', 'pwdAccountLockedTime'],
+      ['uid', 'cn', 'displayName', 'mail', 'memberOf', 'pwdAccountLockedTime', 'nsAccountLock', 'shadowExpire'],
       { sizeLimit: 0 }
     );
     if (userRes.resultCode !== 0) {
@@ -1215,25 +1345,35 @@ export async function listLdapUsersForVigilSync(configOverrides = {}) {
     }
 
     const users = [];
+    const seenUids = new Map(); // lowerUid -> dn (V31 duplicate detection)
     for (const entry of userRes.entries || []) {
       const attrs = entry.attributes || {};
       const uid = attrs.uid?.[0] ? String(attrs.uid[0]).trim() : '';
       if (!uid) continue;
+      // V31: duplicate uids (case-insensitive) silently overwrote each
+      // other downstream, inheriting the other entry's groups/roles.
+      const uidKey = uid.toLowerCase();
+      if (seenUids.has(uidKey)) {
+        return {
+          ok: false,
+          code: 'LDAP_DUPLICATE_UID',
+          error: `Duplicate LDAP uid '${uid}' (${seenUids.get(uidKey)} and ${entry.dn}); refusing to sync ambiguous identities.`
+        };
+      }
+      seenUids.set(uidKey, entry.dn);
 
       const userGroups = new Set();
       for (const mo of attrs.memberof || []) {
         const cn = extractCnName(mo);
         if (cn) {
-          userGroups.add(cn);
-          if (!groupMembersMap.has(cn)) {
-            groupMembersMap.set(cn, new Set());
-          }
-          groupMembersMap.get(cn).add(uid);
+          const group = ensureGroup(cn);
+          userGroups.add(group.cn);
+          addMember(group, uid);
         }
       }
-      for (const [groupCn, memberSet] of groupMembersMap.entries()) {
-        if (memberSet.has(uid)) {
-          userGroups.add(groupCn);
+      for (const group of groupMembersMap.values()) {
+        if (group.members.has(uidKey)) {
+          userGroups.add(group.cn);
         }
       }
 
@@ -1242,7 +1382,15 @@ export async function listLdapUsersForVigilSync(configOverrides = {}) {
         (attrs.cn && attrs.cn[0]) ||
         uid;
       const email = attrs.mail && attrs.mail[0] ? String(attrs.mail[0]).trim() : '';
-      const locked = Boolean(attrs.pwdaccountlockedtime && attrs.pwdaccountlockedtime.length > 0);
+      // Locked/disabled: ppolicy lock, 389-ds nsAccountLock, or an
+      // expired shadow account all mean "not an active user" (V31).
+      const locked = Boolean(
+        (attrs.pwdaccountlockedtime && attrs.pwdaccountlockedtime.length > 0) ||
+        String(attrs.nsaccountlock?.[0] || '').trim().toLowerCase() === 'true' ||
+        (attrs.shadowexpire?.[0] !== undefined &&
+          Number(attrs.shadowexpire[0]) > 0 &&
+          Number(attrs.shadowexpire[0]) * 86400000 < Date.now())
+      );
       const groups = Array.from(userGroups).sort();
 
       users.push({
@@ -1252,24 +1400,29 @@ export async function listLdapUsersForVigilSync(configOverrides = {}) {
         email,
         locked,
         groups,
-        inVigilGroup: groups.includes(vigilGroup)
+        inVigilGroup: groups.some(g => g.toLowerCase() === vigilGroup.toLowerCase())
       });
     }
 
     users.sort((a, b) => a.username.localeCompare(b.username));
 
     const groupsObj = {};
-    for (const [cn, memberSet] of groupMembersMap.entries()) {
-      groupsObj[cn] = Array.from(memberSet).sort();
+    for (const group of groupMembersMap.values()) {
+      groupsObj[group.cn] = Array.from(group.members)
+        .map(k => group.memberNames.get(k) || k)
+        .sort();
     }
+    const vigilGroupEntry = groupMembersMap.get(vigilGroup.toLowerCase());
 
     return {
       ok: true,
       baseDN: cfg.baseDN,
       vigilGroup,
-      vigilGroupFound: groupMembersMap.has(vigilGroup),
+      vigilGroupFound: Boolean(vigilGroupEntry),
       users,
-      vigilMembers: groupsObj[vigilGroup] || [],
+      vigilMembers: vigilGroupEntry
+        ? Array.from(vigilGroupEntry.members).map(k => vigilGroupEntry.memberNames.get(k) || k).sort()
+        : [],
       groups: groupsObj,
       source: cfg.source
     };

@@ -286,10 +286,9 @@ export async function checkOllamaHealth(host = null) {
       method: 'GET',
       signal: controller.signal
     });
-    clearTimeout(timeoutId);
-
     if (res.ok) {
       const data = await readCappedJson(res, { what: 'Ollama version response' });
+      clearTimeout(timeoutId);
       return { ok: true, version: data.version || 'unknown' };
     }
     return { ok: false, error: `HTTP ${res.status}: ${res.statusText}` };
@@ -316,13 +315,13 @@ export async function listOllamaModels(host = null) {
       method: 'GET',
       signal: controller.signal
     });
-    clearTimeout(timeoutId);
 
     if (!res.ok) {
       throw new Error(`Ollama returned status ${res.status}`);
     }
 
     const data = await readCappedJson(res, { what: 'Ollama model list' });
+    clearTimeout(timeoutId);
     const rawModels = data.models || [];
 
     return rawModels.map((m) => {

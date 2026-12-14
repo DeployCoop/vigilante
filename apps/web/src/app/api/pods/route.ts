@@ -4,58 +4,87 @@ import { loadConfig } from 'vigilante_lib/engine/config.js';
 import { resolveKubeContext } from 'vigilante_lib/engine/cluster.js';
 import { execa } from 'execa';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage, publicErrorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
+
+// DNS-1123 label (namespace, container) / subdomain (pod name). Rejecting
+// anything else — in particular a leading '-' — stops kubectl flag
+// injection through positional arguments (V41); execa's arg array only
+// prevents shell injection.
+const DNS_LABEL = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+const DNS_SUBDOMAIN = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/;
+
+function validName(value: string | null, re: RegExp, max: number): boolean {
+  return !!value && value.length <= max && !value.startsWith('-') && re.test(value);
+}
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const namespace = searchParams.get('namespace') || null;
+  const podName = searchParams.get('pod');
+  const action = searchParams.get('action'); // 'describe' | 'logs'
+  const container = searchParams.get('container') || undefined;
 
-  const denied = await authorizeRequest(request, 'cluster:read', namespace ? { namespace } : undefined);
+  // V41: always pass a scope target. Omitting namespace (or 'all') lists
+  // every namespace, so it is scoped as 'all' — a namespace-scoped grant
+  // must not silently widen to cluster-wide. Logs/describe can expose
+  // secrets, so they require cluster:write, not cluster:read.
+  const isPodAction = !!(podName && namespace && action);
+  const denied = await authorizeRequest(
+    request,
+    isPodAction ? 'cluster:write' : 'cluster:read',
+    { namespace: namespace || 'all' }
+  );
   if (denied) return denied;
 
   try {
-    const podName = searchParams.get('pod');
-
-    const action = searchParams.get('action'); // 'describe' | 'logs'
-    const container = searchParams.get('container') || undefined;
+    if (namespace && namespace !== 'all' && !validName(namespace, DNS_LABEL, 63)) {
+      return NextResponse.json({ success: false, error: 'Invalid namespace' }, { status: 400 });
+    }
+    if (action && action !== 'logs' && action !== 'describe') {
+      return NextResponse.json({ success: false, error: 'Invalid action' }, { status: 400 });
+    }
+    if (podName && !validName(podName, DNS_SUBDOMAIN, 253)) {
+      return NextResponse.json({ success: false, error: 'Invalid pod name' }, { status: 400 });
+    }
+    if (container && !validName(container, DNS_LABEL, 63)) {
+      return NextResponse.json({ success: false, error: 'Invalid container name' }, { status: 400 });
+    }
 
     const config = loadConfig();
     const clusterName = config.defaults?.clusterName || 'vigilante-dev';
 
-    // If specific pod action requested (logs or describe)
-    if (podName && namespace && action) {
+    if (isPodAction) {
       const targetCtx = await resolveKubeContext(clusterName, config.defaults?.clusterProvider);
-      const ctxArgs = targetCtx ? ['--context', targetCtx] : [];
-
-      if (action === 'logs') {
-        const args = ['logs', podName, '-n', namespace, '--tail=150', ...ctxArgs];
-        if (container) args.push('-c', container);
-        const { stdout, stderr } = await execa('kubectl', args).catch((err: unknown) => ({
-          stdout: '',
-          stderr: errorMessage(err)
-        }));
-        return NextResponse.json({
-          success: true,
-          output: stdout || stderr || '(No logs returned)'
-        });
+      if (!targetCtx) {
+        // Fail closed: no context means kubectl would hit the ambient
+        // cluster, which may not be the configured one.
+        return NextResponse.json(
+          { success: false, error: 'Could not resolve kube context for the configured cluster' },
+          { status: 502 }
+        );
       }
+      const ctxArgs = ['--context', targetCtx];
 
-      if (action === 'describe') {
-        const args = ['describe', 'pod', podName, '-n', namespace, ...ctxArgs];
-        const { stdout, stderr } = await execa('kubectl', args).catch((err: unknown) => ({
-          stdout: '',
-          stderr: errorMessage(err)
-        }));
-        return NextResponse.json({
-          success: true,
-          output: stdout || stderr || '(Describe output unavailable)'
-        });
+      const args =
+        action === 'logs'
+          ? ['logs', podName as string, '-n', namespace as string, '--tail=150', ...ctxArgs, ...(container ? ['-c', container] : [])]
+          : ['describe', 'pod', podName as string, '-n', namespace as string, ...ctxArgs];
+      try {
+        const { stdout } = await execa('kubectl', args);
+        return NextResponse.json({ success: true, output: stdout || '(No output returned)' });
+      } catch (err: unknown) {
+        // V41 failure honesty: a kubectl failure is not success with the
+        // error text as "output" (which also leaked internals, R58).
+        console.error('[pods] kubectl failed:', err);
+        return NextResponse.json(
+          { success: false, error: 'kubectl command failed' },
+          { status: 502 }
+        );
       }
     }
 
-    // Default: fetch list of pods
     const pods = await getPodsWide({
       clusterName,
       namespace: namespace === 'all' ? null : namespace

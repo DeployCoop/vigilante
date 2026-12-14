@@ -473,14 +473,21 @@ export function simulateFalcoEvent(scenarioId = 'shell-spawn', overrides = {}) {
     }
   };
 
-  const template = scenarios[scenarioId] || scenarios['shell-spawn'];
+  // V39: unknown scenario is an error, not a silent shell-spawn.
+  const template = scenarios[scenarioId];
+  if (!template) {
+    throw new Error(`Unknown Falco simulation scenario: ${scenarioId}. Known: ${Object.keys(scenarios).join(', ')}`);
+  }
   const event = {
     ...template,
     ...overrides,
     time: now
   };
 
-  return parseFalcoEvent({
+  // V39: simulated events are explicitly flagged and cannot be
+  // un-flagged via overrides.
+  return {
+    ...parseFalcoEvent({
     uuid: `falco-sim-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     time: now,
     rule: event.rule,
@@ -495,7 +502,11 @@ export function simulateFalcoEvent(scenarioId = 'shell-spawn', overrides = {}) {
       'user.name': event.user
     },
     tags: event.tags
-  });
+    }),
+    simulated: true,
+    synthetic: true,
+    scenario: scenarioId
+  };
 }
 
 /**
@@ -563,6 +574,15 @@ export function evaluateFalcoSoarAction(event) {
  * @returns {string}
  */
 export function renderFalcoRulesYaml(rules = BUILTIN_FALCO_RULES) {
+  // V39: validate before render — unvalidated rules must not be emitted
+  // as if deployable. List/macro entries are passed through; rule
+  // entries must validate; anything else is rejected.
+  if (!Array.isArray(rules)) throw new Error('Falco rules must be an array');
+  for (const entry of rules) {
+    if (entry && typeof entry === 'object' && ('list' in entry || 'macro' in entry)) continue;
+    const { valid, errors } = validateFalcoRule(entry);
+    if (!valid) throw new Error(`Invalid Falco rule: ${errors.join('; ')}`);
+  }
   return yamlDump(rules, { indent: 2, lineWidth: -1 });
 }
 
@@ -582,10 +602,11 @@ export function parseFalcoRulesYaml(yamlContent) {
       if (Array.isArray(parsed.rules)) return parsed.rules;
       if (typeof parsed.rule === 'string' || typeof parsed.condition === 'string') return [parsed];
     }
-    return [];
+    // V39: unrecognized shape is an error, not "no rules".
+    throw new Error('Unrecognized Falco rules YAML shape');
   } catch (err) {
     logger.error('FALCO', `Failed to parse Falco rules YAML: ${err.message}`);
-    return [];
+    throw err;
   }
 }
 

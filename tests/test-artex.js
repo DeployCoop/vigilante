@@ -47,7 +47,7 @@ async function runTests() {
 
     const eps = await mod.getEndpoints({ domain: 'vigilante.local', namespace: 'artex' });
     assert.strictEqual(eps[0].url, 'https://artex.vigilante.local');
-    assert.strictEqual(eps[1].url, 'artex.vigilante.local:8788');
+    assert.strictEqual(eps[1].url, 'artex-proxy.artex.svc.cluster.local:8788');
 
     const runtime = mod.getRuntimeInfo();
     assert.strictEqual(runtime.consolePort, 8787);
@@ -62,6 +62,21 @@ async function runTests() {
     const valuesYaml = yamlLoad(await fs.readFile(path.join(chartDir, 'values.yaml'), 'utf8'));
     assert.strictEqual(valuesYaml.service.consolePort, 8787);
     assert.strictEqual(valuesYaml.service.proxyPort, 8788);
+
+    // V04: SA/automount/securityContext/probes wired; proxy ClusterIP-only.
+    const tpl = async (n) => fs.readFile(path.join(chartDir, 'templates', n), 'utf8');
+    for (const n of ['deployment.yaml', 'postgres.yaml']) {
+      const body = await tpl(n);
+      assert.ok(body.includes('serviceAccountName:'), `${n} must set serviceAccountName`);
+      assert.ok(body.includes('automountServiceAccountToken: false'), `${n} must disable token automount`);
+      assert.ok(body.includes('allowPrivilegeEscalation: false'), `${n} must set securityContext`);
+      assert.ok(body.includes('readinessProbe:'), `${n} must define probes`);
+    }
+    const svc = await tpl('service.yaml');
+    assert.ok(svc.includes('-proxy'), 'proxy must be a separate Service');
+    assert.ok(/type: ClusterIP\s*\n\s*ports:\s*\n\s*- name: proxy/.test(svc), 'proxy Service must be ClusterIP-only');
+    const netpol = await tpl('networkpolicy.yaml');
+    assert.ok(netpol.includes('169.254.0.0/16'), 'NetworkPolicy must exclude metadata range');
 
     const defaultValuesPath = path.resolve('packages/vigilante_lib/src/modules/artex/values/artex.yaml');
     const args = await resolveChartValuesArgs({
@@ -86,7 +101,7 @@ async function runTests() {
       console.log('✔ Test 2 passed: Helm chart YAML and helm template rendering.');
     } catch (err) {
       if (err.code === 'ENOENT') {
-        console.log('✔ Test 2 passed: Helm chart YAML structure (helm binary not present).');
+        console.log('⚠ Test 2 SKIPPED (not passed): helm binary not present, template rendering unverified.');
       } else {
         throw err;
       }
@@ -180,6 +195,10 @@ async function runTests() {
     assert.strictEqual(findRes.findings[0].severity, 'high');
     assert.strictEqual(findRes.synthetic, false);
     assert.strictEqual(findRes.runner, 'artex');
+    // V05: a filtered sync must not overwrite the full findings cache.
+    assert.strictEqual(findRes.cacheWritten, false);
+    const syncRes = await getArtexFindings({ sync: true }, { url: baseUrl });
+    assert.strictEqual(syncRes.cacheWritten, true);
 
     const cached = readArtexCache();
     assert.strictEqual(cached.count, 1);
@@ -219,6 +238,18 @@ async function runTests() {
     });
     assert.strictEqual(noConfirm.isError, true);
     assert.ok(noConfirm.content[0].text.includes('confirm: true'));
+
+    // V19: real LDAP sync is confirm-gated; dryRun is exempt (not called
+    // here, it would touch cluster config).
+    const syncGate = await client.callTool({ name: 'vigil_sync_ldap_users', arguments: {} });
+    assert.strictEqual(syncGate.isError, true);
+    assert.ok(syncGate.content[0].text.includes('confirm: true'));
+
+    // V11: MCP findings sync/full-evidence require confirm.
+    const findingsGate = await client.callTool({
+      name: 'artex_get_findings', arguments: { sync: true }
+    });
+    assert.strictEqual(findingsGate.isError, true);
     await client.close();
     console.log('✔ Test 6 passed: MCP resources, tools, and artex_start_campaign confirm gate.');
   } finally {

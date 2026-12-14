@@ -8,303 +8,462 @@ export const DEFAULT_ARTEX_URL = 'http://localhost:8787';
 export const DEFAULT_ARTEX_PROXY_PORT = 8788;
 export const DEFAULT_ARTEX_TIMEOUT_MS = 30000;
 export const ARTEX_CACHE_FILE = 'artex_findings.json';
+export const ARTEX_MAX_SCOPE_ENTRIES = 64;
+export const ARTEX_MAX_FINDINGS = 1000;
+const ARTEX_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+const ARTEX_MAX_CACHE_BYTES = 10 * 1024 * 1024;
+const APPROVAL_MODES = new Set(['human-in-the-loop', 'auto']);
+const SEVERITIES = new Set(['critical', 'high', 'medium', 'low', 'info']);
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 const UNSAFE_TARGET_RE = /[\x00-\x1f\x7f;&|$`<>\\]/;
+// Cloud metadata / link-local destinations are never legitimate pentest scope
+// from inside the SOC cluster (V01).
+const BLOCKED_HOSTS = new Set([
+  '169.254.169.254', '169.254.170.2', '100.100.100.200',
+  'fd00:ec2::254', 'metadata.google.internal', 'metadata'
+]);
 
-/**
- * Check if a hostname is a loopback address.
- */
 function isLoopbackHost(hostname) {
   return LOOPBACK_HOSTS.has(String(hostname || '').toLowerCase());
 }
 
+/** Strip terminal control/escape sequences from upstream-supplied text (V13). */
+export function sanitizeTerminalText(value, maxLength = 512) {
+  return String(value ?? '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '') // OSC
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '') // CSI
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .slice(0, maxLength);
+}
+
 /**
- * Validate an ARTEX API base URL. Refuses non-HTTP(S) schemes and plaintext
- * HTTP on non-loopback hosts when an auth token is attached.
- * @param {string} rawUrl
- * @param {{ hasToken?: boolean }} [options]
- * @returns {string} normalized URL without trailing slash
+ * Validate + normalize an ARTEX API base URL (V07). Rejects userinfo, query
+ * and fragment (credential-smuggling / echo surface) and returns the parsed
+ * origin+path, never the raw input.
  */
 export function validateArtexUrl(rawUrl, { hasToken = false } = {}) {
   const input = String(rawUrl || '').trim();
-  if (!input) {
-    throw new Error('ARTEX URL must be a non-empty http(s) URL');
-  }
+  if (!input) throw new Error('ARTEX URL must be a non-empty http(s) URL');
   let parsed;
   try {
     parsed = new URL(input);
   } catch {
-    throw new Error(`Invalid ARTEX URL: ${input}`);
+    throw new Error('Invalid ARTEX URL');
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported ARTEX URL protocol '${parsed.protocol}'; expected http: or https:`);
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('ARTEX URL must not contain embedded credentials; use ARTEX_TOKEN/config token');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('ARTEX URL must not contain a query string or fragment');
+  }
   if (hasToken && parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
     throw new Error(
-      `Refusing to send ARTEX Bearer token over plaintext http:// to non-loopback host '${parsed.hostname}'; use https://`
+      `Refusing to send ARTEX bearer token over plaintext http:// to non-loopback host '${parsed.hostname}'; use https://`
     );
   }
-  return input.replace(/\/+$/, '');
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
 }
 
-/**
- * Resolve ARTEX connection settings from options -> env -> config.yaml -> default.
- * @param {Object} [options]
- */
 export function resolveArtexConfig(options = {}) {
   const cfg = loadConfig();
   const rawUrl = options.url || process.env.ARTEX_URL || cfg.artex?.url || DEFAULT_ARTEX_URL;
   const token = options.token || process.env.ARTEX_TOKEN || cfg.artex?.token || null;
-  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : DEFAULT_ARTEX_TIMEOUT_MS;
+  const requested = Number(options.timeoutMs);
+  const timeoutMs = requested > 0 ? Math.min(requested, 120000) : DEFAULT_ARTEX_TIMEOUT_MS;
   const url = validateArtexUrl(rawUrl, { hasToken: Boolean(token) });
   return { url, token, timeoutMs };
 }
 
 /**
- * Perform an HTTP request against the ARTEX REST API.
+ * HTTP request against ARTEX (V07): redirects are errors (no bearer-token
+ * redirect to another host), response size is capped, and upstream error
+ * bodies are never reflected to callers.
  */
 export async function artexFetch(endpointPath, { method = 'GET', body = null, ...options } = {}) {
   const { url, token, timeoutMs } = resolveArtexConfig(options);
   const relPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
-  const fullUrl = `${url}${relPath}`;
+  if (relPath.startsWith('//') || /[\x00-\x1f\x7f\\]/.test(relPath)) {
+    throw new Error('Invalid ARTEX endpoint path');
+  }
   const headers = {
     Accept: 'application/json',
     ...(body !== null ? { 'Content-Type': 'application/json' } : {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {})
   };
-
-  const response = await fetch(fullUrl, {
+  const response = await fetch(`${url}${relPath}`, {
     method,
     headers,
+    redirect: 'error',
     ...(body !== null ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(timeoutMs)
   });
-
-  if (!response.ok) {
-    const text = await response.text().catch(() => '');
-    throw new Error(`ARTEX API ${method} ${relPath} failed (${response.status}): ${text.slice(0, 200)}`);
+  const text = await response.text().catch(() => '');
+  if (text.length > ARTEX_MAX_RESPONSE_BYTES) {
+    throw new Error(`ARTEX API ${method} ${relPath} response exceeded ${ARTEX_MAX_RESPONSE_BYTES} bytes`);
   }
-
-  return response.json();
+  if (!response.ok) {
+    // Deliberately no upstream body: it may contain stack traces/secrets.
+    throw new Error(`ARTEX API ${method} ${relPath} failed (${response.status})`);
+  }
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    throw new Error(`ARTEX API ${method} ${relPath} returned non-JSON response`);
+  }
 }
 
-/**
- * Probe ARTEX server connectivity (/api/health, falling back to /api/status).
- */
+/** Probe connectivity; a bare 200 JSON blob is not proof of ARTEX (V10). */
 export async function checkArtexConnection(options = {}) {
   const { url, token, timeoutMs } = resolveArtexConfig(options);
+  let lastError = null;
   for (const probePath of ['/api/health', '/api/status']) {
     try {
       const data = await artexFetch(probePath, { url, token, timeoutMs });
+      const looksLikeArtex = data && typeof data === 'object' &&
+        (typeof data.status === 'string' || typeof data.version === 'string' ||
+         data.ok === true || typeof data.health === 'string');
+      if (!looksLikeArtex) throw new Error('Unexpected ARTEX health payload shape');
+      const proxyPort = Number.isInteger(data.proxyPort) && data.proxyPort > 0 && data.proxyPort < 65536
+        ? data.proxyPort : DEFAULT_ARTEX_PROXY_PORT;
       return {
-        connected: true,
-        url,
-        status: data?.status || 'ok',
-        version: data?.version || null,
-        proxyPort: DEFAULT_ARTEX_PROXY_PORT,
-        error: null
+        connected: true, url,
+        status: typeof data.status === 'string' ? data.status : 'unknown',
+        version: data.version || null, proxyPort, error: null
       };
     } catch (err) {
-      if (probePath === '/api/status') {
-        return {
-          connected: false,
-          url,
-          status: 'unreachable',
-          version: null,
-          proxyPort: DEFAULT_ARTEX_PROXY_PORT,
-          error: err.message
-        };
-      }
+      lastError = err;
     }
   }
+  return {
+    connected: false, url, status: 'unreachable', version: null,
+    proxyPort: DEFAULT_ARTEX_PROXY_PORT, error: lastError?.message || 'unreachable'
+  };
 }
 
-/**
- * List ARTEX pentest projects.
- */
 export async function listArtexProjects(options = {}) {
   const { url } = resolveArtexConfig(options);
   const data = await artexFetch('/api/projects', options);
   const projects = Array.isArray(data?.projects) ? data.projects : Array.isArray(data) ? data : [];
-  return { projects, total: projects.length, url };
+  return { projects: projects.slice(0, ARTEX_MAX_FINDINGS), total: projects.length, url };
 }
 
-/**
- * List ARTEX pentest campaigns.
- */
 export async function listArtexCampaigns(options = {}) {
   const { url } = resolveArtexConfig(options);
   const data = await artexFetch('/api/campaigns', options);
   const campaigns = Array.isArray(data?.campaigns) ? data.campaigns : Array.isArray(data) ? data : [];
-  return { campaigns, total: campaigns.length, url };
+  return { campaigns: campaigns.slice(0, ARTEX_MAX_FINDINGS), total: campaigns.length, url };
 }
 
-/**
- * Validate a target/scope entry to prevent control-char or shell injection.
- */
 function assertSafeTargetValue(value, label = 'target') {
   const trimmed = String(value || '').trim();
   if (!trimmed || trimmed.length > 512) {
     throw new Error(`ARTEX ${label} must be a non-empty string up to 512 characters`);
   }
-  if (UNSAFE_TARGET_RE.test(trimmed)) {
+  if (UNSAFE_TARGET_RE.test(trimmed) || /\s/.test(trimmed)) {
     throw new Error(`ARTEX ${label} contains disallowed characters`);
   }
   return trimmed;
 }
 
+function parseIpv4(host) {
+  const parts = String(host).split('.');
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return nums.reduce((acc, n) => acc * 256 + n, 0);
+}
+
+/** Extract {host, path} from a target/scope entry: URL, host[:port][/path], IP, CIDR. */
+function parseScopeEntry(entry) {
+  let rest = entry;
+  let urlPath = null;
+  const scheme = rest.match(/^https?:\/\//i);
+  if (scheme) {
+    let parsed;
+    try { parsed = new URL(rest); } catch { throw new Error(`ARTEX scope/target entry is not a valid URL: '${entry}'`); }
+    if (parsed.username || parsed.password) throw new Error('ARTEX scope/target URL must not contain credentials');
+    return { host: parsed.hostname.toLowerCase(), path: parsed.pathname || '/', cidr: null };
+  }
+  const slash = rest.indexOf('/');
+  if (slash !== -1) {
+    const maybeCidr = rest.slice(slash + 1);
+    if (/^\d{1,2}$/.test(maybeCidr) && parseIpv4(rest.slice(0, slash)) !== null) {
+      return { host: rest.slice(0, slash), path: null, cidr: Number(maybeCidr) };
+    }
+    urlPath = rest.slice(slash);
+    rest = rest.slice(0, slash);
+  }
+  // host:port (not IPv6, which contains multiple colons / brackets)
+  if ((rest.match(/:/g) || []).length === 1) rest = rest.split(':')[0];
+  const host = rest.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  return { host, path: urlPath, cidr: null };
+}
+
+function assertScopeEntryAllowed(entry, label) {
+  const parsed = parseScopeEntry(entry);
+  const { host, cidr } = parsed;
+  if (!host || host === '*' || host.startsWith('*.') || host.includes('*')) {
+    throw new Error(`ARTEX ${label} must not be a wildcard: '${entry}'`);
+  }
+  if (BLOCKED_HOSTS.has(host)) {
+    throw new Error(`ARTEX ${label} must not target cloud metadata/link-local host '${host}'`);
+  }
+  const ip = parseIpv4(host);
+  if (ip !== null) {
+    const a = Math.floor(ip / 16777216); const b = Math.floor(ip / 65536) % 256;
+    if (a === 169 && b === 254) throw new Error(`ARTEX ${label} must not target link-local range 169.254.0.0/16`);
+    if (cidr !== null) {
+      if (cidr > 32) throw new Error(`ARTEX ${label} has invalid CIDR prefix /${cidr}`);
+      if (cidr < 16) throw new Error(`ARTEX ${label} CIDR /${cidr} is too broad (minimum /16); enumerate narrower ranges`);
+    }
+  } else if (cidr !== null) {
+    throw new Error(`ARTEX ${label} CIDR entries must be IPv4`);
+  }
+  if (host.includes(':') && /^fe[89ab]/i.test(host)) {
+    throw new Error(`ARTEX ${label} must not target IPv6 link-local addresses`);
+  }
+  if (host === '::' || host === '0.0.0.0') {
+    throw new Error(`ARTEX ${label} must not be the unspecified/wildcard address`);
+  }
+  return parsed;
+}
+
+function targetWithinScope(target, scopeEntry) {
+  const t = parseScopeEntry(target);
+  const s = scopeEntry; // already parsed+validated
+  const tIp = parseIpv4(t.host);
+  const sIp = parseIpv4(s.host);
+  if (s.cidr !== null) {
+    if (tIp === null) return false;
+    const mask = s.cidr === 0 ? 0 : (0xffffffff << (32 - s.cidr)) >>> 0;
+    if (((tIp & mask) >>> 0) !== ((sIp & mask) >>> 0)) return false;
+    if (t.cidr !== null && t.cidr < s.cidr) return false; // target range wider than scope
+    return true;
+  }
+  if (t.cidr !== null) return false; // ranged target needs ranged scope
+  if (t.host !== s.host && !t.host.endsWith(`.${s.host}`)) return false;
+  if (s.path && s.path !== '/' && !(t.path || '/').startsWith(s.path)) return false;
+  return true;
+}
+
 /**
- * Create and launch an autonomous pentest campaign in ARTEX.
+ * Create/launch a campaign (V01/V12). Engine-level enforcement, not just
+ * web/MCP schemas: approvalMode enum, array caps, wildcard/metadata
+ * rejection, and target ⊆ scope. Callers must additionally gate on the
+ * dedicated `artex:run` permission (and `artex:auto` for auto mode).
  */
 export async function createArtexCampaign(params = {}, options = {}) {
   const name = assertSafeTargetValue(params.name, 'campaign name');
+  if (name.length > 200) throw new Error('ARTEX campaign name must be at most 200 characters');
   const target = assertSafeTargetValue(params.target, 'target');
-  const rawScope = Array.isArray(params.scope) && params.scope.length > 0 ? params.scope : [target];
-  const scope = rawScope.map((entry) => assertSafeTargetValue(entry, 'scope entry'));
-  const denyRules = Array.isArray(params.denyRules)
-    ? params.denyRules.map((entry) => assertSafeTargetValue(entry, 'deny rule'))
-    : [];
+  assertScopeEntryAllowed(target, 'target');
 
+  const rawScope = Array.isArray(params.scope) && params.scope.length > 0 ? params.scope : [target];
+  if (rawScope.length > ARTEX_MAX_SCOPE_ENTRIES) {
+    throw new Error(`ARTEX scope is limited to ${ARTEX_MAX_SCOPE_ENTRIES} entries`);
+  }
+  const scope = rawScope.map((e) => assertSafeTargetValue(e, 'scope entry'));
+  const parsedScope = scope.map((e) => assertScopeEntryAllowed(e, 'scope entry'));
+  if (!parsedScope.some((s) => targetWithinScope(target, s))) {
+    throw new Error('ARTEX target is not contained within the declared scope');
+  }
+
+  const rawDeny = Array.isArray(params.denyRules) ? params.denyRules : [];
+  if (rawDeny.length > ARTEX_MAX_SCOPE_ENTRIES) {
+    throw new Error(`ARTEX denyRules is limited to ${ARTEX_MAX_SCOPE_ENTRIES} entries`);
+  }
+  // Deny rules may legitimately be broad; only shape-check them.
+  const denyRules = rawDeny.map((e) => assertSafeTargetValue(e, 'deny rule'));
+
+  const approvalMode = params.approvalMode || 'human-in-the-loop';
+  if (!APPROVAL_MODES.has(approvalMode)) {
+    throw new Error(`ARTEX approvalMode must be one of: ${[...APPROVAL_MODES].join(', ')}`);
+  }
+  const llmProvider = params.llmProvider || 'ollama';
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(llmProvider)) {
+    throw new Error('ARTEX llmProvider contains disallowed characters');
+  }
+  const llmModel = params.llmModel || 'qwen2.5-coder';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(llmModel)) {
+    throw new Error('ARTEX llmModel contains disallowed characters');
+  }
   const parsedTurns = Number(params.maxTurns);
   const maxTurns = Number.isFinite(parsedTurns) && parsedTurns > 0
-    ? Math.min(Math.max(Math.floor(parsedTurns), 1), 200)
-    : 25;
-
-  const payload = {
-    name,
-    target,
-    scope,
-    denyRules,
-    approvalMode: params.approvalMode || 'human-in-the-loop',
-    maxTurns,
-    llmProvider: params.llmProvider || 'ollama',
-    llmModel: params.llmModel || 'qwen2.5-coder'
-  };
+    ? Math.min(Math.max(Math.floor(parsedTurns), 1), 200) : 25;
 
   const data = await artexFetch('/api/campaigns', {
-    ...options,
-    method: 'POST',
-    body: payload
+    ...options, method: 'POST',
+    body: { name, target, scope, denyRules, approvalMode, maxTurns, llmProvider, llmModel }
   });
-
   return data?.campaign || data;
 }
 
-/**
- * Normalize an ARTEX finding record into a consistent Vigilante structure.
- */
 function normalizeArtexFinding(raw = {}) {
+  const cap = (v, n) => (typeof v === 'string' ? v.slice(0, n) : v ?? null);
   return {
-    id: raw.id || null,
-    title: raw.title || raw.name || 'Untitled Finding',
-    severity: String(raw.severity || 'info').toLowerCase(),
-    target: raw.target || raw.url || null,
-    cwe: raw.cwe || null,
-    cvss: raw.cvss ?? null,
-    evidence: raw.evidence || raw.description || null,
-    httpTraffic: raw.httpTraffic || raw.http_traffic || null,
-    campaignId: raw.campaignId || raw.campaign_id || null,
-    discoveredAt: raw.discoveredAt || raw.discovered_at || raw.createdAt || null
+    id: cap(raw.id, 256),
+    title: cap(raw.title || raw.name || 'Untitled Finding', 512),
+    severity: SEVERITIES.has(String(raw.severity || '').toLowerCase())
+      ? String(raw.severity).toLowerCase() : 'info',
+    target: cap(raw.target || raw.url, 512),
+    cwe: cap(raw.cwe, 64),
+    cvss: typeof raw.cvss === 'number' ? raw.cvss : null,
+    evidence: cap(raw.evidence || raw.description, 20000),
+    httpTraffic: cap(raw.httpTraffic || raw.http_traffic, 50000),
+    campaignId: cap(raw.campaignId || raw.campaign_id, 256),
+    discoveredAt: cap(raw.discoveredAt || raw.discovered_at || raw.createdAt, 64)
   };
 }
 
-/**
- * Resolve and validate a file path inside the ARTEX config directory.
- */
+/** Summary-only view for MCP/status surfaces: no evidence/httpTraffic (V11). */
+export function summarizeArtexFindings(result) {
+  if (!result || typeof result !== 'object') return null;
+  const findings = Array.isArray(result.findings) ? result.findings : [];
+  const bySeverity = {};
+  for (const f of findings) bySeverity[f.severity || 'info'] = (bySeverity[f.severity || 'info'] || 0) + 1;
+  return {
+    count: typeof result.count === 'number' ? result.count : findings.length,
+    bySeverity,
+    syncedAt: result.syncedAt || null,
+    synthetic: Boolean(result.synthetic),
+    url: result.url || null,
+    findings: findings.slice(0, 100).map((f) => ({
+      id: f.id ?? null, title: f.title, severity: f.severity,
+      target: f.target ?? null, campaignId: f.campaignId ?? null
+    }))
+  };
+}
+
+const ARTIFACT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
 function resolveSafeArtexFile(fileName) {
   const baseDir = path.resolve(getVigilanteArtexDir());
   const rawName = String(fileName || '').trim();
-  if (!rawName || rawName.includes('/') || rawName.includes('\\') || rawName.includes('..') || rawName.includes('\0')) {
-    throw new Error(`Invalid ARTEX artifact filename: '${fileName}'`);
+  if (!ARTIFACT_NAME_RE.test(rawName) || rawName.includes('..')) {
+    throw new Error('Invalid ARTEX artifact filename');
   }
   const resolved = path.resolve(baseDir, rawName);
   if (!resolved.startsWith(baseDir + path.sep)) {
-    throw new Error(`Path traversal rejected for ARTEX artifact: '${fileName}'`);
+    throw new Error('Path traversal rejected for ARTEX artifact');
   }
   return { baseDir, resolved };
 }
 
-/**
- * Read the locally cached ARTEX findings file if present.
- */
+/** Ensure dir is real (not a symlink) 0700 and target is not a symlink (V08). */
+async function prepareArtexDir(baseDir, resolved) {
+  await fs.mkdir(baseDir, { recursive: true, mode: 0o700 });
+  const dirStat = await fs.lstat(baseDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error('ARTEX directory is not a real directory; refusing to write through a symlink');
+  }
+  await fs.chmod(baseDir, 0o700).catch(() => {});
+  const realBase = await fs.realpath(baseDir);
+  const existing = await fs.lstat(resolved).catch(() => null);
+  if (existing?.isSymbolicLink()) {
+    throw new Error('ARTEX artifact path is a symlink; refusing to follow it');
+  }
+  if (!path.join(realBase, path.basename(resolved)).startsWith(realBase + path.sep)) {
+    throw new Error('Path traversal rejected for ARTEX artifact');
+  }
+  return realBase;
+}
+
+async function writePrivateJson(baseDir, resolved, payload) {
+  const realBase = await prepareArtexDir(baseDir, resolved);
+  const finalPath = path.join(realBase, path.basename(resolved));
+  const tmpPath = `${finalPath}.tmp-${process.pid}`;
+  await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  await fs.rename(tmpPath, finalPath);
+  await fs.chmod(finalPath, 0o600).catch(() => {});
+  return finalPath;
+}
+
 export function readArtexCache() {
   try {
     const cachePath = path.join(getVigilanteArtexDir(), ARTEX_CACHE_FILE);
-    if (!fsSync.existsSync(cachePath)) return null;
-    const raw = fsSync.readFileSync(cachePath, 'utf8');
-    return JSON.parse(raw);
+    const stat = fsSync.lstatSync(cachePath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > ARTEX_MAX_CACHE_BYTES) {
+      logger.warn('ARTEX cache rejected: symlink, non-file, or oversized');
+      return null;
+    }
+    const parsed = JSON.parse(fsSync.readFileSync(cachePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.findings)) return null;
+    // Rebuild from known fields only: a poisoned cache cannot smuggle
+    // success/cached or other keys into API responses (V08).
+    const findings = parsed.findings.slice(0, ARTEX_MAX_FINDINGS).map(normalizeArtexFinding);
+    return {
+      findings,
+      count: findings.length,
+      url: typeof parsed.url === 'string' ? parsed.url : null,
+      syncedAt: typeof parsed.syncedAt === 'string' ? parsed.syncedAt : null,
+      synthetic: Boolean(parsed.synthetic),
+      runner: typeof parsed.runner === 'string' ? parsed.runner : 'artex'
+    };
   } catch (err) {
-    logger.warn(`Failed to read ARTEX cache: ${err.message}`);
+    if (err.code !== 'ENOENT') logger.warn(`Failed to read ARTEX cache: ${err.message}`);
     return null;
   }
 }
 
-/**
- * Persist ARTEX findings cache to XDG config directory.
- */
 export async function writeArtexCache(payload) {
   const { baseDir, resolved } = resolveSafeArtexFile(ARTEX_CACHE_FILE);
-  await fs.mkdir(baseDir, { recursive: true });
-  await fs.writeFile(resolved, JSON.stringify(payload, null, 2), 'utf8');
-  return resolved;
+  return writePrivateJson(baseDir, resolved, payload);
 }
 
-/**
- * Save a JSON artifact inside the ARTEX directory with strict path containment.
- */
 export async function saveArtexArtifact(artifactName, data) {
+  if (String(artifactName).trim() === ARTEX_CACHE_FILE) {
+    throw new Error('ARTEX artifact must not overwrite the findings cache');
+  }
   const { baseDir, resolved } = resolveSafeArtexFile(artifactName);
-  await fs.mkdir(baseDir, { recursive: true });
-  await fs.writeFile(resolved, JSON.stringify(data, null, 2), 'utf8');
-  return resolved;
+  return writePrivateJson(baseDir, resolved, data);
 }
 
 /**
- * Query findings from ARTEX, optionally syncing to local cache or returning
- * an explicit synthetic/offline marker (D19) when allowSyntheticFallback=true.
+ * Query findings (V05). Cache is written only for a successful, unfiltered,
+ * non-synthetic sync — a filtered subset or offline fallback never destroys
+ * the previous full cache.
  */
 export async function getArtexFindings(
   { campaignId = null, severity = null, sync = false, allowSyntheticFallback = false } = {},
   options = {}
 ) {
   const { url } = resolveArtexConfig(options);
+  if (severity && !SEVERITIES.has(String(severity).toLowerCase())) {
+    throw new Error(`ARTEX severity must be one of: ${[...SEVERITIES].join(', ')}`);
+  }
   const qs = new URLSearchParams();
-  if (campaignId) qs.set('campaignId', String(campaignId));
-  if (severity) qs.set('severity', String(severity));
+  if (campaignId) qs.set('campaignId', String(campaignId).slice(0, 256));
+  if (severity) qs.set('severity', String(severity).toLowerCase());
   const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
+  const filtered = Boolean(campaignId || severity);
 
   try {
     const data = await artexFetch(`/api/findings${querySuffix}`, options);
     const rawList = Array.isArray(data?.findings) ? data.findings : Array.isArray(data) ? data : [];
-    const findings = rawList.map(normalizeArtexFinding);
+    const findings = rawList.slice(0, ARTEX_MAX_FINDINGS).map(normalizeArtexFinding);
     const result = {
-      findings,
-      count: findings.length,
-      url,
-      syncedAt: new Date().toISOString(),
-      synthetic: false,
-      runner: 'artex'
+      findings, count: rawList.length, url,
+      syncedAt: new Date().toISOString(), synthetic: false, runner: 'artex',
+      cacheWritten: false
     };
-    if (sync) {
+    if (sync && !filtered) {
       result.cachePath = await writeArtexCache(result);
+      result.cacheWritten = true;
+    } else if (sync && filtered) {
+      result.cacheNote = 'Filtered findings are not written to the full findings cache';
     }
     return result;
   } catch (err) {
     if (allowSyntheticFallback) {
-      const fallback = {
-        findings: [],
-        count: 0,
-        url,
-        syncedAt: new Date().toISOString(),
-        synthetic: true,
-        runner: 'none',
-        error: err.message
+      // Never cached: synthetic/empty must not overwrite real findings.
+      return {
+        findings: [], count: 0, url, syncedAt: new Date().toISOString(),
+        synthetic: true, runner: 'none', cacheWritten: false, error: err.message
       };
-      if (sync) {
-        fallback.cachePath = await writeArtexCache(fallback);
-      }
-      return fallback;
     }
     throw err;
   }

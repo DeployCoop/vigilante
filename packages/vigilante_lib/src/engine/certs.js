@@ -1,4 +1,5 @@
 import { execa } from 'execa';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getInstanceCertsDir, ensureVigilanteConfig } from './config.js';
@@ -40,6 +41,73 @@ function assertValidDomain(domain) {
   }
 }
 
+const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+
+function assertDnsLabel(value, label) {
+  if (typeof value !== 'string' || value.length > 63 || !DNS_LABEL_PATTERN.test(value)) {
+    throw new Error(`Invalid ${label} '${value}': expected a DNS-1123 label`);
+  }
+}
+
+/**
+ * Validate a cert/key pair on disk (V44): both must be non-empty regular
+ * files (not symlinks), the certificate must parse, be within its
+ * validity window, cover the expected names when given, and match the
+ * private key. Existence alone reused expired/mismatched/empty files
+ * forever. Returns { valid, reason?, expiresAt?, subjectAltName? }.
+ */
+async function validateCertKeyPair(certPath, keyPath, expectedNames = []) {
+  let certPem;
+  let keyPem;
+  try {
+    for (const filePath of [certPath, keyPath]) {
+      const stat = await fs.lstat(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) {
+        return { valid: false, reason: `${filePath} is not a non-empty regular file` };
+      }
+    }
+    certPem = await fs.readFile(certPath, 'utf8');
+    keyPem = await fs.readFile(keyPath, 'utf8');
+  } catch (err) {
+    return { valid: false, reason: `Unreadable cert/key: ${err.message}` };
+  }
+
+  let cert;
+  try {
+    cert = new crypto.X509Certificate(certPem);
+  } catch {
+    return { valid: false, reason: 'Certificate does not parse as X.509' };
+  }
+
+  const now = Date.now();
+  const validFrom = Date.parse(cert.validFrom);
+  const validTo = Date.parse(cert.validTo);
+  if (!Number.isFinite(validFrom) || !Number.isFinite(validTo) || now < validFrom || now > validTo) {
+    return { valid: false, reason: `Certificate is expired or not yet valid (valid ${cert.validFrom} to ${cert.validTo})`, expiresAt: cert.validTo };
+  }
+
+  if (expectedNames.length > 0) {
+    const san = cert.subjectAltName || '';
+    const dnsNames = san.split(',').map((s) => s.trim()).filter((s) => s.startsWith('DNS:')).map((s) => s.slice(4).toLowerCase());
+    const covered = expectedNames.some((name) => dnsNames.includes(name.toLowerCase()));
+    if (!covered) {
+      return { valid: false, reason: `Certificate does not cover ${expectedNames.join(' or ')} (SAN: ${san || 'none'})`, expiresAt: cert.validTo };
+    }
+  }
+
+  let key;
+  try {
+    key = crypto.createPrivateKey(keyPem);
+  } catch {
+    return { valid: false, reason: 'Private key does not parse' };
+  }
+  if (!cert.checkPrivateKey(key)) {
+    return { valid: false, reason: 'Private key does not match certificate', expiresAt: cert.validTo };
+  }
+
+  return { valid: true, expiresAt: cert.validTo, subjectAltName: cert.subjectAltName || '' };
+}
+
 /**
  * Setup local certificates with mkcert in the instance certificates directory
  * @param {string} [domain='vigilante.local'] - Base domain
@@ -62,7 +130,7 @@ export async function setupCertificates(domain = 'vigilante.local', options = nu
   if (!force) {
     const existing = await checkCertificates(domain, options);
     if (existing.exists) {
-      logger.info('CERTS:SETUP', `Certificates for *.${domain} already present in ${certDir}; reusing (pass { force: true } to regenerate).`);
+      logger.info('CERTS:SETUP', `Certificates for *.${domain} already present and valid in ${certDir}; reusing (pass { force: true } to regenerate).`);
       return {
         certPath: existing.certPath,
         keyPath: existing.keyPath,
@@ -98,6 +166,7 @@ export async function setupCertificates(domain = 'vigilante.local', options = nu
     '127.0.0.1'
   ]);
 
+  await fs.chmod(keyPath, 0o600).catch(() => {});
   return {
     certPath,
     keyPath,
@@ -109,7 +178,11 @@ export async function setupCertificates(domain = 'vigilante.local', options = nu
 }
 
 /**
- * Check if certificates exist and are present on disk
+ * Check certificates on disk. `exists` means present AND valid (V44):
+ * parseable, unexpired, covering the domain (or its wildcard), and
+ * matching the private key — an expired/mismatched/empty/symlinked pair
+ * reports exists:false with `present` and `reason` so setup regenerates
+ * instead of reusing it forever.
  * @param {string} [domain='vigilante.local']
  * @param {string|Object} [options]
  */
@@ -117,28 +190,31 @@ export async function checkCertificates(domain = 'vigilante.local', options = nu
   const certDir = resolveCertDir(options);
   if (!isValidDomain(domain)) {
     // Never build a filesystem path from an invalid domain.
-    return { exists: false, certPath: null, keyPath: null, certDir, error: `Invalid domain '${domain}'` };
+    return { exists: false, present: false, valid: false, certPath: null, keyPath: null, certDir, error: `Invalid domain '${domain}'` };
   }
   const certPath = path.join(certDir, `${domain}.pem`);
   const keyPath = path.join(certDir, `${domain}-key.pem`);
 
+  let present = false;
   try {
     await fs.access(certPath);
     await fs.access(keyPath);
-    return {
-      exists: true,
-      certPath,
-      keyPath,
-      certDir
-    };
+    present = true;
   } catch {
-    return {
-      exists: false,
-      certPath,
-      keyPath,
-      certDir
-    };
+    return { exists: false, present: false, valid: false, certPath, keyPath, certDir };
   }
+
+  const result = await validateCertKeyPair(certPath, keyPath, [domain, `*.${domain}`]);
+  return {
+    exists: result.valid,
+    present,
+    valid: result.valid,
+    reason: result.reason || null,
+    expiresAt: result.expiresAt || null,
+    certPath,
+    keyPath,
+    certDir
+  };
 }
 
 /**
@@ -149,10 +225,36 @@ export async function applyK8sTlsSecret({
   secretName = 'vigilante-tls',
   certPath,
   keyPath,
-  onLog = null
+  onLog = null,
+  // V02/V17: named-cluster context must be threaded through; without it
+  // the TLS secret would land on the ambient cluster.
+  clusterName = null,
+  provider = null,
+  context = null,
+  ctxArgs = null,
+  contextArgs = null,
+  requireContext = false
 }) {
+  const resolvedCtxArgs = ctxArgs || contextArgs || null;
+  const namedCluster = Boolean(clusterName || provider || context || (resolvedCtxArgs && resolvedCtxArgs.length));
+  // secretName/namespace are positional kubectl args (flag injection if
+  // they start with '-'), and cert/key paths are read into a cluster
+  // Secret: validate all of them before touching the cluster (V44).
+  assertDnsLabel(namespace, 'namespace');
+  assertDnsLabel(secretName, 'secretName');
+  if (!certPath || !keyPath) {
+    throw new Error('applyK8sTlsSecret requires certPath and keyPath');
+  }
+  const pair = await validateCertKeyPair(certPath, keyPath);
+  if (!pair.valid) {
+    throw new Error(`Refusing to apply TLS secret '${secretName}': ${pair.reason}`);
+  }
+
   // 1. Ensure namespace exists safely
-  await ensureNamespace(namespace, { onLog });
+  await ensureNamespace(namespace, {
+    onLog, clusterName, provider, context,
+    ctxArgs: resolvedCtxArgs, requireContext: requireContext || namedCluster
+  });
 
   // 2. Create or update secret
   const { stdout: secretYaml } = await execa('kubectl', [
@@ -163,7 +265,10 @@ export async function applyK8sTlsSecret({
     '--dry-run=client', '-o', 'yaml'
   ]);
 
-  await safeKubectlApply(secretYaml, { onLog });
+  await safeKubectlApply(secretYaml, {
+    onLog, clusterName, provider, context,
+    ctxArgs: resolvedCtxArgs, requireContext: requireContext || namedCluster
+  });
 
   return {
     namespace,

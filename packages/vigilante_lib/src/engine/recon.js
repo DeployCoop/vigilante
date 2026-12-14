@@ -254,6 +254,8 @@ export const MAX_RECON_OUTPUT_CHARS = 1000000;
  */
 export async function probePortsNative(host, ports = [80, 443, 22, 53, 8080, 8443, 3000], timeoutMs = 800) {
   validateReconTarget(host, 'probe host');
+  if (!Array.isArray(ports) || ports.length > 1024) throw new Error('Invalid probe ports: at most 1024 ports');
+  timeoutMs = Math.min(Math.max(Number(timeoutMs) || 800, 50), 10000);
   for (const port of ports) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error(`Invalid probe port '${port}': must be an integer in 1..65535`);
@@ -297,6 +299,7 @@ export async function probePortsNative(host, ports = [80, 443, 22, 53, 8080, 844
 export async function probeHttpNative(targetUrl) {
   // R40: only http(s), no credentials in the URL, host must be a valid
   // IP/hostname. A bare host gets http:// prepended as before.
+  targetUrl = String(targetUrl ?? '');
   let normUrl = targetUrl.startsWith('http://') || targetUrl.startsWith('https://')
     ? targetUrl
     : `http://${targetUrl}`;
@@ -319,10 +322,14 @@ export async function probeHttpNative(targetUrl) {
     const timeout = setTimeout(() => controller.abort(), 3500);
     const res = await fetch(normUrl, {
       method: 'GET',
+      // R40: do not follow redirects — a target could bounce the probe
+      // to link-local/metadata or other internal services (SSRF).
+      redirect: 'error',
       signal: controller.signal,
       headers: { 'User-Agent': 'Vigilante-Recon/1.0' }
     });
-    clearTimeout(timeout);
+    // Timeout stays armed through the body read (slow-drip defence);
+    // cleared in the finally-equivalent below via clearTimeout after read.
 
     // R40: read the body through a capped reader instead of res.text() —
     // a hostile target must not grow memory without limit.
@@ -345,6 +352,7 @@ export async function probeHttpNative(targetUrl) {
       }
       bodyText = Buffer.concat(chunks).toString('utf8');
     }
+    clearTimeout(timeout);
     const titleMatch = bodyText.match(/<title[^>]*>([^<]+)<\/title>/i);
     const title = titleMatch ? titleMatch[1].trim() : '';
     const server = res.headers.get('server') || 'unknown';

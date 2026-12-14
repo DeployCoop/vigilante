@@ -225,8 +225,16 @@ const READ_ONLY_FORBIDDEN_KEYWORDS = new Set([
 const READ_ONLY_FORBIDDEN_FUNCTIONS = new Set([
   'readfile', 'writefile', 'load_extension',
   'read_csv', 'read_csv_auto', 'read_parquet', 'read_json', 'read_json_auto',
-  'read_ndjson', 'read_text', 'read_blob', 'st_read', 'glob'
+  'read_ndjson', 'read_text', 'read_blob', 'st_read', 'glob',
+  'read_file', 'parquet_scan', 'csv_scan', 'json_scan', 'sqlite_scan',
+  'postgres_scan', 'mysql_scan', 'iceberg_scan', 'delta_scan'
 ]);
+
+// R10 residual: arbitrary SELECT over any table (sqlite_master, future
+// tables) and DuckDB file-table forms (FROM '<path>') were still open.
+// The lake has exactly one table; FROM/JOIN may name only it (or a
+// parenthesized subquery, whose own FROM is checked the same way).
+const READ_ONLY_ALLOWED_TABLES = new Set(['security_events']);
 
 /**
  * Scan SQL once, tracking quoted strings and comments, and return the bare
@@ -339,9 +347,28 @@ export function validateReadOnlySql(sql) {
     if (READ_ONLY_FORBIDDEN_KEYWORDS.has(lower)) {
       throw new Error(`Rejected SQL: keyword '${word}' is not allowed in a read-only query`);
     }
-    if (isCall && READ_ONLY_FORBIDDEN_FUNCTIONS.has(lower)) {
+    if (isCall && (READ_ONLY_FORBIDDEN_FUNCTIONS.has(lower) || lower.endsWith('_scan') || lower.startsWith('read_'))) {
       throw new Error(`Rejected SQL: function '${word}' is not allowed in a read-only query`);
     }
+  }
+  // Table allowlist on the comment/string-stripped text: every FROM/JOIN
+  // must be followed by security_events or '(' — a quoted file path
+  // (FROM '<path>', stripped to FROM '') or any other table is rejected.
+  const tableRe = /\b(?:from|join)\s+([^\s,()]+|\()/gi;
+  let tm;
+  let sawTable = false;
+  while ((tm = tableRe.exec(stripped)) !== null) {
+    sawTable = true;
+    const target = tm[1].replace(/^["`\[]|["`\]]$/g, '').toLowerCase();
+    if (target !== '(' && !READ_ONLY_ALLOWED_TABLES.has(target)) {
+      throw new Error(`Rejected SQL: table '${tm[1]}' is not allowed in a read-only query (only security_events)`);
+    }
+  }
+  if (/\b(?:from|join)\s+(?:security_events|\([^)]*\))\s*,/i.test(stripped)) {
+    throw new Error('Rejected SQL: comma joins are not allowed in a read-only query');
+  }
+  if (!sawTable) {
+    throw new Error('Rejected SQL: query must read from security_events');
   }
 }
 
@@ -421,10 +448,15 @@ export function ingestSecurityEvents(eventType, events = []) {
  * @param {Array<any>} [params=[]]
  * @returns {Array<Object>} Row results
  */
+export const MAX_DATALAKE_QUERY_ROWS = 1000;
+
 export async function queryDataLake(sql, params = []) {
   validateReadOnlySql(sql);
   const db = getReadOnlyDataLake();
-  const stmt = db.prepare(sql);
+  // R10: bound the result set even when the caller omitted LIMIT.
+  const body = sql.trim().replace(/;\s*$/, '');
+  const capped = /\blimit\b/i.test(body) ? body : `SELECT * FROM (${body}) LIMIT ${MAX_DATALAKE_QUERY_ROWS}`;
+  const stmt = db.prepare(capped);
   // Awaited uniformly: the SQLite backend resolves synchronously, the
   // DuckDB backend returns a Promise.
   return await stmt.all(...params);

@@ -352,7 +352,9 @@ export async function listActiveContainments() {
 /**
  * Release an active containment (rollback NetworkPolicy or unblock)
  * @param {string} containmentId
- * @returns {Promise<Object>}
+ * @returns {Promise<Object>} { success, record, error? } — success only
+ *   when the NetworkPolicy delete is confirmed (or never applied);
+ *   on failure the record keeps its prior status/active (V46).
  */
 export async function releaseContainment(containmentId) {
   await ensureVigilanteConfig();
@@ -369,17 +371,45 @@ export async function releaseContainment(containmentId) {
   const raw = await fs.readFile(recordFile, 'utf8');
   const record = JSON.parse(raw);
 
+  // V46: release must be honest. The old code swallowed a failed
+  // NetworkPolicy delete and still stamped RELEASED / success:true, so
+  // the SOC believed a pod was un-quarantined while the policy (or an
+  // unknown cluster state) remained. Only a confirmed delete (or a
+  // record that was never applied) may be reported released.
+  const wasApplied = record.appliedToCluster === true || record.status === 'ACTIVE';
   if (record.policyName && record.namespace) {
+    // Positional kubectl args from a record file: reject flag-shaped
+    // values instead of letting them be parsed as kubectl flags.
+    if (String(record.policyName).startsWith('-') || String(record.namespace).startsWith('-')) {
+      record.releaseError = 'Invalid policyName/namespace in containment record';
+      await fs.writeFile(recordFile, JSON.stringify(record, null, 2), 'utf8');
+      return { success: false, error: record.releaseError, record };
+    }
     try {
-      await execa('kubectl', ['delete', 'networkpolicy', record.policyName, '-n', record.namespace], { timeout: 5000 });
+      await execa('kubectl', ['delete', 'networkpolicy', record.policyName, '-n', record.namespace, '--ignore-not-found=true'], { timeout: 5000 });
       logger.info('SOAR', `Removed isolation NetworkPolicy ${record.policyName}`);
     } catch (err) {
       logger.warn('SOAR', `Could not delete NetworkPolicy: ${err.message}`);
+      record.releaseError = err.message;
+      record.releaseAttemptedAt = new Date().toISOString();
+      // Status/active unchanged: containment is NOT released.
+      await fs.writeFile(recordFile, JSON.stringify(record, null, 2), 'utf8');
+      return { success: false, error: `Failed to delete NetworkPolicy ${record.policyName}: ${err.message}`, record };
     }
+  } else if (wasApplied) {
+    // Applied but no policy coordinates recorded: release cannot be
+    // verified, so do not claim it.
+    record.releaseError = 'Containment was applied but no policyName/namespace is recorded; release cannot be verified';
+    record.releaseAttemptedAt = new Date().toISOString();
+    await fs.writeFile(recordFile, JSON.stringify(record, null, 2), 'utf8');
+    return { success: false, error: record.releaseError, record };
   }
+  // Staged (never applied) records release locally: nothing to delete.
 
   record.status = 'RELEASED';
   record.active = false;
+  record.appliedToCluster = false;
+  delete record.releaseError;
   record.releasedAt = new Date().toISOString();
 
   await fs.writeFile(recordFile, JSON.stringify(record, null, 2), 'utf8');

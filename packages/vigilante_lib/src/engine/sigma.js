@@ -297,6 +297,9 @@ export function transpileSigmaToSql(ruleInput, options = {}) {
   // The table name is interpolated into the SQL raw, so it must be a plain
   // identifier — anything else is rejected rather than sanitized silently.
   const tableName = options.table || 'security_events';
+  if (tableName !== 'security_events') {
+    throw new Error(`Invalid table name '${tableName}': only security_events is queryable`);
+  }
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableName)) {
     throw new Error(`Invalid table name '${tableName}': expected a plain SQL identifier`);
   }
@@ -332,28 +335,31 @@ export function transpileSigmaToSql(ruleInput, options = {}) {
   // '*' is optional). Previously the pattern was discarded and EVERY
   // selection_* clause was combined, matching far more broadly than the
   // rule specifies.
-  const expandOfPattern = (quantifier, joiner) => {
-    const re = new RegExp(`${quantifier} of (selection\\*|[a-zA-Z0-9_]+)`, 'i');
-    const m = sqlCondition.match(re);
-    if (!m) return;
-    const prefix = m[1].endsWith('*') ? m[1].slice(0, -1) : m[1];
+  // R11: substitute in ONE pass with a replacer function. Sequential
+  // per-selection replace() re-scanned already-substituted clauses, so a
+  // later selection name inside an earlier clause's quoted literal was
+  // replaced inside the quotes and broke out of the literal into bare
+  // SQL; a string replacement also interprets $-patterns ($', $&) in
+  // clause values. A single regex over the validated condition (names +
+  // of-patterns, longest name first) with a function replacer makes
+  // substituted text inert.
+  const names = Object.keys(selectionClauses).sort((a, b) => b.length - a.length);
+  const substRe = new RegExp(
+    `\\b(1|all)\\s+of\\s+(selection\\*|[a-zA-Z0-9_]+)(?![A-Za-z0-9_])|\\b(${names.map(escapeRegExp).join('|')})\\b`,
+    'gi'
+  );
+  sqlCondition = sqlCondition.replace(substRe, (match, quantifier, pattern, name) => {
+    if (name !== undefined) {
+      const key = Object.prototype.hasOwnProperty.call(selectionClauses, name)
+        ? name : names.find(k => k.toLowerCase() === name.toLowerCase());
+      return `(${selectionClauses[key]})`;
+    }
+    const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : pattern;
     const matching = Object.keys(selectionClauses).filter(k => k.startsWith(prefix));
-    const block = matching.length > 0
-      ? matching.map(k => `(${selectionClauses[k]})`).join(` ${joiner} `)
-      : '1=1';
-    sqlCondition = sqlCondition.replace(new RegExp(`${quantifier} of (selection\\*|[a-zA-Z0-9_]+)`, 'gi'), `(${block})`);
-  };
-  expandOfPattern('1', 'OR');
-  expandOfPattern('all', 'AND');
-
-  // Replace discrete named selections. Selection names are rule-supplied,
-  // so the name is escaped before it becomes a RegExp: an unescaped name
-  // could throw, match the wrong text, or (with a crafted name) turn the
-  // substitution into a ReDoS vector.
-  for (const [name, clause] of Object.entries(selectionClauses)) {
-    const regex = new RegExp(`\\b${escapeRegExp(name)}\\b`, 'g');
-    sqlCondition = sqlCondition.replace(regex, `(${clause})`);
-  }
+    const joiner = quantifier === '1' ? 'OR' : 'AND';
+    const block = matching.map(k => `(${selectionClauses[k]})`).join(` ${joiner} `);
+    return `(${block})`;
+  });
 
   const technique = (rule.tags || []).find(t => /^attack\.t\d{4}/i.test(t))?.replace(/^attack\./i, '').toUpperCase() || null;
 

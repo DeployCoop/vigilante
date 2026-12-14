@@ -862,8 +862,9 @@ export async function ensureVigilanteConfig() {
     await fs.mkdir(instancesDir, { recursive: true });
     try {
       await fs.access(configFile);
+      await fs.chmod(configFile, 0o600).catch(() => {}); // R21 tighten existing
     } catch {
-      await fs.writeFile(configFile, DEFAULT_CONFIG_YAML, 'utf8');
+      await fs.writeFile(configFile, DEFAULT_CONFIG_YAML, { mode: 0o600, encoding: 'utf8' }); // R21: config may hold API keys
       created = true;
       logger.info('CONFIG', `Initialized default config.yaml at ${configFile}`);
     }
@@ -1002,7 +1003,9 @@ export function ensureVigilanteConfigSync() {
       fsSync.mkdirSync(instancesDir, { recursive: true });
     }
     if (!fsSync.existsSync(configFile)) {
-      fsSync.writeFileSync(configFile, DEFAULT_CONFIG_YAML, 'utf8');
+      fsSync.writeFileSync(configFile, DEFAULT_CONFIG_YAML, { mode: 0o600, encoding: 'utf8' }); // R21
+    } else {
+      try { fsSync.chmodSync(configFile, 0o600); } catch { /* best effort */ }
     }
   } catch (err) {
     // Ignore sync fallback error
@@ -1090,9 +1093,13 @@ export function loadConfig() {
 export async function saveConfig(config) {
   const configFile = getVigilanteConfigFile();
   const dir = getVigilanteConfigDir();
-  await fs.mkdir(dir, { recursive: true });
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   const yamlStr = yamlDump(config, { indent: 2 });
-  await fs.writeFile(configFile, yamlStr, 'utf8');
+  // R21: config.yaml can hold provider API keys / tokens — 0600 always,
+  // including tightening a pre-existing world-readable file (mode on
+  // writeFile only applies at creation).
+  await fs.writeFile(configFile, yamlStr, { mode: 0o600, encoding: 'utf8' });
+  await fs.chmod(configFile, 0o600).catch(() => {});
   logger.info('CONFIG', `Saved configuration to ${configFile}`);
 }
 

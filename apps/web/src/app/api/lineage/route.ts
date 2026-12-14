@@ -14,16 +14,10 @@ export async function GET(req: Request) {
   if (denied) return denied;
 
   try {
-    const sampleEvents = [
-
-      { pid: 1, ppid: 0, comm: 'systemd', user: 'root', podName: 'host' },
-      { pid: 100, ppid: 1, comm: 'containerd', user: 'root', podName: 'host' },
-      { pid: 200, ppid: 100, comm: 'nginx', args: ['-g', 'daemon off;'], user: 'www-data', podName: 'ingress-nginx-4b7' },
-      { pid: 250, ppid: 200, comm: '/bin/sh', args: ['-i'], user: 'www-data', podName: 'ingress-nginx-4b7' },
-      { pid: 310, ppid: 250, comm: 'curl', args: ['-s', 'http://169.254.169.254/latest/meta-data/'], user: 'www-data', podName: 'ingress-nginx-4b7' },
-      { pid: 320, ppid: 250, comm: 'cat', args: ['/var/run/secrets/kubernetes.io/serviceaccount/token'], user: 'www-data', podName: 'ingress-nginx-4b7' },
-      { pid: 400, ppid: 100, comm: 'kubelet', user: 'root', podName: 'host' }
-    ];
+    // V35: no fabricated process tree (it previously showed a metadata-IP
+    // curl + SA-token cat as if live). Empty until a real source is wired;
+    // POST builds a tree from caller-supplied events.
+    const sampleEvents: unknown[] = [];
 
     const tree = buildProcessLineageTree(sampleEvents);
     const anomalies = detectAnomalousProcessLineage(tree);
@@ -31,6 +25,7 @@ export async function GET(req: Request) {
 
     return NextResponse.json({
       success: true,
+      synthetic: false,
       tree,
       anomalies,
       ascii
@@ -51,9 +46,16 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
+    const declared = Number(request.headers.get('content-length') || 0);
+    if (declared > 1024 * 1024) {
+      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
+    }
     const body = await request.json();
 
-    const { events = [] } = body;
+    const { events = [] } = body ?? {};
+    if (!Array.isArray(events) || events.length > 1000) {
+      return NextResponse.json({ success: false, error: 'events must be an array of at most 1000 items' }, { status: 400 });
+    }
 
     const tree = buildProcessLineageTree(events);
     const anomalies = detectAnomalousProcessLineage(tree);

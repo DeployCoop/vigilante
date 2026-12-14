@@ -7,7 +7,6 @@ import {
 import { listPcapRecordings, replayPcap } from 'vigilante_lib/engine/traffic.js';
 import { listBloodhoundIngests } from 'vigilante_lib/engine/bloodhound.js';
 import { generateMitreCoverageMatrix } from 'vigilante_lib/engine/mitre.js';
-import { loadConfig } from 'vigilante_lib/engine/config.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
 
@@ -21,43 +20,36 @@ export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
 
     const target = searchParams.get('target');
-    const config = loadConfig();
-    const defaultIp = config.defaults?.ip || '127.0.0.1';
+    if (target && (target.length > 253 || /[\s/\\]/.test(target))) {
+      return NextResponse.json({ success: false, error: 'Invalid target' }, { status: 400 });
+    }
 
     if (target) {
       const dossier = await getHostDossier(target);
       return NextResponse.json({ success: true, dossier });
     }
 
-    let hostList = await listHostDossiers().catch(() => []);
-    if (hostList.length === 0) {
-      // Build a starter dossier for local IP if empty. The values below
-      // used to be fabricated with `||` fallbacks: a host with a real
-      // risk score of 0 displayed 25, and a host with zero open ports
-      // displayed 3. Pass the built dossier's real values through.
-      const initial = await buildHostDossier(defaultIp).catch(() => null);
-      if (initial) {
-        hostList = [
-          {
-            target: defaultIp,
-            riskScore: initial.riskScore ?? 0,
-            riskTier: initial.riskTier ?? 'CLEAN',
-            riskColor: initial.riskColor || 'cyan',
-            openPortsCount: initial.network?.openPorts?.length ?? 0,
-            cvesCount: initial.vulnerabilities?.cves?.length ?? 0,
-            isBmc: Boolean(initial.outOfBand?.detected),
-            updatedAt: initial.updatedAt ?? null
-          }
-        ];
-      }
+    // V45: GET must not build/write a dossier as a side effect, and
+    // sub-source failures surface as partial:true instead of empty
+    // success. Building is POST (scans:run) only.
+    const errors: string[] = [];
+    let hostList: unknown[] = [];
+    try {
+      const listed = await listHostDossiers();
+      hostList = listed;
+      if ((listed as { partial?: boolean }).partial) errors.push('dossiers');
+    } catch {
+      errors.push('dossiers');
     }
 
-    const trafficPcaps = await listPcapRecordings().catch(() => []);
-    const bhIngests = await listBloodhoundIngests().catch(() => []);
-    const mitreMatrix = generateMitreCoverageMatrix().catch(() => null);
+    const trafficPcaps = await listPcapRecordings().catch(() => { errors.push('traffic'); return []; });
+    const bhIngests = await listBloodhoundIngests().catch(() => { errors.push('bloodhound'); return []; });
+    const mitreMatrix = await generateMitreCoverageMatrix().catch(() => { errors.push('mitre'); return null; });
 
     return NextResponse.json({
       success: true,
+      partial: errors.length > 0,
+      ...(errors.length > 0 ? { errors } : {}),
       dossiers: hostList,
       trafficPcaps,
       bhIngests,
@@ -80,9 +72,22 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
+    const declared = Number(request.headers.get('content-length') || 0);
+    if (declared > 65536) {
+      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
+    }
     const body = await request.json();
 
-    const { action = 'build', target = '127.0.0.1', pcapFile } = body;
+    const { action = 'build', target = '127.0.0.1', pcapFile } = body ?? {};
+    if (action !== 'build' && action !== 'replay') {
+      return NextResponse.json({ success: false, error: 'Unknown action' }, { status: 400 });
+    }
+    if (typeof target !== 'string' || target.length === 0 || target.length > 253 || /[\s/\\]/.test(target)) {
+      return NextResponse.json({ success: false, error: 'Invalid target' }, { status: 400 });
+    }
+    if (pcapFile !== undefined && (typeof pcapFile !== 'string' || pcapFile.length > 1024)) {
+      return NextResponse.json({ success: false, error: 'Invalid pcapFile' }, { status: 400 });
+    }
 
     if (action === 'replay' && pcapFile) {
       const replayResult = await replayPcap(pcapFile);

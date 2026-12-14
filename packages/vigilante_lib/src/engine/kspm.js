@@ -151,12 +151,11 @@ export function evaluatePodSecurityStandards(podOrPods = []) {
     }
   }
 
-  const totalPods = Math.max(1, pods.length);
   const compliantPods = restrictedCount + baselineCount;
-  const pssScore = Math.round((compliantPods / totalPods) * 100);
+  const pssScore = pods.length === 0 ? null : Math.round((compliantPods / pods.length) * 100);
 
   return {
-    level: privilegedCount > 0 ? 'Privileged' : baselineCount > 0 ? 'Baseline' : 'Restricted',
+    level: pods.length === 0 ? 'UNKNOWN' : (privilegedCount > 0 ? 'Privileged' : baselineCount > 0 ? 'Baseline' : 'Restricted'),
     totalPods: pods.length,
     pssScore,
     summary: {
@@ -181,13 +180,14 @@ export async function generateKspmScorecard(options = {}) {
   // cluster: it must never fall through to the baseline sample workloads
   // below (M5). Track it so the scorecard can say the query failed
   // instead of presenting sample-derived numbers as a result.
-  let workloadPods = options.pods || null;
-  let livePods = Boolean(options.pods);
+  let workloadPods = Array.isArray(options.pods) && options.pods.length > 0 ? options.pods : null;
+  let livePods = Boolean(workloadPods);
+  const explicitEmptyPods = Array.isArray(options.pods) && options.pods.length === 0;
   let podsQueryFailed = false;
   let podsQueryError = null;
-  if (!workloadPods) {
+  if (!workloadPods && !explicitEmptyPods) {
     try {
-      const widePods = await getPodsWide(options.namespace || null);
+      const widePods = await getPodsWide({ namespace: options.namespace || null, clusterName: options.clusterName || undefined });
       if (widePods && widePods.length > 0) {
         livePods = true;
         workloadPods = widePods.map(p => ({
@@ -205,54 +205,13 @@ export async function generateKspmScorecard(options = {}) {
     }
   }
 
-  if (!workloadPods || workloadPods.length === 0) {
-    // Standard baseline sample workloads
-    workloadPods = [
-      {
-        name: 'opensearch-cluster-master-0',
-        namespace: 'opensearch',
-        spec: { containers: [{ name: 'opensearch', securityContext: { privileged: false, runAsNonRoot: true, runAsUser: 1000 } }] }
-      },
-      {
-        name: 'falco-ebpf-daemonset-88fa',
-        namespace: 'falco',
-        spec: { hostPID: true, hostNetwork: true, containers: [{ name: 'falco', securityContext: { privileged: true, runAsUser: 0 } }] }
-      },
-      {
-        name: 'suricata-sensor-daemonset-22bb',
-        namespace: 'suricata',
-        spec: { hostNetwork: true, containers: [{ name: 'suricata', securityContext: { privileged: false, runAsNonRoot: false } }] }
-      },
-      {
-        name: 'wazuh-manager-master-0',
-        namespace: 'wazuh',
-        spec: { containers: [{ name: 'wazuh-manager', securityContext: { privileged: false, runAsNonRoot: true, runAsUser: 1001 } }] }
-      },
-      {
-        name: 'traefik-ingress-controller-44cc',
-        namespace: 'kube-system',
-        spec: { containers: [{ name: 'traefik', securityContext: { privileged: false, runAsNonRoot: true } }] }
-      },
-      {
-        name: 'coredns-6799fc88d8-jk88',
-        namespace: 'kube-system',
-        spec: { containers: [{ name: 'coredns', securityContext: { privileged: false, runAsNonRoot: true } }] }
-      },
-      {
-        name: 'local-path-provisioner-7b89',
-        namespace: 'kube-system',
-        spec: { containers: [{ name: 'local-path-provisioner', securityContext: { privileged: false, runAsNonRoot: true } }] }
-      },
-      {
-        name: 'metrics-server-54fd9b-pp9',
-        namespace: 'kube-system',
-        spec: { containers: [{ name: 'metrics-server', securityContext: { privileged: false, runAsNonRoot: true } }] }
-      }
-    ];
-  }
+  // R57/E6: no sample-workload substitution. Zero live pods (query
+  // succeeded empty, or explicit pods:[]) means PSS is UNKNOWN below,
+  // even when a saved CIS audit exists.
+  const podsEmpty = !workloadPods || workloadPods.length === 0;
 
   // 2. Evaluate Pod Security Standards (PSS)
-  const pssResult = evaluatePodSecurityStandards(workloadPods);
+  const pssResult = podsEmpty ? { pssScore: null, summary: { privileged: 0, baseline: 0, restricted: 0 }, violations: [] } : evaluatePodSecurityStandards(workloadPods);
 
   // 3. Gather CIS Benchmarks (Kube-Bench)
   let cisPass = 38;
@@ -316,7 +275,7 @@ export async function generateKspmScorecard(options = {}) {
   // invented inputs is worse than no scorecard — it presents fiction
   // as a measured posture. Callers must check grade === 'UNKNOWN'
   // (and livePods/cisFromAudit) before displaying a score.
-  if (!livePods && !cisFromAudit) {
+  if (!livePods) {
     return {
       generatedAt: new Date().toISOString(),
       overallScore: null,
@@ -328,11 +287,13 @@ export async function generateKspmScorecard(options = {}) {
       topViolations: [],
       pssScore: null,
       livePods: false,
-      cisFromAudit: false,
+      cisFromAudit,
       podsQueryFailed: false,
+      podsEmpty: true,
+      error: explicitEmptyPods ? 'Explicit empty pod list: no workloads to evaluate' : 'No live pods found (empty namespace/cluster): PSS cannot be computed',
       summary: {
         pss: { privileged: 0, baseline: 0, restricted: 0 },
-        cis: { pass: 0, fail: 0, warn: 0, score: null }
+        cis: cisFromAudit ? { pass: cisPass, fail: cisFail, warn: cisWarn, score: cisScore } : { pass: 0, fail: 0, warn: 0, score: null }
       },
       recommendations: [
         'No live cluster data available: connect a cluster or run a kube-bench audit before trusting a posture score.',
@@ -344,7 +305,10 @@ export async function generateKspmScorecard(options = {}) {
   }
 
   // 4. Calculate Overall Posture Score & Letter Grade
-  const overallScore = Math.round((cisScore * 0.5) + (pssResult.pssScore * 0.5));
+  // Hardcoded CIS defaults must not enter the score: average only
+  // measured components and flag partial when CIS is absent.
+  const components = cisFromAudit ? [cisScore, pssResult.pssScore] : [pssResult.pssScore];
+  const overallScore = Math.round(components.reduce((a, b) => a + b, 0) / components.length);
   let grade = 'A';
   if (overallScore >= 95) grade = 'A+';
   else if (overallScore >= 85) grade = 'A';
@@ -371,10 +335,12 @@ export async function generateKspmScorecard(options = {}) {
     // percentages instead. Callers can now label sample data as such.
     livePods,
     cisFromAudit,
+    partial: !cisFromAudit,
     podsQueryFailed: false,
+    podsEmpty: false,
     summary: {
-      pss: pssResult.summary || { privileged: 1, baseline: 2, restricted: workloadPods.length - 3 },
-      cis: { pass: cisPass, fail: cisFail, warn: cisWarn, score: cisScore }
+      pss: pssResult.summary,
+      cis: cisFromAudit ? { pass: cisPass, fail: cisFail, warn: cisWarn, score: cisScore } : { pass: 0, fail: 0, warn: 0, score: null }
     },
     recommendations: [
       'Enforce Kubernetes Pod Security Standards (PSS) at Restricted level for non-system workloads.',
@@ -395,7 +361,7 @@ export function generateKspmReport(scorecard) {
   const cis = summary.cis || {};
   const queryNote = scorecard.podsQueryFailed
     ? `\n**Pod Query**: FAILED — ${scorecard.error || 'could not list cluster pods'}\n`
-    : '';
+    : (scorecard.podsEmpty ? `\n**Pod Query**: EMPTY — ${scorecard.error || 'no live pods'}\n` : '');
 
   const findingRows = findings.map((f, idx) => {
     return `| ${idx + 1} | \`${f.resource}\` | \`${f.ruleId}\` | **${f.severity}** | ${f.title} | ${f.remediation} |`;

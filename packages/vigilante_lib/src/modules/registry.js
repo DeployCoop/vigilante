@@ -143,6 +143,7 @@ export class ModuleRegistry {
     namespace = 'default',
     clusterName = 'vigilante-dev',
     deleteNamespace = false,
+    provider = null,
     onLog = null
   }) {
     const mod = this.get(moduleId);
@@ -154,20 +155,26 @@ export class ModuleRegistry {
       onLog(`[registry] Triggering uninstallation for module '${mod.name}' (${moduleId}) in namespace '${namespace}'...`);
     }
 
-    await mod.uninstall({
+    const result = await mod.uninstall({
       clusterName,
       namespace,
       deleteNamespace,
+      provider,
       onLog
     });
-
+    if (result && result.success === false) {
+      const err = new Error(`Uninstall of module '${moduleId}' incomplete: ${(result.errors || []).join('; ')}`);
+      err.result = result;
+      throw err;
+    }
     return {
       success: true,
       moduleId,
       name: mod.name,
       namespace,
       clusterName,
-      uninstalled: true
+      uninstalled: true,
+      result: result || null
     };
   }
 
@@ -194,13 +201,17 @@ export class ModuleRegistry {
       onLog(`[registry] Phase 1/2: Uninstalling existing resources...`);
     }
 
-    // Phase 1: Clean uninstall (preserving namespace)
-    await mod.uninstall({
+    // Phase 1: Clean uninstall (preserving namespace). A failed uninstall
+    // throws here instead of reinstalling over a half-removed module (V03).
+    const uninstallResult = await mod.uninstall({
       clusterName,
       namespace,
       deleteNamespace: false,
       onLog
     });
+    if (uninstallResult && uninstallResult.success === false) {
+      throw new Error(`Reset aborted: uninstall of '${moduleId}' incomplete`);
+    }
 
     if (onLog) {
       onLog(`[registry] Phase 2/2: Reinstalling clean instance of '${mod.name}'...`);

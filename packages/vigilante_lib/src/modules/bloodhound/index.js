@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { BaseModule } from '../base.js';
 import { execStream } from '../../utils/exec.js';
 import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace } from '../../engine/k8s.js';
+import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
 import { resolveChartValuesArgs } from '../../engine/helm.js';
 import { getVigilanteConfigDir } from '../../engine/config.js';
 
@@ -44,15 +44,34 @@ export function getBloodhoundAdminPasswordFile() {
 
 async function resolveBloodhoundPassword(passwordFile) {
   try {
+    const stat = await fs.lstat(passwordFile);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`Refusing to use BloodHound password file '${passwordFile}': not a regular file`);
+    }
     const existing = (await fs.readFile(passwordFile, 'utf8')).trim();
-    if (existing) return existing;
-  } catch {
-    // No stored password yet — generate one below.
+    if (existing) {
+      await fs.chmod(passwordFile, 0o600).catch(() => {});
+      return existing;
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
   }
   const password = crypto.randomBytes(24).toString('base64url');
   await fs.mkdir(path.dirname(passwordFile), { recursive: true, mode: 0o700 });
-  await fs.writeFile(passwordFile, `${password}\n`, { mode: 0o600 });
+  await fs.writeFile(passwordFile, `${password}\n`, { mode: 0o600, flag: 'wx' });
   return password;
+}
+
+const DNS_LABEL_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+function assertBloodhoundNamespace(ns) {
+  if (!DNS_LABEL_RE.test(ns) || ns.length > 63) throw new Error(`Invalid namespace '${ns}': expected a DNS label`);
+  return ns;
+}
+async function resolveBloodhoundKubeContext(clusterName, provider) {
+  const ctxArgs = await getClusterContextArgs(clusterName, provider || null);
+  const kubeContext = ctxArgs[ctxArgs.indexOf('--context') + 1];
+  if (!kubeContext) throw new Error(`Could not resolve kube context for cluster '${clusterName}'; refusing ambient/hardcoded context`);
+  return { ctxArgs, kubeContext };
 }
 
 export async function resolveBloodhoundPostgresPassword() {
@@ -94,14 +113,17 @@ export class BloodHoundModule extends BaseModule {
     onLog = null,
     options = {}
   } = {}) {
-    const targetNamespace = namespace || options?.namespace || this.namespace;
+    const targetNamespace = assertBloodhoundNamespace(namespace || options?.namespace || this.namespace);
     const targetTlsSecret = `${targetNamespace}-tls`;
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'bloodhound';
     const releaseName = isStandardNs ? 'bloodhound' : `${targetNamespace}-bloodhound`;
     const ingressHost = isStandardNs ? `bloodhound.${domain}` : `${targetNamespace}-bloodhound.${domain}`;
+    const provider = options?.provider || null;
+    const { ctxArgs, kubeContext } = await resolveBloodhoundKubeContext(clusterName, provider);
+    const kubeEnv = getKubeExecutionEnv();
 
-    if (onLog) onLog(`[bloodhound] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
-    await ensureNamespace(targetNamespace, { onLog });
+    if (onLog) onLog(`[bloodhound] Preparing namespace '${targetNamespace}' on cluster '${clusterName}' (context '${kubeContext}')...`);
+    await ensureNamespace(targetNamespace, { onLog, clusterName, provider, ctxArgs, requireContext: true });
 
     if (certPath && keyPath) {
       if (onLog) onLog(`[bloodhound] Injecting TLS secret '${targetTlsSecret}' into namespace '${targetNamespace}'...`);
@@ -109,7 +131,12 @@ export class BloodHoundModule extends BaseModule {
         namespace: targetNamespace,
         secretName: targetTlsSecret,
         certPath,
-        keyPath
+        keyPath,
+        onLog,
+        clusterName,
+        provider,
+        ctxArgs,
+        requireContext: true
       });
     }
 
@@ -155,9 +182,10 @@ export class BloodHoundModule extends BaseModule {
     ].join('\n'), { mode: 0o600 });
 
     const helmArgs = [
-      'upgrade', '--install', '--wait', releaseName, chartPath,
+      'upgrade', '--install', '--wait', '--atomic', releaseName, chartPath,
       '--version', BLOODHOUND_CHART_VERSION,
       '--namespace', targetNamespace,
+      '--kube-context', kubeContext,
       ...valuesArgs,
       '--values', passwordsOverridePath,
       '--set', `ingress.hosts[0].host=${ingressHost}`,
@@ -166,7 +194,7 @@ export class BloodHoundModule extends BaseModule {
     ];
 
     try {
-      await execStream('helm', helmArgs, { onLog });
+      await execStream('helm', helmArgs, { onLog, env: kubeEnv });
     } finally {
       await fs.rm(passwordsOverrideDir, { recursive: true, force: true });
     }
@@ -180,48 +208,73 @@ export class BloodHoundModule extends BaseModule {
   /**
    * Uninstall BloodHound.
    */
-  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false } = {}) {
-    const targetNamespace = namespace || this.namespace;
+  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false, provider: providerArg = null, options = {} } = {}) {
+    const targetNamespace = assertBloodhoundNamespace(namespace || this.namespace);
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'bloodhound';
     const releaseName = isStandardNs ? 'bloodhound' : `${targetNamespace}-bloodhound`;
+    const provider = providerArg || options?.provider || null;
+    const { ctxArgs, kubeContext } = await resolveBloodhoundKubeContext(clusterName, provider);
+    const kubeEnv = getKubeExecutionEnv();
+    const errors = [];
+    const steps = { helm: 'pending', namespace: 'skipped' };
 
-    if (onLog) onLog(`[bloodhound] Uninstalling BloodHound from namespace '${targetNamespace}'...`);
+    if (onLog) onLog(`[bloodhound] Uninstalling BloodHound from namespace '${targetNamespace}' (context '${kubeContext}')...`);
     try {
-      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace]);
-    } catch {
-      // Ignore if already uninstalled
+      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace, '--kube-context', kubeContext], { env: kubeEnv });
+      steps.helm = 'done';
+    } catch (err) {
+      const msg = `${err.stderr || ''} ${err.message || ''}`;
+      if (/not found|no such release/i.test(msg)) steps.helm = 'absent';
+      else { steps.helm = 'failed'; errors.push(`helm uninstall failed: ${err.message}`); }
     }
 
-    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
-      if (onLog) onLog(`[bloodhound] Deleting namespace '${targetNamespace}'...`);
-      try {
-        await execa('kubectl', ['delete', 'namespace', targetNamespace, '--timeout=60s']);
-      } catch {
-        // Ignore if already deleted
+    if (deleteNamespace) {
+      if (['default', 'kube-system', 'kube-public', 'kube-node-lease'].includes(targetNamespace)) {
+        steps.namespace = 'refused';
+        errors.push(`refusing to delete system namespace '${targetNamespace}'`);
+      } else if (steps.helm === 'failed') {
+        steps.namespace = 'skipped-helm-failed';
+      } else {
+        if (onLog) onLog(`[bloodhound] Deleting namespace '${targetNamespace}'...`);
+        try {
+          await execa('kubectl', [...ctxArgs, 'delete', 'namespace', targetNamespace, '--timeout=60s', '--ignore-not-found=true'], { env: kubeEnv });
+          steps.namespace = 'done';
+        } catch (err) {
+          steps.namespace = 'failed';
+          errors.push(`namespace delete failed: ${err.message}`);
+        }
       }
     }
+    const result = { ok: errors.length === 0, success: errors.length === 0, namespace: targetNamespace, releaseName, steps, errors };
+    if (errors.length) {
+      const err = new Error(`bloodhound uninstall incomplete: ${errors.join('; ')}`);
+      err.result = result;
+      throw err;
+    }
+    return result;
   }
 
   /**
    * Check status of BloodHound.
    */
-  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null } = {}) {
+  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
 
     try {
+      const { ctxArgs } = await resolveBloodhoundKubeContext(clusterName, provider || options?.provider || null);
       const { stdout: podsJson } = await execa('kubectl', [
+        ...ctxArgs,
         'get', 'pods',
         '-n', targetNamespace,
-        '--context', `k3d-${clusterName}`,
         '--request-timeout=3s',
         '-o', 'json'
-      ]);
+      ], { env: getKubeExecutionEnv() });
       const parsed = JSON.parse(podsJson);
       const pods = (parsed.items || []).map(p => ({
         name: p.metadata.name,
         namespace: p.metadata.namespace || targetNamespace,
         phase: p.status.phase,
-        ready: p.status.containerStatuses?.every(c => c.ready) || false,
+        ready: Array.isArray(p.status.containerStatuses) && p.status.containerStatuses.length > 0 && p.status.containerStatuses.every(c => c.ready),
         restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
       }));
 
@@ -233,17 +286,20 @@ export class BloodHoundModule extends BaseModule {
         name: this.name,
         namespace: targetNamespace,
         installed: isInstalled,
+        reachable: true,
         status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
         pods,
         endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
       };
-    } catch {
+    } catch (err) {
       return {
         id: this.id,
         name: this.name,
         namespace: targetNamespace,
         installed: false,
-        status: 'Not Installed',
+        reachable: false,
+        status: 'Unknown (cluster unreachable or context unresolved)',
+        error: err.message,
         pods: [],
         endpoints: []
       };

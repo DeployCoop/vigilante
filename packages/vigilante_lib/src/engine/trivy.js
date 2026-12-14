@@ -90,7 +90,7 @@ export function parseTrivyOutput(rawJson) {
     summary: { critical: 0, high: 0, medium: 0, low: 0, total: 0 }
   };
 
-  if (!rawJson || typeof rawJson !== 'string') return result;
+  if (!rawJson || typeof rawJson !== 'string') { result.parseError = 'empty output'; return result; }
 
   try {
     const parsed = JSON.parse(rawJson);
@@ -157,8 +157,9 @@ export function parseTrivyOutput(rawJson) {
         result.summary.total++;
       }
     }
-  } catch {
-    // Malformed JSON
+  } catch (err) {
+    // R14: malformed output is a failed scan, not a clean one.
+    result.parseError = `unparseable trivy output: ${err.message}`;
   }
 
   return result;
@@ -183,6 +184,7 @@ export async function runTrivyAudit(target, profileId = 'image', opts = {}) {
   const timestamp = new Date().toISOString();
   const scanId = `trivy_${target.replace(/[^a-zA-Z0-9_.-]/g, '_')}_${Date.now()}`;
   let rawOutput = '';
+  let execError = null;
   let parsedData = { vulnerabilities: [], misconfigurations: [], secrets: [], summary: { critical: 0, high: 0, medium: 0, low: 0, total: 0 } };
 
   if (tool.runner === 'host') {
@@ -194,6 +196,9 @@ export async function runTrivyAudit(target, profileId = 'image', opts = {}) {
     } catch (err) {
       rawOutput = err.stdout || '';
       parsedData = parseTrivyOutput(rawOutput);
+      // Trivy exits non-zero on findings in some profiles; only treat as
+      // failure when no parseable report came back (R14).
+      if (parsedData.parseError) execError = err.message;
     }
   } else if (tool.runner === 'docker') {
     const args = ['run', '--rm', '-v', '/var/run/docker.sock:/var/run/docker.sock', 'aquasec/trivy:latest', ...profile.buildArgs(target, opts)];
@@ -204,6 +209,7 @@ export async function runTrivyAudit(target, profileId = 'image', opts = {}) {
     } catch (err) {
       rawOutput = err.stdout || '';
       parsedData = parseTrivyOutput(rawOutput);
+      if (parsedData.parseError) execError = err.message;
     }
   } else {
     // Synthetic fallback
@@ -229,12 +235,15 @@ export async function runTrivyAudit(target, profileId = 'image', opts = {}) {
     ...parsedData,
     synthetic: !ranForReal,
     runner: ranForReal ? tool.runner : 'none',
-    status: ranForReal ? 'COMPLETED' : 'UNKNOWN',
+    // R14: an exec/parse failure must not look like a clean COMPLETED scan.
+    status: !ranForReal ? 'UNKNOWN' : (execError ? 'ERROR' : 'COMPLETED'),
+    error: execError,
     rawOutput
   };
 
   const filePath = path.join(trivyDir, `${scanId}.json`);
-  await fs.writeFile(filePath, JSON.stringify(record, null, 2), 'utf8');
+  await fs.writeFile(filePath, JSON.stringify(record, null, 2), { mode: 0o600, encoding: 'utf8' });
+  await fs.chmod(filePath, 0o600).catch(() => {});
 
   // GPG sign if configured
   await autoSignIfConfigured(filePath);
@@ -297,6 +306,11 @@ export async function listSavedTrivyScans() {
             profile: parsed.profile || 'unknown',
             timestamp: parsed.timestamp || '',
             summary: parsed.summary || { total: 0 },
+            // R14: keep provenance markers in listings.
+            synthetic: parsed.synthetic === true,
+            runner: parsed.runner || 'unknown',
+            status: parsed.status || 'UNKNOWN',
+            error: parsed.error || null,
             filePath: fullPath
           });
         } catch {
