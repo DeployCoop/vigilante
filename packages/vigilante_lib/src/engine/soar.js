@@ -377,7 +377,13 @@ export async function releaseContainment(containmentId) {
   // unknown cluster state) remained. Only a confirmed delete (or a
   // record that was never applied) may be reported released.
   const wasApplied = record.appliedToCluster === true || record.status === 'ACTIVE';
-  if (record.policyName && record.namespace) {
+  // Only an applied containment has a NetworkPolicy to delete. A STAGED
+  // record carries policyName/namespace (the would-be policy) but was
+  // never applied, so attempting a cluster delete for it can only fail
+  // spuriously (e.g. no cluster reachable) and block an honest local
+  // release. Gate the delete on wasApplied; V46 honesty is preserved
+  // for applied records below.
+  if (wasApplied && record.policyName && record.namespace) {
     // Positional kubectl args from a record file: reject flag-shaped
     // values instead of letting them be parsed as kubectl flags.
     if (String(record.policyName).startsWith('-') || String(record.namespace).startsWith('-')) {
