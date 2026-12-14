@@ -11,6 +11,12 @@ import { autoSignIfConfigured } from './gpg.js';
 import { saveEvidenceFile } from './evidence.js';
 import { logger } from '../utils/logger.js';
 
+// R44 (#74): pinned to the exact release tags `latest` resolved to on
+// 2026-12-14 (kube-bench sha256:6ec44f70...; kube-hunter 0.6.8 is the
+// newest published version tag, upstream unmaintained since 2022).
+export const KUBE_BENCH_IMAGE = 'aquasec/kube-bench:v0.17.0';
+export const KUBE_HUNTER_IMAGE = 'aquasec/kube-hunter:0.6.8';
+
 export const KUBEAUDIT_PROFILES = [
   {
     id: 'kube-bench',
@@ -51,7 +57,7 @@ export async function checkKubeAuditToolsInstalled() {
     result.kubeBench = { installed: true, runner: 'host' };
   } catch {
     try {
-      await execa('docker', ['image', 'inspect', 'aquasec/kube-bench:latest'], { timeout: 3000 });
+      await execa('docker', ['image', 'inspect', KUBE_BENCH_IMAGE], { timeout: 3000 });
       result.kubeBench = { installed: true, runner: 'docker' };
     } catch {
       result.kubeBench = { installed: false, runner: 'none' };
@@ -63,7 +69,7 @@ export async function checkKubeAuditToolsInstalled() {
     result.kubeHunter = { installed: true, runner: 'host' };
   } catch {
     try {
-      await execa('docker', ['image', 'inspect', 'aquasec/kube-hunter:latest'], { timeout: 3000 });
+      await execa('docker', ['image', 'inspect', KUBE_HUNTER_IMAGE], { timeout: 3000 });
       result.kubeHunter = { installed: true, runner: 'docker' };
     } catch {
       result.kubeHunter = { installed: false, runner: 'none' };

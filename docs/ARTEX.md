@@ -44,8 +44,9 @@ exploitation traffic from inside the cluster and captures HTTP traffic
   non-private internet egress). Private/in-cluster targets and host LLM
   endpoints (e.g. Ollama on the host) need a narrow, reviewed egress rule.
   Verify your CNI enforces NetworkPolicy.
-- TODO: pin the ARTEX image by digest once a verifiable upstream digest is
-  confirmed; installs currently reference `:latest`.
+- The ARTEX image is pinned to the exact release tag `0.7.1` (R44/#74);
+  pinning by digest remains a TODO once a verifiable upstream digest is
+  confirmed.
 
 ## API URL / token
 

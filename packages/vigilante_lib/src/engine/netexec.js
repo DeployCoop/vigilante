@@ -13,6 +13,15 @@ import { autoSignIfConfigured } from './gpg.js';
 import { saveEvidenceFile } from './evidence.js';
 import { logger } from '../utils/logger.js';
 
+// R44 (#74): the previous netexec/netexec ref does not exist on
+// Docker Hub (404, verified 2026-12-14) so the docker path could never
+// pull. The official image is ghcr.io/pennyw0rth/netexec; only its
+// floating :latest tag was verifiable, so this stays unpinned.
+// TODO(#74): pin to an exact release tag/digest once upstream publishes
+// verifiable version tags.
+export const NETEXEC_IMAGE = 'ghcr.io/pennyw0rth/netexec:latest';
+export const NETEXEC_IMAGE_PINNED = false;
+
 export const NETEXEC_PROFILES = [
   {
     id: 'smb-signing',
@@ -64,7 +73,7 @@ export async function checkNetexecInstalled() {
   }
 
   try {
-    await execa('docker', ['image', 'inspect', 'netexec/netexec:latest'], { timeout: 3000 });
+    await execa('docker', ['image', 'inspect', NETEXEC_IMAGE], { timeout: 3000 });
     return { installed: true, bin: 'docker', runner: 'docker' };
   } catch {
     return { installed: false, bin: 'none', runner: 'native-fallback' };
@@ -263,7 +272,7 @@ export async function runNetexecAudit(target, profileId = 'smb-signing', opts = 
         }
       }
       try {
-        const res = await execa('docker', ['run', '--rm', ...dockerMountArgs, 'netexec/netexec:latest', ...profile.buildArgs(target, dockerScanOpts)], { timeout: DEFAULT_NETEXEC_TIMEOUT_MS, maxBuffer: NETEXEC_MAX_BUFFER_BYTES });
+        const res = await execa('docker', ['run', '--rm', ...dockerMountArgs, NETEXEC_IMAGE, ...profile.buildArgs(target, dockerScanOpts)], { timeout: DEFAULT_NETEXEC_TIMEOUT_MS, maxBuffer: NETEXEC_MAX_BUFFER_BYTES });
         rawOutput = res.stdout;
         findings = parseNetexecOutput(rawOutput);
       } catch (err) {

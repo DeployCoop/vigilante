@@ -14,6 +14,11 @@ import { saveEvidenceFile } from './evidence.js';
 import { detectNetworkSubnets } from './nmap.js';
 import { logger } from '../utils/logger.js';
 
+// R44 (#74): pinned to the exact release tags `latest` resolved to on
+// 2026-12-14 (naabu sha256:03f64a97..., httpx sha256:2dece199...).
+export const NAABU_IMAGE = 'projectdiscovery/naabu:v2.8.0';
+export const HTTPX_IMAGE = 'projectdiscovery/httpx:v1.13.1';
+
 export const RECON_PROFILES = [
   {
     id: 'fast-ports',
@@ -83,7 +88,7 @@ export async function checkReconToolsInstalled() {
   } catch {
     // Check container runner fallback
     try {
-      await execa('docker', ['image', 'inspect', 'projectdiscovery/naabu:latest'], { timeout: 3000 });
+      await execa('docker', ['image', 'inspect', NAABU_IMAGE], { timeout: 3000 });
       result.naabu = { installed: true, version: 'docker (projectdiscovery/naabu)', runner: 'docker' };
     } catch {
       result.naabu = { installed: false, version: 'Node.js Socket Fallback', runner: 'native-fallback' };
@@ -100,7 +105,7 @@ export async function checkReconToolsInstalled() {
     };
   } catch {
     try {
-      await execa('docker', ['image', 'inspect', 'projectdiscovery/httpx:latest'], { timeout: 3000 });
+      await execa('docker', ['image', 'inspect', HTTPX_IMAGE], { timeout: 3000 });
       result.httpx = { installed: true, version: 'docker (projectdiscovery/httpx)', runner: 'docker' };
     } catch {
       result.httpx = { installed: false, version: 'Node.js Fetch Fallback', runner: 'native-fallback' };

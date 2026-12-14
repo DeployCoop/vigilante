@@ -1,12 +1,12 @@
 image:
   repository: specterops/bloodhound
-  tag: "latest"
+  tag: "9.11.0" # R44 (#74): exact tag latest resolved to (sha256:2522dce5...)
   pullPolicy: IfNotPresent
 
 postgres:
   image:
     repository: postgres
-    tag: "16-alpine"
+    tag: "16.16-alpine" # R44 (#74) pinned within 16 line
   database: bloodhound
   username: bloodhound
   # No default: the install generates a random password, stores it 0600

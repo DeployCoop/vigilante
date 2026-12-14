@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/zaproxy/zaproxy
-  tag: "stable"
+  tag: "2.17.1" # R44 (#74): current stable release, version tags published on GHCR
   pullPolicy: IfNotPresent
 
 service:

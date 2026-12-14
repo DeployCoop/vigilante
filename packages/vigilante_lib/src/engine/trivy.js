@@ -13,6 +13,10 @@ import { saveEvidenceFile } from './evidence.js';
 import { calculateNistIncidentScore, generateNistIncidentRecord } from './nist.js';
 import { logger } from '../utils/logger.js';
 
+// R44 (#74): pinned to the exact release tag `latest` resolved to on
+// 2026-12-14 (Docker Hub digest sha256:6c905f47...). Bump deliberately.
+export const TRIVY_IMAGE = 'aquasec/trivy:0.77.0';
+
 export const TRIVY_PROFILES = [
   {
     id: 'image',
@@ -69,7 +73,7 @@ export async function checkTrivyInstalled() {
     };
   } catch {
     try {
-      await execa('docker', ['image', 'inspect', 'aquasec/trivy:latest'], { timeout: 3000 });
+      await execa('docker', ['image', 'inspect', TRIVY_IMAGE], { timeout: 3000 });
       return { installed: true, version: 'docker (aquasec/trivy)', runner: 'docker' };
     } catch {
       return { installed: false, version: 'offline emulation', runner: 'none' };
@@ -201,7 +205,7 @@ export async function runTrivyAudit(target, profileId = 'image', opts = {}) {
       if (parsedData.parseError) execError = err.message;
     }
   } else if (tool.runner === 'docker') {
-    const args = ['run', '--rm', '-v', '/var/run/docker.sock:/var/run/docker.sock', 'aquasec/trivy:latest', ...profile.buildArgs(target, opts)];
+    const args = ['run', '--rm', '-v', '/var/run/docker.sock:/var/run/docker.sock', TRIVY_IMAGE, ...profile.buildArgs(target, opts)];
     try {
       const res = await execa('docker', args);
       rawOutput = res.stdout;

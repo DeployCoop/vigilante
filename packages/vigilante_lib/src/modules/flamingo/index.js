@@ -12,6 +12,11 @@ const __dirname = path.dirname(__filename);
 
 // R44: pin the vendored chart version (Chart.yaml version: 0.1.0).
 export const FLAMINGO_CHART_VERSION = '0.1.0';
+// TODO(#74): no verifiable version tag exists for this image (checked
+// 2026-12-14); it is expected to be built/imported locally. Pin to an
+// exact tag/digest once upstream publishes one.
+export const FLAMINGO_IMAGE = 'ghcr.io/joshuacox/flamingo:latest';
+export const FLAMINGO_IMAGE_PINNED = false;
 
 export class FlamingoModule extends BaseModule {
   constructor() {
@@ -62,10 +67,10 @@ export class FlamingoModule extends BaseModule {
 
     // Ensure local image is imported into k3d cluster if present on host
     try {
-      const { stdout: imgExists } = await execa('docker', ['images', '-q', 'ghcr.io/joshuacox/flamingo:latest']);
+      const { stdout: imgExists } = await execa('docker', ['images', '-q', FLAMINGO_IMAGE]);
       if (imgExists && imgExists.trim()) {
-        if (onLog) onLog(`[flamingo] Importing local image 'ghcr.io/joshuacox/flamingo:latest' into k3d cluster '${clusterName}'...`);
-        await execa('k3d', ['image', 'import', 'ghcr.io/joshuacox/flamingo:latest', '-c', clusterName]);
+        if (onLog) onLog(`[flamingo] Importing local image '${FLAMINGO_IMAGE}' into k3d cluster '${clusterName}'...`);
+        await execa('k3d', ['image', 'import', FLAMINGO_IMAGE, '-c', clusterName]);
       }
     } catch {
       // Ignore if docker or k3d is not available in environment

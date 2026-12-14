@@ -1,6 +1,6 @@
 image:
   repository: falcosecurity/falco
-  tag: "latest"
+  tag: "0.45.2" # R44 (#74) pinned (sha256:1562a643...)
   pullPolicy: IfNotPresent
 
 driver:
@@ -21,7 +21,7 @@ falcosidekick:
   redis:
     image:
       repository: redis/redis-stack-server
-      tag: "latest"
+      tag: "7.4.0-v8" # R44 (#74): exact tag latest resolved to (sha256:798ab84d...)
 
 service:
   type: ClusterIP

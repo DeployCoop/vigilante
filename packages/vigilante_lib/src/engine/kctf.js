@@ -8,6 +8,12 @@ import { logger } from '../utils/logger.js';
 import { getCtfSandboxesFile, requireCtfFlagSecret, assertDnsLabel, isValidHostname } from './config.js';
 import { KUBECTL_TIMEOUT_MS, getClusterContextArgs, getKubeExecutionEnv } from './k8s.js';
 
+// R44 (#74): pinned to the exact release tags the floating refs resolved
+// to on 2026-12-14 (busybox:latest sha256:a46257e0...;
+// nginx:alpine sha256:25a0ee12...). Bump deliberately.
+export const BUSYBOX_IMAGE = 'busybox:1.38.0';
+export const NGINX_IMAGE = 'nginx:1.31.11-alpine';
+
 export const CHALLENGE_CATEGORIES = [
   { id: 'web', name: 'Web Exploitation', icon: '🌐', color: 'blue', description: 'HTTP/HTTPS vulnerabilities, auth bypass, injection & token flaws' },
   { id: 'pwn', name: 'Binary Exploitation (nsjail)', icon: '💣', color: 'red', description: 'Sandboxed TCP ELF binaries running under nsjail process isolation' },
@@ -40,7 +46,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'HTTP',
     description: 'Nginx static service with hidden administrative headers and debug endpoints.',
-    image: 'nginx:alpine',
+    image: NGINX_IMAGE,
     hints: ['Inspect HTTP response headers and look for non-standard administrative parameters.'],
     containerConfig: {
       ports: [80],
@@ -58,7 +64,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'HTTP',
     description: 'Web API accepting bearer tokens with algorithm misconfiguration flaws.',
-    image: 'busybox:latest',
+    image: BUSYBOX_IMAGE,
     hints: ['Test the algorithm header parameter or forge an unverified signature token.'],
     containerConfig: {
       ports: [80],
@@ -77,7 +83,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'HTTP',
     description: 'Simulated backend directory search interface with structured database queries.',
-    image: 'busybox:latest',
+    image: BUSYBOX_IMAGE,
     hints: ['Probe the search parameter using boolean-based or union-based inputs.'],
     containerConfig: {
       ports: [80],
@@ -98,7 +104,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'TCP',
     description: 'Isolated network socket echoing contestant input running inside nsjail container.',
-    image: 'busybox:latest',
+    image: BUSYBOX_IMAGE,
     hints: ['Connect via netcat and probe how the input stream is reflected back.'],
     containerConfig: {
       ports: [31337],
@@ -117,7 +123,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'TCP',
     description: 'TCP service vulnerable to standard stack smashing and control flow redirection.',
-    image: 'busybox:latest',
+    image: BUSYBOX_IMAGE,
     hints: ['Determine the offset between the stack buffer and the saved return pointer.'],
     containerConfig: {
       ports: [31338],
@@ -136,7 +142,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'TCP',
     description: 'Interactive chunk allocator challenge testing use-after-free and double-free handling.',
-    image: 'busybox:latest',
+    image: BUSYBOX_IMAGE,
     hints: ['Observe allocation order and chunk reuse behavior after deletion.'],
     containerConfig: {
       ports: [31339],
@@ -157,7 +163,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'TCP',
     description: 'Interactive TCP service providing least-significant-bit parity feedback for ciphertexts.',
-    image: 'busybox:latest',
+    image: BUSYBOX_IMAGE,
     hints: ['Multiply ciphertext by 2^e mod N and query parity to perform a binary search.'],
     containerConfig: {
       ports: [20001],
@@ -176,7 +182,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'TCP',
     description: 'Demonstrates many-time-pad vulnerability by encrypting multiple plaintexts with identical keystreams.',
-    image: 'busybox:latest',
+    image: BUSYBOX_IMAGE,
     hints: ['XOR two ciphertexts together to eliminate the keystream and analyze character cribs.'],
     containerConfig: {
       ports: [20002],
@@ -197,7 +203,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'HTTP',
     description: 'Web service providing the crackme binary for download and an online key verification endpoint.',
-    image: 'nginx:alpine',
+    image: NGINX_IMAGE,
     hints: ['Disassemble the validation routine to extract the mathematical key check algorithm.'],
     containerConfig: {
       ports: [80],
@@ -212,7 +218,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'HTTP',
     description: 'Client-side WebAssembly module validating passphrases through obfuscated linear memory logic.',
-    image: 'nginx:alpine',
+    image: NGINX_IMAGE,
     hints: ['Convert the .wasm binary to WAT (WebAssembly text) or inspect exports with Ghidra.'],
     containerConfig: {
       ports: [80],
@@ -229,7 +235,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'HTTP',
     description: 'Forensics case file containing network PCAP capture with hidden covert channel transmissions.',
-    image: 'nginx:alpine',
+    image: NGINX_IMAGE,
     hints: ['Filter DNS query logs in Wireshark for base64 or hex encoded subdomains.'],
     containerConfig: {
       ports: [80],
@@ -244,7 +250,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'HTTP',
     description: 'Simulated multi-source log stream recording an adversary pivoting across internal subnets.',
-    image: 'nginx:alpine',
+    image: NGINX_IMAGE,
     hints: ['Correlate user logon events (4624) with suspicious parent-child process invocations.'],
     containerConfig: {
       ports: [80],
@@ -261,7 +267,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'TCP',
     description: 'Python REPL with __builtins__ stripped, challenging contestants to reach os.system or open.',
-    image: 'busybox:latest',
+    image: BUSYBOX_IMAGE,
     hints: ['Traverse the object subclass inheritance tree: "".__class__.__mro__[1].__subclasses__()'],
     containerConfig: {
       ports: [13337],
@@ -280,7 +286,7 @@ export const CHALLENGE_TEMPLATES = [
     protocol: 'TCP',
     serviceType: 'TCP',
     description: 'Restricted shell rejecting spaces, slashes, and control symbols, requiring parameter expansion.',
-    image: 'busybox:latest',
+    image: BUSYBOX_IMAGE,
     hints: ['Use ${IFS} for whitespace and construct command strings from environment variable slices.'],
     containerConfig: {
       ports: [13338],
@@ -356,7 +362,7 @@ export function generateChallengeManifest({
   // random flag for this manifest, never a published template value.
   const flag = customFlag || generateDynamicFlag('kctf', name);
   const targetPort = tpl.containerConfig?.ports?.[0] || port;
-  const containerImage = tpl.image || 'busybox:latest';
+  const containerImage = tpl.image || BUSYBOX_IMAGE;
   const appLabel = `chal-${name}`;
 
   let commandAndArgs = '';
@@ -1054,7 +1060,7 @@ export function generateEphemeralSandboxManifest({
   const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
   const createdAt = new Date().toISOString();
 
-  const image = containerConfig.image || 'nginx:alpine';
+  const image = containerConfig.image || NGINX_IMAGE;
   if (/\s/.test(image)) {
     throw new Error(`Invalid container image '${image}': must not contain whitespace`);
   }

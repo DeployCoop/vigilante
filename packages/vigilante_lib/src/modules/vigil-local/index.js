@@ -157,7 +157,7 @@ export class VigilLocalModule extends BaseModule {
     // checkout's version.
     const vigilChartVersion = await this.readLocalChartVersion(vigilChartPath);
     if (onLog) {
-      onLog(`[vigil-local] Resolved local Vigil Helm chart: ${vigilChartPath}`);
+      onLog(`[vigil-local] Resolved local Vigil Helm chart: ${vigilChartPath} (chart version ${vigilChartVersion})`);
       onLog(`[vigil-local] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
     }
 

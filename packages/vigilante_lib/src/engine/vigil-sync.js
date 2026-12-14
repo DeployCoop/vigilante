@@ -23,7 +23,9 @@ import {
 export const DEFAULT_DEX_CONNECTOR_ID = 'axonwall-ldap';
 export const DEFAULT_DEX_CLIENT_ID = 'vigil-soc';
 export const DEFAULT_DEX_IMAGE = 'ghcr.io/dexidp/dex:v2.41.1';
-export const DEFAULT_SYNC_CRON_IMAGE = 'node:22-alpine';
+// R44 (#74): pinned within the 22 line to the exact tag 22-alpine
+// resolved to on 2026-12-14 (sha256:2dcba0c1...).
+export const DEFAULT_SYNC_CRON_IMAGE = 'node:22.24.0-alpine';
 export const DEFAULT_AXONWALL_SCIM_CONFIG_PATH = '/var/lib/axonwall/vigilante/vigil-scim.json';
 
 export const SCIM_SCHEMA_USER = 'urn:ietf:params:scim:schemas:core:2.0:User';

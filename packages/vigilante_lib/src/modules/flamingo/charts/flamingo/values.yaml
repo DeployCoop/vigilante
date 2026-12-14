@@ -7,6 +7,8 @@ image:
   repository: ghcr.io/joshuacox/flamingo
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
+  # TODO(#74): no verifiable version tag for ghcr.io/joshuacox/flamingo
+  # (checked 2026-12-14); pin once upstream publishes one.
   tag: "latest"
 
 imagePullSecrets: []

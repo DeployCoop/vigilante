@@ -34,8 +34,11 @@ export const MAX_LLM_RESPONSE_BYTES = 10 * 1024 * 1024;
 /**
  * Read a fetch Response body as text, cancelling the stream past the cap.
  * Test doubles (and some fetch shims) expose json()/text() without a
- * body stream; those fall back to the plain read — the cap defends
- * against real network bodies, not mocks.
+ * body stream; those fall back to the plain read, but the result is
+ * still byte-checked against the cap before it is handed on (R34
+ * residual: the fallback used to return response.text() unchecked).
+ * Note the fallback cannot bound memory during the read itself —
+ * text() buffers first — it only refuses an oversized result.
  * @param {Response} response
  * @param {Object} [options]
  * @param {number} [options.maxBytes]
@@ -44,7 +47,11 @@ export const MAX_LLM_RESPONSE_BYTES = 10 * 1024 * 1024;
  */
 export async function readCappedText(response, { maxBytes = MAX_LLM_RESPONSE_BYTES, what = 'response body' } = {}) {
   if (!response.body) {
-    return response.text();
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`LLM ${what} exceeded the ${maxBytes}-byte cap; aborting a runaway provider response.`);
+    }
+    return text;
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf8');
