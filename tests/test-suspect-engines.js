@@ -56,12 +56,18 @@ console.log('✔ Group 1 passed: datalake query API is async and returns rows.')
 {
   const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vigilante-kubectl-argv-'));
   const argvLog = path.join(stubDir, 'argv.log');
-  fs.writeFileSync(path.join(stubDir, 'kubectl'), `#!/bin/sh\necho "$@" >> ${argvLog}\nexit 0\n`, { mode: 0o755 });
+  // The stub must answer context resolution: a mock spawn stores
+  // kubeContext null, so terminate resolves the named cluster's context
+  // via `kubectl config get-contexts` and fails closed (no delete) when
+  // no context matches. Answering with the k3d context lets the delete
+  // path be genuinely exercised.
+  fs.writeFileSync(path.join(stubDir, 'kubectl'), `#!/bin/sh\necho "$@" >> ${argvLog}\nif [ "$1 $2" = "config get-contexts" ]; then echo k3d-vigilante-dev; fi\nexit 0\n`, { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = stubDir + ':' + oldPath;
   try {
     const sbx = await spawnEphemeralSandbox({ teamId: 'teamargv', challengeId: 'crypto-oracle-rsa', mock: true });
-    await terminateSandbox({ sandboxId: sbx.id, mock: false });
+    const term = await terminateSandbox({ sandboxId: sbx.id, mock: false });
+    assert.strictEqual(term.success, true, term.message);
   } finally {
     process.env.PATH = oldPath;
   }
@@ -76,6 +82,7 @@ console.log('✔ Group 1 passed: datalake query API is async and returns rows.')
   assert.ok(deleteLine.includes(`ingress/${appName}-ingress`), deleteLine);
   assert.ok(deleteLine.includes(`networkpolicy/${appName}-netpol`), deleteLine);
   assert.ok(!deleteLine.includes('deployment,service'), 'cross-product type list must be gone');
+  assert.ok(deleteLine.includes('--context k3d-vigilante-dev'), deleteLine);
 }
 console.log('✔ Group 2 passed: kCTF cleanup deletes exactly the four owned objects, type-qualified.');
 

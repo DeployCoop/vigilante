@@ -84,8 +84,10 @@ while [ $# -gt 0 ]; do
     *) shift;;
   esac
 done
-[ -n "$cert" ] && echo CERT > "$cert"
-[ -n "$key" ] && echo KEY > "$key"
+# checkCertificates now validates the pair (parseable, unexpired, SAN
+# coverage, key match), so the stub must mint a real self-signed pair —
+# fake CERT/KEY files are correctly treated as invalid and regenerated.
+[ -n "$cert" ] && [ -n "$key" ] && openssl req -x509 -newkey rsa:2048 -keyout "$key" -out "$cert" -days 365 -nodes -subj "/CN=reuse.local" -addext "subjectAltName=DNS:reuse.local,DNS:*.reuse.local,DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
 exit 0
 `
   });
@@ -128,6 +130,7 @@ exit 0
 `,
     kubectl: `#!/bin/sh
 case "$*" in
+  *"config get-contexts"*) echo k3d-ports-inst;;
   *"/readyz"*) echo ok;;
   *) echo '{}';;
 esac
@@ -231,8 +234,11 @@ console.log('✔ Group 6 passed: config dir resolution is stable and theme color
   await assert.rejects(() => ensureNamespace('-prod-ns-'), /Invalid namespace/);
   await assert.rejects(() => ensureNamespace('---'), /Invalid namespace/);
   await assert.rejects(() => ensureNamespace('a'.repeat(80)), /Invalid namespace/);
+  // ensureNamespace only treats NotFound as "create it"; any other get
+  // failure (RBAC, transient, bad context) now surfaces instead of being
+  // masked by a create attempt, so the stub must say NotFound.
   const stubDir = makeStubDir({
-    kubectl: '#!/bin/sh\nif [ "$1" = "get" ]; then exit 1; fi\nexit 0\n'
+    kubectl: '#!/bin/sh\nif [ "$1" = "get" ]; then echo \'Error from server (NotFound): namespaces "valid-ns-1" not found\' >&2; exit 1; fi\nexit 0\n'
   });
   await withPath(stubDir, async () => {
     await ensureNamespace('valid-ns-1'); // must not throw
