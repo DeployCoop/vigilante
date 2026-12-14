@@ -98,13 +98,19 @@ export async function POST(request: Request) {
     }
 
     if (action === 'uninstall') {
-      await mod.uninstall({
+      // Propagate per-step uninstall results; never unconditional success (V03).
+      const result = await mod.uninstall({
         clusterName,
         namespace,
         onLog
       });
-
-      return NextResponse.json({ success: true, action: 'uninstalled', moduleId, logs });
+      if (result && result.success === false) {
+        return NextResponse.json(
+          { success: false, action: 'uninstall-incomplete', moduleId, logs, result },
+          { status: 502 }
+        );
+      }
+      return NextResponse.json({ success: true, action: 'uninstalled', moduleId, logs, result: result || null });
     }
 
     return NextResponse.json({ success: false, error: 'Unknown action' }, { status: 400 });

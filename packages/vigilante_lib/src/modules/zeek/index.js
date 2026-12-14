@@ -149,17 +149,22 @@ export class ZeekModule extends BaseModule {
         name: this.name,
         namespace: targetNamespace,
         installed: isInstalled,
+        reachable: true,
         status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
         pods,
         endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
       };
-    } catch {
+    } catch (err) {
+      // Cluster unreachable / context unresolved: install state is
+      // unknown, not "Not Installed" (status honesty, cf. bloodhound).
       return {
         id: this.id,
         name: this.name,
         namespace: targetNamespace,
         installed: false,
-        status: 'Not Installed',
+        reachable: false,
+        status: 'Unknown (cluster unreachable or context unresolved)',
+        error: err.message,
         pods: [],
         endpoints: []
       };

@@ -6,7 +6,8 @@ import path from 'node:path';
 import { logger } from '../utils/logger.js';
 import { runInteractiveTerminal } from '../utils/terminal-runner.js';
 import { sanitizePathComponent } from './config.js';
-import { resolveKubeContext, getClusterContext, KUBECTL_TIMEOUT_MS } from './cluster.js';
+import { resolveKubeContext, KUBECTL_TIMEOUT_MS } from './cluster.js';
+import { getKubeExecutionEnv, pickClusterContext } from './k8s.js';
 
 /**
  * Format age from ISO timestamp into concise human string (e.g. 12s, 4m, 2h, 5d)
@@ -100,7 +101,7 @@ export function computePodStatus(pod) {
  * empty cluster: callers must distinguish the throw from a genuinely
  * empty (zero-pod) result instead of treating [] as "no pods".
  */
-export async function getPodsWide({ clusterName = 'vigilante-dev', namespace = null } = {}) {
+export async function getPodsWide({ clusterName = 'vigilante-dev', namespace = null, provider = null } = {}) {
   const args = ['get', 'pods'];
   if (namespace && namespace !== 'all') {
     args.push('-n', namespace);
@@ -114,12 +115,10 @@ export async function getPodsWide({ clusterName = 'vigilante-dev', namespace = n
     // Context resolution is part of the query: a failure to resolve the
     // cluster context is a query failure, not a reason to silently
     // report zero pods (and not a reason to query the ambient context).
-    if (clusterName) {
-      const targetCtx = await resolveKubeContext(clusterName);
-      if (targetCtx) {
-        args.push('--context', targetCtx);
-      }
-    }
+    // E5: never query ambient. resolveKubeContext throws on no-match;
+    // a missing clusterName is an error, not an ambient query.
+    if (!clusterName) throw new Error('getPodsWide: clusterName is required — refusing ambient-context query.');
+    args.push('--context', await resolveKubeContext(clusterName, provider));
 
     const { stdout } = await execa('kubectl', args);
     const parsed = JSON.parse(stdout || '{"items":[]}');
@@ -306,19 +305,15 @@ export function openInSystemPager(content, filenameHint = 'output.txt') {
  * @param {number} [options.tailLines]
  * @returns {Promise<string>}
  */
-export async function getPodLogs({ clusterName = 'vigilante-dev', namespace = 'default', podName, container = null, tailLines = 100 } = {}) {
+export async function getPodLogs({ clusterName = 'vigilante-dev', namespace = 'default', podName, container = null, tailLines = 100, provider = null } = {}) {
   if (!podName) return 'No pod specified';
   const args = ['logs', podName, '-n', namespace, `--tail=${tailLines}`];
   if (container) {
     args.push('-c', container);
   }
-  if (clusterName) {
-    const targetCtx = await resolveKubeContext(clusterName);
-    if (targetCtx) {
-      args.push('--context', targetCtx);
-    }
-  }
   try {
+    if (!clusterName) throw new Error('clusterName is required — refusing ambient-context query.');
+    args.push('--context', await resolveKubeContext(clusterName, provider));
     const { stdout } = await execa('kubectl', args, { timeout: KUBECTL_TIMEOUT_MS });
     return stdout || '(No logs returned)';
   } catch (err) {
@@ -334,16 +329,12 @@ export async function getPodLogs({ clusterName = 'vigilante-dev', namespace = 'd
  * @param {string} options.podName
  * @returns {Promise<string>}
  */
-export async function describePod({ clusterName = 'vigilante-dev', namespace = 'default', podName } = {}) {
+export async function describePod({ clusterName = 'vigilante-dev', namespace = 'default', podName, provider = null } = {}) {
   if (!podName) return 'No pod specified';
   const args = ['describe', 'pod', podName, '-n', namespace];
-  if (clusterName) {
-    const targetCtx = await resolveKubeContext(clusterName);
-    if (targetCtx) {
-      args.push('--context', targetCtx);
-    }
-  }
   try {
+    if (!clusterName) throw new Error('clusterName is required — refusing ambient-context query.');
+    args.push('--context', await resolveKubeContext(clusterName, provider));
     const { stdout } = await execa('kubectl', args, { timeout: KUBECTL_TIMEOUT_MS });
     return stdout || '(No describe output returned)';
   } catch (err) {
@@ -351,19 +342,36 @@ export async function describePod({ clusterName = 'vigilante-dev', namespace = '
   }
 }
 
-function resolveSyncContextArgs(clusterName) {
-  if (!clusterName) return [];
-  try {
-    const res = spawnSync('kubectl', ['config', 'get-contexts', '-o', 'name'], { encoding: 'utf8' });
-    const contexts = (res.stdout || '').split('\n').map(c => c.trim()).filter(Boolean);
-    if (contexts.includes(`k3d-${clusterName}`)) return ['--context', `k3d-${clusterName}`];
-    if (contexts.includes(`k3s-${clusterName}`)) return ['--context', `k3s-${clusterName}`];
-    if (contexts.includes('k3s')) return ['--context', 'k3s'];
-    if (contexts.includes('default')) return ['--context', 'default'];
-    return [];
-  } catch {
-    return [];
+function resolveSyncContextArgs(clusterName, provider = null) {
+  // E5 sync twin: previously returned [] (ambient) on no-match, on
+  // exception, and on kubectl failure (spawnSync error/status never
+  // checked, so empty stdout read as an empty context list).
+  // Interactive describe/logs/shell now fail closed instead.
+  if (!clusterName) {
+    throw new Error('clusterName is required — refusing ambient-context kubectl.');
   }
+  const res = spawnSync('kubectl', ['config', 'get-contexts', '-o', 'name'], {
+    encoding: 'utf8',
+    env: getKubeExecutionEnv(),
+    timeout: KUBECTL_TIMEOUT_MS
+  });
+  if (res.error || res.status !== 0) {
+    throw new Error(
+      `Unable to resolve kubectl context for cluster '${clusterName}': ` +
+      `${res.error?.message || (res.stderr || '').trim() || `kubectl exited ${res.status}`}`
+    );
+  }
+  const contexts = (res.stdout || '').split('\n').map(c => c.trim()).filter(Boolean);
+  const picked = pickClusterContext(contexts, clusterName, provider);
+  if (!picked) {
+    throw new Error(
+      `No kubectl context found for cluster '${clusterName}'` +
+      `${provider ? ` (provider '${provider}')` : ''}. ` +
+      `Available contexts: ${contexts.length ? contexts.join(', ') : '(none)'}. ` +
+      'Refusing to fall back to the ambient current-context.'
+    );
+  }
+  return ['--context', picked];
 }
 
 /**
@@ -373,12 +381,12 @@ function resolveSyncContextArgs(clusterName) {
  * @param {string} options.namespace
  * @param {string} options.podName
  */
-export function describePodInteractive({ clusterName = 'vigilante-dev', namespace, podName }) {
+export function describePodInteractive({ clusterName = 'vigilante-dev', namespace, podName, provider = null }) {
   if (!podName || !namespace) return;
   logger.info('PODS:DESCRIBE', `Running kubectl describe pod ${podName} -n ${namespace}`);
   let output = '';
   try {
-    const ctxArgs = resolveSyncContextArgs(clusterName);
+    const ctxArgs = resolveSyncContextArgs(clusterName, provider);
     const res = spawnSync('kubectl', [
       'describe',
       'pod',
@@ -401,12 +409,12 @@ export function describePodInteractive({ clusterName = 'vigilante-dev', namespac
  * @param {string} options.namespace
  * @param {string} options.podName
  */
-export function viewPodLogsInteractive({ clusterName = 'vigilante-dev', namespace, podName }) {
+export function viewPodLogsInteractive({ clusterName = 'vigilante-dev', namespace, podName, provider = null }) {
   if (!podName || !namespace) return;
   logger.info('PODS:LOGS', `Viewing kubectl logs for ${podName} -n ${namespace}`);
   let output = '';
   try {
-    const ctxArgs = resolveSyncContextArgs(clusterName);
+    const ctxArgs = resolveSyncContextArgs(clusterName, provider);
     const res = spawnSync('kubectl', [
       'logs',
       '--tail=5000',
@@ -435,12 +443,19 @@ export const streamPodLogsInteractive = viewPodLogsInteractive;
  * @param {string} options.namespace
  * @param {string} options.podName
  */
-export function openPodShellInteractive({ clusterName = 'vigilante-dev', namespace, podName }) {
+export function openPodShellInteractive({ clusterName = 'vigilante-dev', namespace, podName, provider = null }) {
   if (!podName || !namespace) return;
   logger.info('PODS:SHELL', `Opening shell into pod ${podName} -n ${namespace}`);
+  let ctxArgs;
+  try {
+    ctxArgs = resolveSyncContextArgs(clusterName, provider);
+  } catch (err) {
+    logger.error('PODS:SHELL', err.message);
+    console.error(err.message);
+    return;
+  }
   runInteractiveTerminal(() => {
     console.log(`\x1b[1;32m=== Connecting interactive shell to pod: ${namespace}/${podName} (Type 'exit' to return to Vigilante) ===\x1b[0m\n`);
-    const ctxArgs = resolveSyncContextArgs(clusterName);
     spawnSync('kubectl', [
       'exec',
       '-it',

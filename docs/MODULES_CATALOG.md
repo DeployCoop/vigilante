@@ -1,6 +1,6 @@
 # 📦 Vigilante Security Modules Catalog
 
-This document details all 12 modular security packages supported by **Vigilante**, including their architectural roles, default ports, ingress hostnames, default credentials, and customization options.
+This document details all 13 modular security packages supported by **Vigilante**, including their architectural roles, default ports, ingress hostnames, default credentials, and customization options.
 
 ---
 
@@ -19,7 +19,8 @@ This document details all 12 modular security packages supported by **Vigilante*
 | **`zap`** | DAST | OWASP ZAP Automated Web Vulnerability Scanner | `https://zap.vigilante.local` | API Key Managed |
 | **`flamingo`** | SIEM UI | Modern OpenSearch Web Interface | `https://flamingo.vigilante.local` | Inherits OpenSearch |
 | **`kctf`** | Cyber Range | Google kCTF Sandboxed Security Challenges | `https://ctf.vigilante.local` | CTF Admin Managed |
-| **`openvas`** | Vulnerability| Greenbone Vulnerability Management (GVM) | `https://openvas.vigilante.local` | `admin` / `OpenVAS123!` |
+| **`openvas`** | Vulnerability| Greenbone Vulnerability Management (GVM) | `https://openvas.vigilante.local` | `admin` / generated at install (see module Secret; never printed) |
+| **`artex`** | Pentest | Autonomous LLM Pentest Platform (planner/worker + MITM proxy) | `https://artex.vigilante.local` | Generated at install (Secret) |
 
 ---
 
@@ -58,7 +59,7 @@ This document details all 12 modular security packages supported by **Vigilante*
   - Agent event port `1514/TCP`, enrollment port `1515/TCP`, and Manager API port `55000/TCP`.
 - **Ingress**: `https://wazuh.vigilante.local`
 - **Credentials** (no defaults — set in your values override before installing):
-  - Dashboard: `admin` / `<your password>`
+  - Dashboard: `admin` / generated at install (see module Secret; never printed)
   - Internal Service Account: `kibanaserver` / `<your password>`
   - Manager API: `wazuh-wui` / `<your password>` (install generates one at `$XDG_CONFIG_HOME/vigilante/wazuh/api-password` if you do not set it)
 
@@ -136,7 +137,7 @@ This document details all 12 modular security packages supported by **Vigilante*
   - Full Greenbone Vulnerability Management (GVM) suite.
   - Includes daily updated Greenbone Community Feed (GCF) Network Vulnerability Tests (NVTs).
 - **Ingress**: `https://openvas.vigilante.local`
-- **Default Credentials**: `admin` / `OpenVAS123!`
+- **Credentials**: `admin` / generated at install (stored in the module Secret; never printed or returned by APIs)
 
 ---
 
@@ -145,6 +146,18 @@ This document details all 12 modular security packages supported by **Vigilante*
 - **Architecture**:
   - Minimalistic, low-footprint mock backend for rapid offline development, UI testing, and CI validation.
   - Avoids starting heavy Java/Elasticsearch containers when testing CLI interactions and reporting tools.
+
+---
+
+### 13. ARTEX Autonomous Pentest Platform (`artex`)
+- **Directory**: `packages/vigilante_lib/src/modules/artex/`
+- **Architecture**:
+  - Planner/worker LLM agents run scoped penetration-test campaigns; findings are evidence-backed.
+  - Console on port `8787` via ingress; MITM proxy on port `8788` is cluster-internal only (dedicated ClusterIP Service, never ingress/NodePort).
+  - Launching requires the dedicated `artex:run` permission (owner/admin); auto-approval mode additionally requires `artex:auto`. Target must be contained in the declared scope.
+  - Dedicated ServiceAccount (no token automount), default-deny NetworkPolicy (private/metadata egress excluded), generated Postgres/runner credentials in a Secret.
+- **Ingress**: `https://artex.vigilante.local`
+- **Docs**: `docs/ARTEX.md`
 
 ---
 

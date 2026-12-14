@@ -1,3 +1,5 @@
+# V04 residual: image is tag-pinned only (.Values.image.tag, default latest in
+# values.yaml). Pin by digest once a verified digest is available; none invented here.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -15,10 +17,21 @@ spec:
       labels:
         {{- include "artex.selectorLabels" . | nindent 8 }}
     spec:
+      # V04: dedicated SA, no API token in the pentest workload.
+      serviceAccountName: {{ include "artex.fullname" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: artex
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: console
               containerPort: {{ .Values.service.consolePort }}
@@ -51,16 +64,30 @@ spec:
               value: {{ .Values.llm.baseUrl | quote }}
             - name: ARTEX_LLM_MODEL
               value: {{ .Values.llm.model | quote }}
-          {{- if .Values.persistence.enabled }}
+          readinessProbe:
+            tcpSocket:
+              port: console
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: console
+            initialDelaySeconds: 30
+            periodSeconds: 20
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.persistence.enabled }}
             - name: artex-data
               mountPath: /data
-          {{- end }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-      {{- if .Values.persistence.enabled }}
       volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.persistence.enabled }}
         - name: artex-data
           persistentVolumeClaim:
             claimName: {{ include "artex.fullname" . }}-data
-      {{- end }}
+        {{- end }}

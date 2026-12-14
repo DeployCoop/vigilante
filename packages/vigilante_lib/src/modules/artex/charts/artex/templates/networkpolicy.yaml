@@ -1,0 +1,63 @@
+# V04: default-deny for ARTEX pods (chart selectorLabels, incl. Postgres),
+# with explicit allows: console ingress (ingress controller), same-namespace
+# ingress (proxy/postgres), DNS, same-namespace egress
+# (Postgres), and internet egress for approved pentest targets EXCLUDING
+# private/link-local/metadata ranges. NOTE: an in-cluster/private target or
+# a host LLM endpoint (e.g. host.k3d.internal:11434) is intentionally NOT
+# reachable under this policy -- add a narrow, reviewed egress rule for the
+# specific target/LLM address instead of widening this policy.
+# Requires a CNI that enforces NetworkPolicy; verify enforcement live.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "artex.fullname" . }}
+  namespace: {{ include "artex.namespace" . }}
+  labels:
+    app.kubernetes.io/name: artex
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "artex.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Console only from other namespaces (ingress controller); proxy and
+    # Postgres stay same-namespace-only via the rule below.
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.consolePort }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Same namespace (Postgres, console/proxy peers)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+    # Approved external targets only: no RFC1918, link-local/metadata, CGNAT.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+              - 127.0.0.0/8

@@ -1483,11 +1483,17 @@ The token is never accepted on the command line.
       listArtexCampaigns,
       createArtexCampaign,
       getArtexFindings,
-      readArtexCache
+      readArtexCache,
+      sanitizeTerminalText
     } = artex;
+    // V13: upstream-supplied strings are terminal-sanitized before print.
+    const clean = (v) => sanitizeTerminalText(v);
 
     try {
       const cfg = resolveArtexConfig(artexOpts);
+      if (cli.flags.artexUrl && cfg.token) {
+        console.error(`Warning: --artex-url overrides the configured ARTEX host; the configured bearer token will be sent to ${clean(cfg.url)}.`);
+      }
       if (sub === 'status') {
         const mod = new ArtexModule();
         const modStatus = await mod.status({
@@ -1499,26 +1505,26 @@ The token is never accepted on the command line.
         const cache = readArtexCache();
         console.log('\n🎯 ARTEX AUTONOMOUS PENTEST PLATFORM STATUS');
         console.log('======================================================');
-        console.log(`Module Status: ${modStatus.status} (Namespace: ${modStatus.namespace})`);
-        console.log(`API Endpoint:  ${cfg.url} (${conn.connected ? 'CONNECTED' : 'UNREACHABLE'})`);
+        console.log(`Module Status: ${clean(modStatus.status)} (Namespace: ${clean(modStatus.namespace)})`);
+        console.log(`API Endpoint:  ${clean(cfg.url)} (${conn.connected ? 'CONNECTED' : 'UNREACHABLE'})`);
         console.log(`MITM Proxy:    port ${conn.proxyPort}`);
-        if (conn.version) console.log(`Version:       ${conn.version}`);
-        if (!conn.connected && conn.error) console.log(`Error:         ${conn.error}`);
+        if (conn.version) console.log(`Version:       ${clean(conn.version)}`);
+        if (!conn.connected && conn.error) console.log(`Error:         ${clean(conn.error)}`);
         if (cache) {
-          console.log(`Cached Finds:  ${cache.count} (synced ${cache.syncedAt})`);
+          console.log(`Cached Finds:  ${cache.count} (synced ${clean(cache.syncedAt)})`);
         }
         console.log('');
         process.exit(0);
       } else if (sub === 'projects') {
         const res = await listArtexProjects(artexOpts);
         console.log(`\n📁 ARTEX PROJECTS (${res.total}) @ ${res.url}:`);
-        res.projects.forEach((p) => console.log(`  • ${p.id || '-'} | ${p.name || 'Unnamed'}`));
+        res.projects.forEach((p) => console.log(`  • ${clean(p.id || '-')} | ${clean(p.name || 'Unnamed')}`));
         console.log('');
         process.exit(0);
       } else if (sub === 'campaigns') {
         const res = await listArtexCampaigns(artexOpts);
         console.log(`\n🚀 ARTEX CAMPAIGNS (${res.total}) @ ${res.url}:`);
-        res.campaigns.forEach((c) => console.log(`  • [${c.status || 'unknown'}] ${c.id || '-'} | ${c.name || ''} -> ${c.target || ''}`));
+        res.campaigns.forEach((c) => console.log(`  • [${clean(c.status || 'unknown')}] ${clean(c.id || '-')} | ${clean(c.name || '')} -> ${clean(c.target || '')}`));
         console.log('');
         process.exit(0);
       } else if (sub === 'start') {
@@ -1536,9 +1542,9 @@ The token is never accepted on the command line.
           denyRules,
           llmModel: cli.flags.model || 'qwen2.5-coder'
         }, artexOpts);
-        console.log(`\n🎯 ARTEX CAMPAIGN LAUNCHED: ${created.id || created.name}`);
-        console.log(`Target:        ${created.target || target}`);
-        console.log(`Approval Mode: ${created.approvalMode || 'human-in-the-loop'}\n`);
+        console.log(`\n🎯 ARTEX CAMPAIGN LAUNCHED: ${clean(created.id || created.name)}`);
+        console.log(`Target:        ${clean(created.target || target)}`);
+        console.log(`Approval Mode: ${clean(created.approvalMode || 'human-in-the-loop')}\n`);
         process.exit(0);
       } else if (sub === 'findings') {
         const res = await getArtexFindings({
@@ -1547,12 +1553,12 @@ The token is never accepted on the command line.
           sync: false
         }, artexOpts);
         console.log(`\n🔍 ARTEX FINDINGS (${res.count}) @ ${res.url}:`);
-        res.findings.forEach((f) => console.log(`  • [${f.severity.toUpperCase()}] ${f.title} (${f.target || 'n/a'})`));
+        res.findings.forEach((f) => console.log(`  • [${clean(String(f.severity || 'info').toUpperCase())}] ${clean(f.title)} (${clean(f.target || 'n/a')})`));
         console.log('');
         process.exit(0);
       } else if (sub === 'sync') {
         const res = await getArtexFindings({ sync: true }, artexOpts);
-        console.log(`\n✔ Synced ${res.count} ARTEX findings to ${res.cachePath}\n`);
+        console.log(res.cacheWritten === false ? `\nARTEX findings fetched (${res.count}) but cache was NOT written${res.cacheNote ? `: ${clean(res.cacheNote)}` : ''}\n` : `\n✔ Synced ${res.count} ARTEX findings to ${clean(res.cachePath)}\n`);
         process.exit(0);
       } else {
         console.log(`Usage:
@@ -1565,7 +1571,7 @@ The token is never accepted on the command line.
 
 ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in config.yaml).
 `);
-        process.exit(0);
+        process.exit(1);
       }
     } catch (err) {
       console.error(`ARTEX error: ${err?.message || err}`);

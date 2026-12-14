@@ -1,3 +1,6 @@
+# V04: console Service only. The MITM proxy is split onto its own
+# ClusterIP-only Service below so setting service.type to NodePort/
+# LoadBalancer can never expose the traffic-capturing proxy.
 apiVersion: v1
 kind: Service
 metadata:
@@ -12,6 +15,20 @@ spec:
       port: {{ .Values.service.consolePort }}
       targetPort: console
       protocol: TCP
+  selector:
+    {{- include "artex.selectorLabels" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "artex.fullname" . }}-proxy
+  namespace: {{ include "artex.namespace" . }}
+  labels:
+    {{- include "artex.labels" . | nindent 4 }}
+spec:
+  # Always cluster-internal, regardless of .Values.service.type.
+  type: ClusterIP
+  ports:
     - name: proxy
       port: {{ .Values.service.proxyPort }}
       targetPort: proxy

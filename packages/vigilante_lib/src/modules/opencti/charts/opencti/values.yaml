@@ -13,8 +13,8 @@ platform:
   replicaCount: 1
   image:
     repository: opencti/platform
-    # Empty → fall back to .Chart.AppVersion (7.261127.0)
-    tag: ""
+    # Pinned explicitly (R44), matching .Chart.AppVersion; bump deliberately.
+    tag: "7.261127.0"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -36,8 +36,8 @@ worker:
   replicaCount: 1
   image:
     repository: opencti/worker
-    # Empty → fall back to .Chart.AppVersion (7.261127.0)
-    tag: ""
+    # Pinned explicitly (R44), matching .Chart.AppVersion; bump deliberately.
+    tag: "7.261127.0"
     pullPolicy: IfNotPresent
   logLevel: info
   resources:

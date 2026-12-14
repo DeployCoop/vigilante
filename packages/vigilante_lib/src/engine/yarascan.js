@@ -343,45 +343,109 @@ function scanForCsConfigWithKey(buf, key) {
  * @returns {Promise<Object>} Process memory scan result
  */
 export async function scanProcessMemory(pid, rules = [], options = {}) {
+  // V34: validate pid before any /proc/<pid>/... path use (no traversal).
+  const pidNum = typeof pid === 'string' && /^\d+$/.test(pid.trim()) ? Number(pid.trim()) : pid;
   const result = {
-    pid: Number(pid),
+    pid: Number.isInteger(pidNum) ? pidNum : null,
     timestamp: new Date().toISOString(),
     yaraMatches: [],
     c2Config: null,
     segmentsScanned: 0,
-    status: 'CLEAN'
+    segmentsTotal: 0,
+    bytesScanned: 0,
+    partial: false,
+    // Never default CLEAN: CLEAN requires bytes actually scanned (V34).
+    status: 'UNKNOWN',
+    reason: null
   };
+  if (!Number.isInteger(pidNum) || pidNum <= 0) {
+    result.status = 'ERROR';
+    result.reason = 'pid must be a positive integer';
+    return result;
+  }
 
   let bufferToScan = options.memoryBuffer || null;
+  if (bufferToScan && !Buffer.isBuffer(bufferToScan) && !(bufferToScan instanceof Uint8Array)) {
+    result.status = 'ERROR';
+    result.reason = 'memoryBuffer must be a Buffer/Uint8Array';
+    return result;
+  }
+  if (bufferToScan && bufferToScan.length === 0) {
+    result.reason = 'empty memoryBuffer supplied; nothing was scanned';
+    return result;
+  }
 
-  // Attempt to read from /proc/$PID/mem if accessible and no explicit buffer provided
   if (!bufferToScan) {
-    const memPath = `/proc/${pid}/mem`;
-    const mapsPath = `/proc/${pid}/maps`;
-    if (fsSync.existsSync(mapsPath)) {
-      try {
-        const mapsContent = await fs.readFile(mapsPath, 'utf8');
-        // Filter readable segments
-        result.segmentsScanned = mapsContent.split('\n').filter(Boolean).length;
-      } catch (err) {
-        // Fallback
+    // Actually read readable segments from /proc/<pid>/mem (bounded);
+    // counting maps lines without reading memory is not a scan.
+    const memPath = `/proc/${pidNum}/mem`;
+    const mapsPath = `/proc/${pidNum}/maps`;
+    let mapsContent;
+    try {
+      mapsContent = await fs.readFile(mapsPath, 'utf8');
+    } catch (err) {
+      result.reason = `cannot read process maps (${err.code || err.message}); memory was not scanned`;
+      return result;
+    }
+    const segments = [];
+    for (const line of mapsContent.split('\n')) {
+      const m = line.match(/^([0-9a-f]+)-([0-9a-f]+)\s+(r..)\S*/i);
+      if (!m) continue;
+      const start = parseInt(m[1], 16);
+      const end = parseInt(m[2], 16);
+      if (Number.isFinite(start) && end > start) segments.push({ start, end });
+    }
+    result.segmentsTotal = segments.length;
+    const MAX_SCAN_BYTES = 32 * 1024 * 1024;
+    const chunks = [];
+    let handle = null;
+    try {
+      handle = await fs.open(memPath, 'r');
+      for (const seg of segments) {
+        if (result.bytesScanned >= MAX_SCAN_BYTES) { result.partial = true; break; }
+        const want = Math.min(seg.end - seg.start, MAX_SCAN_BYTES - result.bytesScanned);
+        const buf = Buffer.alloc(want);
+        try {
+          const { bytesRead } = await handle.read(buf, 0, want, seg.start);
+          if (bytesRead > 0) {
+            chunks.push(buf.subarray(0, bytesRead));
+            result.bytesScanned += bytesRead;
+            result.segmentsScanned += 1;
+            if (bytesRead < seg.end - seg.start) result.partial = true;
+          } else {
+            result.partial = true;
+          }
+        } catch {
+          result.partial = true; // unreadable segment (common: guard/vvar)
+        }
       }
+    } catch (err) {
+      result.reason = `cannot open process memory (${err.code || err.message}); memory was not scanned`;
+      return result;
+    } finally {
+      if (handle) await handle.close().catch(() => {});
     }
-  }
-
-  if (bufferToScan) {
+    if (result.bytesScanned === 0) {
+      result.reason = 'no readable memory segments could be read; nothing was scanned';
+      return result;
+    }
+    bufferToScan = Buffer.concat(chunks, result.bytesScanned);
+  } else {
     result.segmentsScanned = 1;
-    // 1. Evaluate YARA rules
-    result.yaraMatches = scanBufferWithRules(bufferToScan, rules);
-
-    // 2. Extract Cobalt Strike configuration
-    result.c2Config = extractCobaltStrikeConfig(bufferToScan);
-
-    if (result.c2Config.detected || result.yaraMatches.length > 0) {
-      result.status = 'SUSPICIOUS_THREAT_DETECTED';
-    }
+    result.segmentsTotal = 1;
+    result.bytesScanned = bufferToScan.length;
   }
 
+  result.yaraMatches = scanBufferWithRules(bufferToScan, rules);
+  result.c2Config = extractCobaltStrikeConfig(bufferToScan);
+  if (result.c2Config.detected || result.yaraMatches.length > 0) {
+    result.status = 'SUSPICIOUS_THREAT_DETECTED';
+  } else if (result.partial) {
+    result.status = 'UNKNOWN';
+    result.reason = 'only part of process memory could be read; unscanned segments may hide matches';
+  } else {
+    result.status = 'CLEAN';
+  }
   return result;
 }
 
@@ -395,10 +459,16 @@ export function generateYaraMemoryReport(results = {}) {
                     (results.yaraMatches && results.yaraMatches.length > 0) || 
                     (results.c2Config && results.c2Config.detected);
 
+  // V34: UNKNOWN/ERROR (nothing or only partly scanned) must not become CLEAN.
+  const unscanned = results.status === 'UNKNOWN' || results.status === 'ERROR' ||
+    !results.status || (results.bytesScanned === 0 && results.segmentsScanned === 0 && !hasThreat);
   return {
     summary: {
       pid: results.pid || null,
-      status: hasThreat ? 'CRITICAL_MALWARE_ACTIVE' : 'CLEAN',
+      status: hasThreat ? 'CRITICAL_MALWARE_ACTIVE' : (unscanned ? (results.status === 'ERROR' ? 'ERROR' : 'UNKNOWN') : 'CLEAN'),
+      reason: results.reason || null,
+      bytesScanned: results.bytesScanned || 0,
+      segmentsScanned: results.segmentsScanned || 0,
       yaraRulesMatched: results.yaraMatches?.length || 0,
       c2Extracted: results.c2Config?.detected || false
     },

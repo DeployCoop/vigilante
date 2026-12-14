@@ -15,6 +15,7 @@ import {
 import {
   DEFAULT_VIGIL_GROUP,
   listLdapUsersForVigilSync,
+  parseLdapDnFirstRdn,
   parseLdapTarget,
   resolveVigilanteLdapConfig
 } from './authz-ldap.js';
@@ -38,6 +39,81 @@ export const DEFAULT_VIGIL_GROUP_ROLES = [
   { group: 'vigilante-readonly', role_id: 'role-viewer' },
   { group: DEFAULT_VIGIL_GROUP, role_id: 'role-analyst' }
 ];
+
+// ---------------------------------------------------------------------------
+// Validation / safety helpers (V18, V26, V29)
+// ---------------------------------------------------------------------------
+
+const DNS_HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+export function isValidDnsHostname(value) {
+  return typeof value === 'string' && DNS_HOSTNAME_RE.test(value.trim());
+}
+
+export function assertDnsHostname(value, label = 'hostname') {
+  const v = String(value || '').trim();
+  if (!isValidDnsHostname(v)) {
+    throw new Error(`Invalid ${label} '${value}': expected a DNS hostname (labels of letters/digits/hyphens separated by dots).`);
+  }
+  return v.toLowerCase();
+}
+
+/**
+ * V29: the stored SCIM bearer token must only go to an https endpoint,
+ * or to plain http on loopback / cluster-local service DNS (the
+ * in-cluster backend and the temporary port-forward). Anything else —
+ * arbitrary caller URLs, userinfo, query strings — is refused before
+ * the token is sent.
+ */
+export function assertScimBaseUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || ''));
+  } catch {
+    throw new Error(`Invalid SCIM base URL '${rawUrl}'.`);
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    throw new Error('SCIM base URL must not contain userinfo, query, or fragment.');
+  }
+  const host = u.hostname.toLowerCase();
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  const isClusterLocal = host.endsWith('.svc.cluster.local');
+  if (u.protocol === 'https:') return u.toString().replace(/\/+$/, '');
+  if (u.protocol === 'http:' && (isLoopback || isClusterLocal)) {
+    return u.toString().replace(/\/+$/, '');
+  }
+  throw new Error(
+    `Refusing to send SCIM token to '${u.protocol}//${host}': expected https, or http on loopback/cluster-local service DNS.`
+  );
+}
+
+/**
+ * V18 mass-deactivation guard. An empty/partial LDAP result (renamed
+ * group, wrong search base returning resultCode 0, ACL-hidden entries,
+ * referrals) must never read as "deactivate everyone". Refuses when
+ * desired is empty while managed users exist, or when a run would
+ * deactivate more than half of the active managed users. Operators
+ * doing a legitimate large removal pass force explicitly.
+ */
+export function assertNotMassDeactivation({ desiredCount, existingActiveManaged, toDeactivateCount, force = false }) {
+  if (force) return;
+  if (desiredCount === 0 && existingActiveManaged > 0) {
+    throw new Error(
+      `Refusing sync: LDAP desired set is empty but ${existingActiveManaged} active SCIM user(s) are managed. ` +
+      'This usually means a renamed/emptied vigil group, wrong search base, or ACL-hidden entries. ' +
+      'Fix the directory/config, or pass forceMassDeactivation to proceed deliberately.'
+    );
+  }
+  if (
+    existingActiveManaged >= 4 &&
+    toDeactivateCount > existingActiveManaged / 2
+  ) {
+    throw new Error(
+      `Refusing sync: run would deactivate ${toDeactivateCount} of ${existingActiveManaged} active managed users (>50%). ` +
+      'This usually means a partial LDAP result. Fix the directory/config, or pass forceMassDeactivation to proceed deliberately.'
+    );
+  }
+}
 
 const BOOTSTRAP_PYTHON_SCRIPT = String.raw`
 import json
@@ -64,7 +140,7 @@ bg_password = payload["breakGlassPassword"]
 bg_recovery_codes = payload["breakGlassRecoveryCodes"]
 force_remint = bool(payload.get("forceRemint", False))
 
-resolved_issuer = expected_issuer
+resolved_issuer = None
 last_discover_err = None
 for _ in range(5):
     try:
@@ -75,9 +151,34 @@ for _ in range(5):
         last_discover_err = str(exc)
         time.sleep(2)
 
+# V21: discovery failure or an issuer that is not exactly the expected
+# Dex issuer must fail bootstrap BEFORE any DB write. Previously the
+# script proceeded with the expected issuer after 5 failures, and
+# stored whatever issuer discovery returned without comparing it.
+if last_discover_err is not None or not resolved_issuer:
+    print(json.dumps({"ok": False, "error": "OIDC discovery failed: " + str(last_discover_err)}))
+    sys.exit(1)
+if str(resolved_issuer).rstrip("/") != str(expected_issuer).rstrip("/"):
+    print(json.dumps({"ok": False, "error": "OIDC issuer mismatch: discovery returned a different issuer than expected; refusing to configure SSO trust."}))
+    sys.exit(1)
+resolved_issuer = expected_issuer
+
 with unit_of_work() as session:
     bg_user = session.query(User).filter(User.username == bg_username).one_or_none()
     bg_created = False
+    bg_password_set = False
+    bg_recovery_codes_set = False
+    # V22: refuse to adopt a pre-existing account that is not already
+    # the marked break-glass user (e.g. an LDAP-synced uid of the same
+    # name). Adoption forcibly promoted it to role-admin while keeping
+    # its existing password. Also never silently re-enable/re-promote
+    # a deliberately disabled/demoted break-glass account.
+    if bg_user is not None and bg_user.break_glass_at is None:
+        print(json.dumps({"ok": False, "error": "A non-break-glass user named '" + bg_username + "' already exists; refusing to adopt/promote it. Rename or remove that account first."}))
+        sys.exit(1)
+    if bg_user is not None and (not bg_user.is_active or bg_user.role_id != "role-admin"):
+        print(json.dumps({"ok": False, "error": "Break-glass account exists but is disabled or demoted; refusing to silently re-enable/re-promote it. Restore it deliberately in Vigil first."}))
+        sys.exit(1)
     if bg_user is None:
         bg_email = "breakglass@axonwall.local"
         claim_sign_in_names(session, bg_username, bg_email)
@@ -93,20 +194,23 @@ with unit_of_work() as session:
             service_account=False,
         )
         bg_user.mfa_recovery_codes = password_hash.hash_set(bg_recovery_codes)
+        bg_password_set = True
+        bg_recovery_codes_set = True
         bg_user.break_glass_at = utcnow()
         principals.add_for_user(session, bg_user)
         session.add(bg_user)
         session.flush()
         bg_created = True
     else:
-        bg_user.role_id = "role-admin"
-        bg_user.is_active = True
-        if bg_user.break_glass_at is None:
-            bg_user.break_glass_at = utcnow()
+        # Existing marked break-glass account: only fill in credentials
+        # that are actually missing, and report exactly what was set so
+        # the caller never writes a Secret with unapplied values (V22).
         if not bg_user.password_hash:
             bg_user.password_hash = password_hash.hash(bg_password)
+            bg_password_set = True
         if not bg_user.mfa_recovery_codes:
             bg_user.mfa_recovery_codes = password_hash.hash_set(bg_recovery_codes)
+            bg_recovery_codes_set = True
         session.flush()
 
     old, found = sso_settings.read_row(session, lock=True)
@@ -159,6 +263,8 @@ print(json.dumps({
     "issuer": resolved_issuer,
     "discoverWarning": last_discover_err,
     "breakGlassCreated": bg_created,
+    "breakGlassPasswordSet": bg_password_set,
+    "breakGlassRecoveryCodesSet": bg_recovery_codes_set,
     "breakGlassUserId": bg_user.user_id,
     "syncEnabled": final_stored.settings.sync_enabled,
     "version": final_stored.version,
@@ -254,6 +360,12 @@ export function resolvePodReachableLdapTarget(ldapCfg, provider = null) {
   const explicitPodUri = ldapCfg?.podUri ? String(ldapCfg.podUri).trim() : '';
   if (explicitPodUri) {
     const parsed = parseLdapTarget(explicitPodUri);
+    // No TLS downgrade via podUri: ldaps configured, ldap pod target
+    // would send the bind password in cleartext from the pod.
+    const configured = parseLdapTarget(ldapCfg?.uri || 'ldap://127.0.0.1:389');
+    if (configured.isTls && !parsed.isTls) {
+      throw new Error('podUri uses ldap:// while the configured LDAP URI uses ldaps://; refusing TLS downgrade for pod bind.');
+    }
     const scheme = parsed.isTls ? 'ldaps' : 'ldap';
     return {
       uri: explicitPodUri,
@@ -271,12 +383,19 @@ export function resolvePodReachableLdapTarget(ldapCfg, provider = null) {
     if (provider === 'k3d') {
       host = 'host.k3d.internal';
     } else {
-      host = pickHostBridgeIpv4() || 'host.k3d.internal';
+      host = pickHostBridgeIpv4();
+      if (!host) {
+        // Previously fell back to host.k3d.internal on k3s hosts, a
+        // name that does not resolve there — sync then failed obscurely
+        // (or, worse, resolved somewhere unexpected).
+        throw new Error('Cannot determine a pod-reachable host address for the local LDAP server; set podUri explicitly.');
+      }
     }
   }
 
+  const uriHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   return {
-    uri: `${scheme}://${host}:${parsed.port}`,
+    uri: `${scheme}://${uriHost}:${parsed.port}`,
     scheme,
     host,
     port: parsed.port,
@@ -295,8 +414,14 @@ function extractPemCertificates(pemText) {
 export async function buildCombinedCaBundlePem({
   certPath = null,
   extraCaFiles = [],
-  includeSystemCas = true
+  includeSystemCas = true,
+  includeMkcertRoot = false
 } = {}) {
+  // V32: the mkcert root CA is NOT bundled by default. Bundling it made
+  // every cert the local mkcert CA ever issues trusted by the Vigil
+  // backend's SSO discovery and the sync CronJob. Operators whose
+  // ingress cert is mkcert-issued must opt in explicitly
+  // (includeMkcertRoot / prepare allowMkcertRoot), accepting that trust.
   const seen = new Set();
   const blocks = [];
 
@@ -327,33 +452,43 @@ export async function buildCombinedCaBundlePem({
     }
   }
 
-  try {
-    const { stdout: caRoot } = await execa('mkcert', ['-CAROOT'], { reject: false });
-    const rootCa = caRoot?.trim() ? path.join(caRoot.trim(), 'rootCA.pem') : null;
-    if (rootCa && fsSync.existsSync(rootCa)) {
-      appendPem(await fs.readFile(rootCa, 'utf8'));
-    }
-  } catch {
-    // mkcert optional
-  }
-
-  const defaultMkcertRoot = path.join(os.homedir(), '.local', 'share', 'mkcert', 'rootCA.pem');
-  if (fsSync.existsSync(defaultMkcertRoot)) {
+  if (includeMkcertRoot) {
     try {
-      appendPem(await fs.readFile(defaultMkcertRoot, 'utf8'));
+      const { stdout: caRoot } = await execa('mkcert', ['-CAROOT'], { reject: false });
+      const rootCa = caRoot?.trim() ? path.join(caRoot.trim(), 'rootCA.pem') : null;
+      if (rootCa && fsSync.existsSync(rootCa)) {
+        appendPem(await fs.readFile(rootCa, 'utf8'));
+      }
     } catch {
-      // ignore unreadable fallback
+      // mkcert optional
     }
-  }
-
-  for (const filePath of [certPath, ...(extraCaFiles || [])]) {
-    if (filePath && fsSync.existsSync(filePath)) {
+    const defaultMkcertRoot = path.join(os.homedir(), '.local', 'share', 'mkcert', 'rootCA.pem');
+    if (fsSync.existsSync(defaultMkcertRoot)) {
       try {
-        appendPem(await fs.readFile(filePath, 'utf8'));
+        appendPem(await fs.readFile(defaultMkcertRoot, 'utf8'));
       } catch {
-        // ignore unreadable CA file
+        // ignore unreadable fallback
       }
     }
+  }
+
+  // V32: explicitly configured CA files must exist, be readable, and
+  // contain a certificate. Silently skipping them produced a bundle
+  // missing the LDAP/ingress CA (TLS then failed obscurely, or an
+  // empty bundle was applied).
+  for (const filePath of [certPath, ...(extraCaFiles || [])]) {
+    if (!filePath) continue;
+    let text;
+    try {
+      text = await fs.readFile(filePath, 'utf8');
+    } catch (err) {
+      throw new Error(`Configured CA file '${filePath}' is unreadable: ${err.message}`);
+    }
+    const certs = extractPemCertificates(text);
+    if (certs.length === 0) {
+      throw new Error(`Configured CA file '${filePath}' contains no PEM certificate.`);
+    }
+    appendPem(text);
   }
 
   return blocks.length > 0 ? `${blocks.join('\n')}\n` : '';
@@ -364,6 +499,9 @@ export function buildVigilCaBundleConfigMapYaml({
   configMapName = 'vigil-ca-bundle',
   caBundlePem = ''
 }) {
+  if (!String(caBundlePem || '').trim()) {
+    throw new Error('Refusing to apply an empty CA bundle ConfigMap (TLS trust would be silently absent).');
+  }
   return yamlDump({
     apiVersion: 'v1',
     kind: 'ConfigMap',
@@ -388,6 +526,7 @@ export function buildVigilLdapHelmValuesOverride({
   dexSecretName = 'vigil-dex-client',
   caBundleConfigMapName = 'vigil-ca-bundle'
 }) {
+  assertDnsHostname(ingressHost, 'ingressHost');
   return {
     caBundle: {
       existingConfigMap: caBundleConfigMapName,
@@ -428,6 +567,13 @@ export function buildDexManifests({
   caBundleConfigMapName = 'vigil-ca-bundle',
   dexImage = DEFAULT_DEX_IMAGE
 }) {
+  assertDnsHostname(ingressHost, 'ingressHost');
+  if (!String(clientSecret || '').trim()) {
+    throw new Error('buildDexManifests: clientSecret must be non-empty.');
+  }
+  if (ldapCfg?.bindDN && !String(ldapCfg?.bindPassword || '')) {
+    throw new Error('buildDexManifests: LDAP bindDN is configured but bindPassword is empty (half-configured bind).');
+  }
   const issuerUrl = `https://${ingressHost}/dex`;
   const callbackUrl = `https://${ingressHost}/api/auth/sso/callback`;
 
@@ -533,6 +679,7 @@ export function buildDexManifests({
           }
         },
         spec: {
+          automountServiceAccountToken: false,
           securityContext: {
             runAsNonRoot: true,
             runAsUser: 1001,
@@ -561,7 +708,12 @@ export function buildDexManifests({
               ],
               securityContext: {
                 allowPrivilegeEscalation: false,
+                readOnlyRootFilesystem: true,
                 capabilities: { drop: ['ALL'] }
+              },
+              resources: {
+                requests: { cpu: '50m', memory: '64Mi' },
+                limits: { cpu: '500m', memory: '256Mi' }
               },
               readinessProbe: {
                 httpGet: { path: '/dex/healthz', port: 'http' },
@@ -610,7 +762,9 @@ export function buildDexManifests({
       name: 'vigil-dex',
       namespace,
       annotations: {
-        'traefik.ingress.kubernetes.io/router.entrypoints': 'web,websecure'
+        // V27: HTTPS only. The 'web' (HTTP) entrypoint let LDAP
+        // passwords be submitted to Dex over cleartext HTTP.
+        'traefik.ingress.kubernetes.io/router.entrypoints': 'websecure'
       },
       labels: { app: 'vigil-dex', 'app.kubernetes.io/part-of': 'vigil-ldap-integration' }
     },
@@ -641,10 +795,51 @@ export function buildDexManifests({
     }
   };
 
-  return [secretDoc, configMapDoc, deploymentDoc, serviceDoc, ingressDoc].map(d => yamlDump(d)).join('\n---\n');
+  // V27: NetworkPolicy — Dex only needs ingress on its HTTP port
+  // (from Traefik) and egress to DNS + the LDAP server. Default-deny
+  // everything else for the Dex pod.
+  const networkPolicyDoc = {
+    apiVersion: 'networking.k8s.io/v1',
+    kind: 'NetworkPolicy',
+    metadata: {
+      name: 'vigil-dex',
+      namespace,
+      labels: { 'app.kubernetes.io/part-of': 'vigil-ldap-integration' }
+    },
+    spec: {
+      podSelector: { matchLabels: { app: 'vigil-dex' } },
+      policyTypes: ['Ingress', 'Egress'],
+      ingress: [
+        { ports: [{ protocol: 'TCP', port: 5556 }] }
+      ],
+      egress: [
+        {
+          to: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } } }],
+          ports: [
+            { protocol: 'UDP', port: 53 },
+            { protocol: 'TCP', port: 53 }
+          ]
+        },
+        {
+          to: [{ ipBlock: { cidr: '0.0.0.0/0' } }],
+          ports: [{ protocol: 'TCP', port: Number(podLdapTarget?.port) || 389 }]
+        }
+      ]
+    }
+  };
+
+  return [secretDoc, configMapDoc, deploymentDoc, serviceDoc, ingressDoc, networkPolicyDoc].map(d => yamlDump(d)).join('\n---\n');
 }
 
 function buildInClusterSyncScriptSource() {
+  // NOTE (V24): this embedded cron reconciler duplicates the local
+  // reconciler (reconcileLdapUsersToVigilScim + listLdapUsersForVigilSync).
+  // It is kept behaviourally in parity by hand: memberOf merge,
+  // case-insensitive group/member matching, DN RDN parsing, referral
+  // errors, half-configured-bind refusal, mass-deactivation and
+  // group-empty guards, pagination, timeouts, and honest ok/exit.
+  // Generating it from the shared source is the durable fix; any
+  // change to one reconciler MUST be mirrored here (and vice versa).
   return String.raw`import fs from 'node:fs';
 import net from 'node:net';
 import tls from 'node:tls';
@@ -667,6 +862,29 @@ if (!SCIM_BASE || !SCIM_TOKEN) {
   console.error('[vigil-ldap-sync] Missing SCIM_BASE_URL or SCIM_TOKEN');
   process.exit(1);
 }
+// V29: bearer token only to https or cluster-local/loopback http.
+{
+  const u = new URL(SCIM_BASE);
+  const host = u.hostname.toLowerCase();
+  const okHost = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host.endsWith('.svc.cluster.local');
+  if (u.username || u.password || !(u.protocol === 'https:' || (u.protocol === 'http:' && okHost))) {
+    console.error('[vigil-ldap-sync] Refusing SCIM_BASE_URL scheme/host');
+    process.exit(1);
+  }
+  const lu = new URL(LDAP_URI);
+  if (lu.protocol !== 'ldap:' && lu.protocol !== 'ldaps:') {
+    console.error('[vigil-ldap-sync] Refusing LDAP_URI scheme ' + lu.protocol);
+    process.exit(1);
+  }
+  // V18: half-configured bind must not fall back to anonymous.
+  if (Boolean(BIND_DN) !== Boolean(BIND_PW)) {
+    console.error('[vigil-ldap-sync] LDAP bind DN/password half-configured; refusing anonymous fallback');
+    process.exit(1);
+  }
+}
+const ALLOW_MASS = process.env.VIGIL_SYNC_ALLOW_MASS_DEACTIVATION === 'true';
+const warnings = [];
+let skipped = 0;
 
 function berLen(len) {
   if (len < 0x80) return Buffer.from([len]);
@@ -729,22 +947,34 @@ async function ldapQueryAll() {
   const host = u.hostname;
   const sock = await new Promise((resolve, reject) => {
     let s;
-    const onErr = (e) => reject(e);
+    const timer = setTimeout(() => { try { s?.destroy(); } catch {} reject(new Error('LDAP connect timed out')); }, 15000);
+    const onErr = (e) => { clearTimeout(timer); reject(e); };
     if (isTls) {
       const opts = { host, port, rejectUnauthorized: REJECT_UNAUTH };
       if (CA_FILE && fs.existsSync(CA_FILE)) opts.ca = [fs.readFileSync(CA_FILE)];
-      s = tls.connect(opts, () => resolve(s));
+      s = tls.connect(opts, () => { clearTimeout(timer); resolve(s); });
     } else {
-      s = net.connect({ host, port }, () => resolve(s));
+      s = net.connect({ host, port }, () => { clearTimeout(timer); resolve(s); });
     }
+    s.setTimeout(30000, () => s.destroy(new Error('LDAP socket idle timeout')));
     s.on('error', onErr);
   });
 
   let buf = Buffer.alloc(0);
   let msgId = 1;
   let pending = null;
+  sock.on('error', (e) => {
+    const p = pending; pending = null;
+    if (p) p.reject(e);
+  });
   sock.on('data', (chunk) => {
     buf = Buffer.concat([buf, chunk]);
+    if (buf.length > 16 * 1024 * 1024) {
+      const p = pending; pending = null;
+      if (p) p.reject(new Error('LDAP response exceeded 16 MiB cap'));
+      sock.destroy();
+      return;
+    }
     while (buf.length >= 2) {
       let l;
       try { l = berDecLen(buf, 1); } catch { return; }
@@ -756,6 +986,12 @@ async function ldapQueryAll() {
       const ch = berChildren(top.value);
       const op = ch[1];
       if (!pending || !op) continue;
+      if (op.tag === 0x73 && pending.type === 'search') {
+        // Referral: partial results must never drive deactivation.
+        const p = pending; pending = null;
+        p.reject(new Error('LDAP search returned a referral; refusing partial results'));
+        continue;
+      }
       if (op.tag === 0x61 && pending.type === 'bind') {
         const rc = berChildren(op.value)[0].value[0] || 0;
         const p = pending; pending = null;
@@ -777,15 +1013,17 @@ async function ldapQueryAll() {
     }
   });
 
-  const bind = () => new Promise((resolve) => {
+  const bind = () => new Promise((resolve, reject) => {
     const id = msgId++;
-    pending = { type: 'bind', resolve };
+    const timer = setTimeout(() => { pending = null; reject(new Error('LDAP bind timed out')); }, 15000);
+    pending = { type: 'bind', resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } };
     const req = berEl(0x60, Buffer.concat([berInt(3), berOct(BIND_DN), berEl(0x80, Buffer.from(BIND_PW, 'utf8'))]));
     sock.write(berSeq([berInt(id), req]));
   });
-  const search = (base, filter, attributes) => new Promise((resolve) => {
+  const search = (base, filter, attributes) => new Promise((resolve, reject) => {
     const id = msgId++;
-    pending = { type: 'search', entries: [], resolve };
+    const timer = setTimeout(() => { pending = null; reject(new Error('LDAP search timed out')); }, 30000);
+    pending = { type: 'search', entries: [], resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } };
     const req = berEl(0x63, Buffer.concat([
       berOct(base), berEl(0x0a, Buffer.from([2])), berEl(0x0a, Buffer.from([0])),
       berInt(0), berInt(15), berEl(0x01, Buffer.from([0])),
@@ -800,7 +1038,7 @@ async function ldapQueryAll() {
       if (rc !== 0) throw new Error('LDAP bind failed code ' + rc);
     }
     const gRes = await search(GROUP_BASE, '(cn=*)', ['cn', 'memberUid', 'member', 'uniqueMember']);
-    const uRes = await search(USER_BASE, '(uid=*)', ['uid', 'cn', 'displayName', 'mail', 'memberOf', 'pwdAccountLockedTime']);
+    const uRes = await search(USER_BASE, '(uid=*)', ['uid', 'cn', 'displayName', 'mail', 'memberOf', 'pwdAccountLockedTime', 'nsAccountLock', 'shadowExpire']);
     if (gRes.resultCode !== 0 || uRes.resultCode !== 0) {
       throw new Error('LDAP search failed (' + gRes.resultCode + '/' + uRes.resultCode + ')');
     }
@@ -810,6 +1048,30 @@ async function ldapQueryAll() {
   }
 }
 
+function parseFirstRdn(dn) {
+  const s = String(dn || '').trim();
+  let eq = -1;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\') { i++; continue; }
+    if (s[i] === '=') { eq = i; break; }
+    if (s[i] === ',' || s[i] === '+') break;
+  }
+  if (eq === -1) return null;
+  const attr = s.slice(0, eq).trim().toLowerCase();
+  const bytes = [];
+  for (let i = eq + 1; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      const hex = s.slice(i + 1, i + 3);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) { bytes.push(parseInt(hex, 16)); i += 2; }
+      else if (i + 1 < s.length) { for (const b of Buffer.from(s[i + 1], 'utf8')) bytes.push(b); i += 1; }
+      continue;
+    }
+    if (ch === ',' || ch === '+') break;
+    for (const b of Buffer.from(ch, 'utf8')) bytes.push(b);
+  }
+  return { attr, value: Buffer.from(bytes).toString('utf8').trim() };
+}
 function deriveDomain(dn) {
   const parts = String(dn || '').split(',').map(s => s.trim()).filter(s => /^dc=/i.test(s)).map(s => s.slice(3).trim()).filter(Boolean);
   return parts.length ? parts.join('.') : 'axonwall.local';
@@ -835,7 +1097,7 @@ async function scimFetch(method, rel, body, etag) {
     const clean = String(etag).trim().replace(/^W\//, '').replace(/^"+|"+$/g, '');
     if (clean) headers['If-Match'] = '"' + clean + '"';
   }
-  const res = await fetch(SCIM_BASE + rel, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const res = await fetch(SCIM_BASE + rel, { method, headers, redirect: 'error', signal: AbortSignal.timeout(15000), body: body !== undefined ? JSON.stringify(body) : undefined });
   const text = await res.text();
   if (!res.ok) {
     const err = new Error('SCIM ' + method + ' ' + rel + ' HTTP ' + res.status + ': ' + text);
@@ -852,50 +1114,117 @@ async function listAll(ep) {
     const { data } = await scimFetch('GET', ep + '?startIndex=' + startIndex + '&count=200');
     const res = data?.Resources || [];
     items.push(...res);
-    if (!res.length || items.length >= (data?.totalResults || 0) || res.length < 200) break;
+    const total = Number(data?.totalResults || 0);
+    // Missing/zero totalResults must not truncate to the first page:
+    // keep going while pages come back full.
+    if (!res.length || res.length < 200 || (total > 0 && items.length >= total)) break;
+    if (items.length > 200000) throw new Error('SCIM list exceeded 200000 resources');
     startIndex += res.length;
   }
   return items;
 }
 
 const { groups, users } = await ldapQueryAll();
+// Case-insensitive group/member maps (canonical spelling preserved),
+// matching the local reconciler. groupMap: lowerCn -> {cn, members:Set<lowerUid>, names:Map}
 const groupMap = new Map();
+function ensureGroup(cn) {
+  const key = cn.toLowerCase();
+  if (!groupMap.has(key)) groupMap.set(key, { cn, members: new Set(), names: new Map() });
+  return groupMap.get(key);
+}
+function addMember(group, uid) {
+  const key = uid.toLowerCase();
+  group.members.add(key);
+  if (!group.names.has(key)) group.names.set(key, uid);
+}
 for (const ge of groups) {
   const cn = ge.attrs.cn?.[0]?.trim();
   if (!cn) continue;
-  if (!groupMap.has(cn)) groupMap.set(cn, new Set());
-  for (const m of ge.attrs.memberuid || []) if (m.trim()) groupMap.get(cn).add(m.trim());
+  const group = ensureGroup(cn);
+  for (const m of ge.attrs.memberuid || []) if (m.trim()) addMember(group, m.trim());
   for (const d of [...(ge.attrs.member || []), ...(ge.attrs.uniquemember || [])]) {
-    const m = /^(?:uid|cn)=([^,]+)/i.exec(d.trim());
-    if (m) groupMap.get(cn).add(m[1].trim());
+    const rdn = parseFirstRdn(d);
+    if (rdn && (rdn.attr === 'uid' || rdn.attr === 'cn') && rdn.value) addMember(group, rdn.value);
   }
+}
+if (!groupMap.has(VIGIL_GROUP.toLowerCase())) {
+  console.error('[vigil-ldap-sync] Vigil group not found in LDAP; refusing to reconcile (would deactivate everyone)');
+  process.exit(1);
 }
 
 const domain = deriveDomain(BASE_DN);
 const desired = new Map();
 const desiredByUid = new Map();
+const seenUids = new Set();
 for (const ue of users) {
   const uid = ue.attrs.uid?.[0]?.trim();
-  if (!uid || (ue.attrs.pwdaccountlockedtime || []).length > 0) continue;
+  if (!uid) continue;
+  if (seenUids.has(uid.toLowerCase())) {
+    console.error('[vigil-ldap-sync] Duplicate LDAP uid ' + uid + '; refusing ambiguous sync');
+    process.exit(1);
+  }
+  seenUids.add(uid.toLowerCase());
+  const locked = (ue.attrs.pwdaccountlockedtime || []).length > 0 ||
+    String(ue.attrs.nsaccountlock?.[0] || '').trim().toLowerCase() === 'true' ||
+    (ue.attrs.shadowexpire?.[0] !== undefined && Number(ue.attrs.shadowexpire[0]) > 0 && Number(ue.attrs.shadowexpire[0]) * 86400000 < Date.now());
+  if (locked) continue;
   const userGroups = new Set();
   for (const mo of ue.attrs.memberof || []) {
-    const m = /^cn=([^,]+)/i.exec(mo.trim());
-    const cn = m ? m[1].trim() : mo.trim();
-    if (cn) userGroups.add(cn);
+    const rdn = parseFirstRdn(mo);
+    const cn = rdn && rdn.attr === 'cn' ? rdn.value : mo.trim();
+    if (cn) {
+      // V24: memberOf merge — cron previously ignored memberOf for
+      // group membership, PATCHing role groups to [] every 2 minutes
+      // on memberOf-overlay directories.
+      const group = ensureGroup(cn);
+      userGroups.add(group.cn.toLowerCase());
+      addMember(group, uid);
+    }
   }
-  for (const [cn, set] of groupMap.entries()) if (set.has(uid)) userGroups.add(cn);
-  if (!userGroups.has(VIGIL_GROUP)) continue;
+  for (const group of groupMap.values()) if (group.members.has(uid.toLowerCase())) userGroups.add(group.cn.toLowerCase());
+  if (!userGroups.has(VIGIL_GROUP.toLowerCase())) continue;
   const extId = dexSub(uid);
   const rawMail = ue.attrs.mail?.[0]?.trim() || '';
-  const email = rawMail.includes('@') ? rawMail : uid + '@' + domain;
+  const email = rawMail.includes('@') && !/[\r\n\0\s]/.test(rawMail) ? rawMail : uid + '@' + domain;
   const display = (ue.attrs.displayname?.[0] || ue.attrs.cn?.[0] || uid).trim();
   const du = { uid, extId, email, display };
   desired.set(extId, du);
-  desiredByUid.set(uid, du);
+  desiredByUid.set(uid.toLowerCase(), du);
 }
 
 const existingUsers = await listAll('/Users');
-const existingByExt = new Map(existingUsers.filter(u => u.externalId).map(u => [u.externalId, u]));
+const existingByExt = new Map();
+for (const u of existingUsers) {
+  if (!u.externalId) continue;
+  if (existingByExt.has(u.externalId)) { warnings.push('duplicate SCIM externalId for ' + (u.userName || u.id)); skipped++; }
+  else existingByExt.set(u.externalId, u);
+}
+const existingGroupsEarly = await listAll('/Groups');
+{
+  const managed = existingUsers.filter(u => u.active && u.externalId);
+  const toDeactivate = managed.filter(u => !desired.has(u.externalId)).length;
+  if (!ALLOW_MASS && desired.size === 0 && managed.length > 0) {
+    console.error('[vigil-ldap-sync] Desired set empty but ' + managed.length + ' managed users exist; refusing mass deactivation');
+    process.exit(1);
+  }
+  if (!ALLOW_MASS && managed.length >= 4 && toDeactivate > managed.length / 2) {
+    console.error('[vigil-ldap-sync] Would deactivate ' + toDeactivate + '/' + managed.length + ' managed users (>50%); refusing');
+    process.exit(1);
+  }
+  if (!ALLOW_MASS) {
+    const byExt = new Map(existingGroupsEarly.filter(g => g.externalId).map(g => [String(g.externalId).toLowerCase(), g]));
+    for (const gCn of [...ROLE_GROUPS, VIGIL_GROUP]) {
+      const cur = byExt.get(gCn.toLowerCase());
+      const group = groupMap.get(gCn.toLowerCase());
+      const desiredMembers = group ? [...group.members].filter(k => desiredByUid.has(k)).length : 0;
+      if (cur && (cur.members || []).length > 0 && desiredMembers === 0) {
+        console.error('[vigil-ldap-sync] Group ' + gCn + ' would be emptied; refusing (renamed group or partial LDAP?)');
+        process.exit(1);
+      }
+    }
+  }
+}
 const activeScimIds = new Map();
 let created = 0, updated = 0, deactivated = 0, groupsSynced = 0;
 
@@ -908,10 +1237,10 @@ for (const [extId, du] of [...desired.entries()].sort((a, b) => a[1].uid.localeC
       name: { formatted: du.display }, emails: [{ value: du.email, type: 'work', primary: true }], active: true
     });
     created++;
-    if (res.data?.id) activeScimIds.set(du.uid, res.data.id);
+    if (res.data?.id) activeScimIds.set(du.uid.toLowerCase(), res.data.id);
     continue;
   }
-  activeScimIds.set(du.uid, ex.id);
+  activeScimIds.set(du.uid.toLowerCase(), ex.id);
   const ops = [];
   if (!ex.active) ops.push({ op: 'replace', path: 'active', value: true });
   const exUserLocal = String(ex.userName || '').split('@')[0];
@@ -937,21 +1266,22 @@ for (const ex of existingUsers) {
     await scimFetch('DELETE', '/Users/' + encodeURIComponent(ex.id), undefined, ex.meta?.version);
     deactivated++;
   } catch (e) {
-    if (e.status === 409) console.warn('[vigil-ldap-sync] skipped deactivation of', ex.userName, '(409 last_manager)');
+    if (e.status === 409) { skipped++; warnings.push('skipped deactivation of ' + ex.userName + ' (409)'); console.warn('[vigil-ldap-sync] skipped deactivation of', ex.userName, '(409 last_manager)'); }
     else throw e;
   }
 }
 
-const existingGroups = await listAll('/Groups');
-const groupByExt = new Map(existingGroups.filter(g => g.externalId).map(g => [g.externalId, g]));
+const existingGroups = existingGroupsEarly;
+const groupByExt = new Map(existingGroups.filter(g => g.externalId).map(g => [String(g.externalId).toLowerCase(), g]));
 const tracked = Array.from(new Set([...ROLE_GROUPS, VIGIL_GROUP]));
 for (const gCn of tracked) {
   const members = [];
-  for (const uid of [...(groupMap.get(gCn) || [])].sort()) {
-    const id = activeScimIds.get(uid);
-    if (id) members.push({ value: id, display: desiredByUid.get(uid)?.display || uid });
+  const group = groupMap.get(gCn.toLowerCase());
+  for (const uidKey of [...(group?.members || [])].sort()) {
+    const id = activeScimIds.get(uidKey);
+    if (id) members.push({ value: id, display: desiredByUid.get(uidKey)?.display || group.names.get(uidKey) || uidKey });
   }
-  const cur = groupByExt.get(gCn);
+  const cur = groupByExt.get(gCn.toLowerCase());
   if (!cur) {
     if (!members.length) continue;
     await scimFetch('POST', '/Groups', {
@@ -972,7 +1302,9 @@ for (const gCn of tracked) {
   }
 }
 
-console.log(JSON.stringify({ ok: true, desired: desired.size, created, updated, deactivated, groupsSynced }));
+const ok = warnings.length === 0 && skipped === 0;
+console.log(JSON.stringify({ ok, desired: desired.size, created, updated, deactivated, groupsSynced, skipped, warnings }));
+if (!ok) process.exit(1);
 `;
 }
 
@@ -990,8 +1322,23 @@ export function buildVigilSyncCronJobManifests({
   connectorId = DEFAULT_DEX_CONNECTOR_ID,
   caBundleConfigMapName = 'vigil-ca-bundle',
   schedule = '*/2 * * * *',
-  image = DEFAULT_SYNC_CRON_IMAGE
+  image = DEFAULT_SYNC_CRON_IMAGE,
+  allowMassDeactivation = false
 }) {
+  if (!String(scimToken || '').trim()) {
+    throw new Error('buildVigilSyncCronJobManifests: scimToken must be non-empty.');
+  }
+  if (ldapCfg?.bindDN && !String(ldapCfg?.bindPassword || '')) {
+    throw new Error('buildVigilSyncCronJobManifests: LDAP bindDN is configured but bindPassword is empty (half-configured bind).');
+  }
+  // NOTE (V27): in-cluster SCIM remains http to the backend Service
+  // (cluster-local DNS only; assertScimBaseUrl in the cron script
+  // refuses any other http host). The backend serves no TLS on its
+  // Service port today, so https here would break sync; terminating
+  // TLS on the backend Service is the durable fix. The bearer token
+  // is therefore visible on the cluster network — NetworkPolicy below
+  // limits which pods can reach the backend port from this namespace
+  // only insofar as other pods' policies allow; see STATUS.md.
   const scimBaseUrl = `http://${backendServiceName}.${namespace}.svc.cluster.local:${backendPort}/scim/v2`;
 
   const secretDoc = {
@@ -1036,16 +1383,23 @@ export function buildVigilSyncCronJobManifests({
     spec: {
       schedule,
       concurrencyPolicy: 'Forbid',
+      startingDeadlineSeconds: 60,
       successfulJobsHistoryLimit: 2,
       failedJobsHistoryLimit: 3,
       jobTemplate: {
         spec: {
+          // V30: a hung sync must die before the next tick; with
+          // Forbid concurrency and no deadline, one hang silently
+          // stopped all directory sync forever.
+          activeDeadlineSeconds: 110,
+          backoffLimit: 1,
           template: {
             metadata: {
               labels: { app: 'vigil-ldap-sync' }
             },
             spec: {
               restartPolicy: 'OnFailure',
+              automountServiceAccountToken: false,
               securityContext: {
                 runAsNonRoot: true,
                 runAsUser: 1000,
@@ -1059,7 +1413,12 @@ export function buildVigilSyncCronJobManifests({
                   command: ['node', '/opt/sync/sync.mjs'],
                   securityContext: {
                     allowPrivilegeEscalation: false,
+                    readOnlyRootFilesystem: true,
                     capabilities: { drop: ['ALL'] }
+                  },
+                  resources: {
+                    requests: { cpu: '50m', memory: '64Mi' },
+                    limits: { cpu: '500m', memory: '256Mi' }
                   },
                   env: [
                     { name: 'POD_LDAP_URI', value: podLdapTarget.uri },
@@ -1074,6 +1433,7 @@ export function buildVigilSyncCronJobManifests({
                     },
                     { name: 'LDAP_BIND_DN', value: ldapCfg?.bindDN || '' },
                     { name: 'VIGIL_GROUP', value: vigilGroup || DEFAULT_VIGIL_GROUP },
+                    { name: 'VIGIL_SYNC_ALLOW_MASS_DEACTIVATION', value: allowMassDeactivation ? 'true' : 'false' },
                     { name: 'DEX_CONNECTOR_ID', value: connectorId || DEFAULT_DEX_CONNECTOR_ID },
                     { name: 'SCIM_BASE_URL', value: scimBaseUrl },
                     {
@@ -1107,7 +1467,42 @@ export function buildVigilSyncCronJobManifests({
     }
   };
 
-  return [secretDoc, scriptConfigMapDoc, cronJobDoc].map(d => yamlDump(d)).join('\n---\n');
+  // V27: NetworkPolicy for the sync pod (holds SCIM token + LDAP bind
+  // password): no ingress; egress only DNS, the Vigil backend Service
+  // port in-namespace, and the LDAP server port.
+  const networkPolicyDoc = {
+    apiVersion: 'networking.k8s.io/v1',
+    kind: 'NetworkPolicy',
+    metadata: {
+      name: 'vigil-ldap-sync',
+      namespace,
+      labels: { 'app.kubernetes.io/part-of': 'vigil-ldap-integration' }
+    },
+    spec: {
+      podSelector: { matchLabels: { app: 'vigil-ldap-sync' } },
+      policyTypes: ['Ingress', 'Egress'],
+      ingress: [],
+      egress: [
+        {
+          to: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } } }],
+          ports: [
+            { protocol: 'UDP', port: 53 },
+            { protocol: 'TCP', port: 53 }
+          ]
+        },
+        {
+          to: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': namespace } } }],
+          ports: [{ protocol: 'TCP', port: Number(backendPort) || 6987 }]
+        },
+        {
+          to: [{ ipBlock: { cidr: '0.0.0.0/0' } }],
+          ports: [{ protocol: 'TCP', port: Number(podLdapTarget?.port) || 389 }]
+        }
+      ]
+    }
+  };
+
+  return [secretDoc, scriptConfigMapDoc, cronJobDoc, networkPolicyDoc].map(d => yamlDump(d)).join('\n---\n');
 }
 
 /**
@@ -1119,6 +1514,9 @@ export async function ensureInClusterIngressDns({
   provider = null,
   onLog = null
 }) {
+  // V26: ingressHost is interpolated into a Corefile; a newline in it
+  // injected arbitrary CoreDNS directives. Validate as a hostname.
+  const host = assertDnsHostname(ingressHost, 'ingressHost');
   const kubeEnv = getKubeExecutionEnv();
   const ctxArgs = await getClusterContextArgs(clusterName, provider);
 
@@ -1158,6 +1556,9 @@ export async function ensureInClusterIngressDns({
     if (onLog) onLog('[vigil-sync] Traefik ClusterIP not found; skipping CoreDNS custom entry');
     return { updated: false, reason: 'traefik_not_found' };
   }
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(traefikIp) || traefikIp.split('.').some(o => Number(o) > 255)) {
+    throw new Error(`Traefik ClusterIP '${traefikIp}' is not a valid IPv4 address; refusing CoreDNS write.`);
+  }
 
   let existingData = {};
   const existingCmRes = await execa(
@@ -1166,20 +1567,30 @@ export async function ensureInClusterIngressDns({
     { env: kubeEnv, reject: false }
   );
   if (existingCmRes.exitCode === 0 && existingCmRes.stdout.trim()) {
+    let parsed;
     try {
-      const parsed = JSON.parse(existingCmRes.stdout);
-      if (parsed?.data && typeof parsed.data === 'object') {
-        existingData = { ...parsed.data };
-      }
-    } catch {
-      // ignore malformed JSON
+      parsed = JSON.parse(existingCmRes.stdout);
+    } catch (err) {
+      // V26: never clobber other tenants' coredns-custom keys because
+      // we could not parse the existing ConfigMap.
+      throw new Error(`Existing coredns-custom ConfigMap is unparseable; refusing to overwrite it: ${err.message}`);
+    }
+    if (parsed?.data && typeof parsed.data === 'object') {
+      existingData = { ...parsed.data };
+    }
+  } else if (existingCmRes.exitCode !== 0) {
+    // Only NotFound means "start empty". RBAC/transient read errors
+    // previously clobbered every other key in coredns-custom.
+    const msg = `${existingCmRes.stderr || ''} ${existingCmRes.stdout || ''}`;
+    if (!/notfound|not found/i.test(msg)) {
+      throw new Error(`Failed to read existing coredns-custom ConfigMap; refusing to overwrite it: ${msg.trim()}`);
     }
   }
 
-  const keyName = `vigil-${ingressHost.replace(/[^a-zA-Z0-9.-]/g, '-')}.override`;
-  const desiredBlock = `hosts {\n  ${traefikIp} ${ingressHost}\n  fallthrough\n}\n`;
+  const keyName = `vigil-${host.replace(/[^a-zA-Z0-9.-]/g, '-')}.override`;
+  const desiredBlock = `hosts {\n  ${traefikIp} ${host}\n  fallthrough\n}\n`;
   if (existingData[keyName] === desiredBlock) {
-    return { updated: false, traefikIp, keyName };
+    return { updated: false, reason: 'already_current', traefikIp, keyName };
   }
   existingData[keyName] = desiredBlock;
 
@@ -1193,17 +1604,23 @@ export async function ensureInClusterIngressDns({
     data: existingData
   });
 
-  await safeKubectlApply(cmYaml, { clusterName, provider });
-  await execa(
+  await safeKubectlApply(cmYaml, { clusterName, provider, ctxArgs });
+  const restartRes = await execa(
     'kubectl',
     [...ctxArgs, 'rollout', 'restart', 'deployment/coredns', '-n', 'kube-system'],
     { env: kubeEnv, reject: false }
   );
-  await execa(
+  if (restartRes.exitCode !== 0) {
+    throw new Error(`CoreDNS ConfigMap updated but rollout restart failed: ${(restartRes.stderr || restartRes.stdout || '').trim()}`);
+  }
+  const statusRes = await execa(
     'kubectl',
     [...ctxArgs, 'rollout', 'status', 'deployment/coredns', '-n', 'kube-system', '--timeout=30s'],
     { env: kubeEnv, reject: false }
   );
+  if (statusRes.exitCode !== 0) {
+    throw new Error(`CoreDNS rollout did not complete: ${(statusRes.stderr || statusRes.stdout || '').trim()}`);
+  }
   return { updated: true, traefikIp, keyName };
 }
 
@@ -1213,19 +1630,51 @@ function getLocalSyncStatePath(namespace = 'vigil-soc') {
 }
 
 async function readJsonFileSafe(filePath) {
+  // Missing file is null; a corrupt/unreadable state file is an ERROR,
+  // not silently "no token configured" (V32). Callers that can degrade
+  // (status/cleanup) catch and report it distinctly.
+  let raw;
   try {
-    if (!fsSync.existsSync(filePath)) return null;
-    const raw = await fs.readFile(filePath, 'utf8');
+    raw = await fs.readFile(filePath, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw new Error(`Sync state file '${filePath}' is unreadable: ${err.message}`);
+  }
+  try {
     return JSON.parse(raw);
-  } catch {
-    return null;
+  } catch (err) {
+    throw new Error(`Sync state file '${filePath}' is corrupt JSON: ${err.message}`);
   }
 }
 
 async function writePrivateJsonFile(filePath, obj) {
+  // V32: atomic write-temp-then-rename at 0600 from creation. The old
+  // truncate-in-place left a wider-permission file world-readable
+  // during the write, followed symlinks with the token, and a crash
+  // mid-write corrupted the only token copy.
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  await fs.writeFile(filePath, JSON.stringify(obj, null, 2) + '\n', { mode: 0o600 });
+  const dirStat = await fs.lstat(dir);
+  if (dirStat.isSymbolicLink()) {
+    throw new Error(`Refusing to write sync state through symlinked directory '${dir}'.`);
+  }
+  try {
+    const existing = await fs.lstat(filePath);
+    if (existing.isSymbolicLink()) {
+      throw new Error(`Refusing to write sync state through symlinked file '${filePath}'.`);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  const handle = await fs.open(tmpPath, 'wx', 0o600);
+  try {
+    await handle.writeFile(JSON.stringify(obj, null, 2) + '\n');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  await fs.rename(tmpPath, filePath);
   try {
     await fs.chmod(filePath, 0o600);
   } catch {
@@ -1263,7 +1712,7 @@ function formatIfMatchHeader(etag) {
 }
 
 async function scimRequest(fetchImpl, baseUrl, token, method, relPath, body = undefined, etag = null) {
-  const url = `${baseUrl.replace(/\/+$/, '')}${relPath}`;
+  const url = `${assertScimBaseUrl(baseUrl)}${relPath}`;
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: 'application/scim+json, application/json'
@@ -1279,10 +1728,17 @@ async function scimRequest(fetchImpl, baseUrl, token, method, relPath, body = un
   const res = await fetchImpl(url, {
     method,
     headers,
+    // V29/V30: never follow a redirect with the bearer token, and
+    // never wait unboundedly.
+    redirect: 'error',
+    signal: AbortSignal.timeout(15000),
     body: body !== undefined ? JSON.stringify(body) : undefined
   });
 
   const text = await res.text();
+  if (text.length > 10 * 1024 * 1024) {
+    throw new Error(`SCIM ${method} ${relPath} response exceeded 10 MiB cap.`);
+  }
   let parsed = null;
   if (text && text.trim()) {
     try {
@@ -1321,8 +1777,14 @@ async function listAllScimResources(fetchImpl, baseUrl, token, endpoint) {
     const page = Array.isArray(data?.Resources) ? data.Resources : [];
     resources.push(...page);
     const total = Number(data?.totalResults || 0);
-    if (page.length === 0 || resources.length >= total || page.length < count) {
+    // V30: missing/zero totalResults must not truncate to page 1
+    // (users beyond it were invisible: duplicate creates, groups
+    // computed against a partial set). Paginate on page fullness.
+    if (page.length === 0 || page.length < count || (total > 0 && resources.length >= total)) {
       break;
+    }
+    if (resources.length > 200000) {
+      throw new Error('SCIM list exceeded 200000 resources; aborting.');
     }
     startIndex += page.length;
   }
@@ -1342,9 +1804,11 @@ export async function reconcileLdapUsersToVigilScim({
   vigilGroup = DEFAULT_VIGIL_GROUP,
   connectorId = DEFAULT_DEX_CONNECTOR_ID,
   dryRun = false,
+  forceMassDeactivation = false,
   fetchImpl = globalThis.fetch
 }) {
   if (!scimBaseUrl) throw new Error('scimBaseUrl is required');
+  assertScimBaseUrl(scimBaseUrl);
   if (!scimToken) throw new Error('scimToken is required');
   if (typeof fetchImpl !== 'function') throw new Error('fetch implementation is required');
 
@@ -1361,14 +1825,20 @@ export async function reconcileLdapUsersToVigilScim({
     if (!inVigil) continue;
 
     const externalId = encodeDexSubject(username, connectorId);
+    // V31: duplicate usernames (case-insensitive) must not silently
+    // overwrite each other and inherit the other's groups/roles.
+    if (desiredByUsername.has(username.toLowerCase()) || desiredByExternal.has(externalId)) {
+      throw new Error(`Duplicate LDAP username '${username}' in sync input; refusing ambiguous sync.`);
+    }
     const email = deriveUserEmail(username, user.email, baseDN);
     const displayName = String(user.displayName || '').trim() || username;
     const entry = { username, externalId, email, displayName, groups };
     desiredByExternal.set(externalId, entry);
-    desiredByUsername.set(username, entry);
+    desiredByUsername.set(username.toLowerCase(), entry);
   }
 
   const summary = {
+    ok: true,
     desiredUsers: desiredByExternal.size,
     created: 0,
     reactivated: 0,
@@ -1385,8 +1855,82 @@ export async function reconcileLdapUsersToVigilScim({
   const existingByExternal = new Map();
   for (const eu of existingUsers) {
     if (eu?.externalId) {
-      existingByExternal.set(eu.externalId, eu);
+      if (existingByExternal.has(eu.externalId)) {
+        summary.warnings.push(`duplicate SCIM user sharing externalId (${eu.userName || eu.id}); keeping first`);
+        summary.skipped++;
+      } else {
+        existingByExternal.set(eu.externalId, eu);
+      }
     }
+  }
+
+  // Fetch groups BEFORE any write so guards can refuse the whole run
+  // (previously users were already deactivated when group listing
+  // failed or a group was about to be emptied).
+  let existingGroups = [];
+  try {
+    existingGroups = await listAllScimResources(fetchImpl, scimBaseUrl, scimToken, '/Groups');
+  } catch (err) {
+    summary.warnings.push(`failed to list SCIM groups: ${err.message}`);
+    summary.ok = false;
+    return summary;
+  }
+  const scimGroupByExternal = new Map();
+  for (const sg of existingGroups) {
+    if (sg?.externalId) scimGroupByExternal.set(String(sg.externalId).toLowerCase(), sg);
+  }
+  const trackedGroups = Array.from(
+    new Set([...DEFAULT_VIGIL_GROUP_ROLES.map(r => r.group), vigilGroup].filter(Boolean))
+  );
+  // Desired group membership: LDAP group map (case-insensitive keys)
+  // merged with each desired user's own groups (memberOf) — parity
+  // with the cron reconciler (V24).
+  const ldapGroupsCi = new Map();
+  for (const [cn, members] of Object.entries(ldapGroups || {})) {
+    ldapGroupsCi.set(String(cn).toLowerCase(), Array.isArray(members) ? members : []);
+  }
+  const desiredGroupMembers = new Map(); // lowerCn -> Set<lowerUsername>
+  for (const groupCn of trackedGroups) {
+    const set = new Set();
+    for (const uname of ldapGroupsCi.get(groupCn.toLowerCase()) || []) {
+      if (desiredByUsername.has(String(uname).toLowerCase())) set.add(String(uname).toLowerCase());
+    }
+    desiredGroupMembers.set(groupCn.toLowerCase(), set);
+  }
+  for (const du of desiredByExternal.values()) {
+    desiredGroupMembers.get(vigilGroup.toLowerCase())?.add(du.username.toLowerCase());
+    for (const g of du.groups || []) {
+      const set = desiredGroupMembers.get(String(g).trim().toLowerCase());
+      if (set) set.add(du.username.toLowerCase());
+    }
+  }
+
+  // V18 guards, before any write. Dry-run reports instead of throwing
+  // so an operator can inspect what would happen.
+  const managedActive = existingUsers.filter(eu => eu?.active && eu?.externalId);
+  const toDeactivate = managedActive.filter(eu => !desiredByExternal.has(eu.externalId)).length;
+  try {
+    assertNotMassDeactivation({
+      desiredCount: desiredByExternal.size,
+      existingActiveManaged: managedActive.length,
+      toDeactivateCount: toDeactivate,
+      force: forceMassDeactivation
+    });
+    if (!forceMassDeactivation) {
+      for (const groupCn of trackedGroups) {
+        const cur = scimGroupByExternal.get(groupCn.toLowerCase());
+        const desiredMembers = desiredGroupMembers.get(groupCn.toLowerCase());
+        if (cur && (cur.members || []).length > 0 && (!desiredMembers || desiredMembers.size === 0)) {
+          throw new Error(
+            `Refusing sync: tracked group '${groupCn}' would be emptied (renamed group or partial LDAP result?). ` +
+            'Pass forceMassDeactivation to proceed deliberately.'
+          );
+        }
+      }
+    }
+  } catch (err) {
+    if (!dryRun) throw err;
+    summary.warnings.push(`dry-run guard: ${err.message}`);
   }
 
   const activeUserIdByUsername = new Map();
@@ -1409,7 +1953,7 @@ export async function reconcileLdapUsersToVigilScim({
       if (dryRun) {
         summary.created++;
         summary.actions.push({ op: 'create_or_reactivate_user', username: du.username, externalId: du.externalId });
-        activeUserIdByUsername.set(du.username, `dry-${du.username}`);
+        activeUserIdByUsername.set(du.username.toLowerCase(), `dry-${du.username}`);
         continue;
       }
       try {
@@ -1417,7 +1961,7 @@ export async function reconcileLdapUsersToVigilScim({
         if (res.statusCode === 201) summary.created++;
         else summary.reactivated++;
         if (res.data?.id) {
-          activeUserIdByUsername.set(du.username, res.data.id);
+          activeUserIdByUsername.set(du.username.toLowerCase(), res.data.id);
         }
       } catch (err) {
         summary.skipped++;
@@ -1426,13 +1970,13 @@ export async function reconcileLdapUsersToVigilScim({
       continue;
     }
 
-    activeUserIdByUsername.set(du.username, existing.id);
+    activeUserIdByUsername.set(du.username.toLowerCase(), existing.id);
 
     const ops = [];
     if (!existing.active) {
       ops.push({ op: 'replace', path: 'active', value: true });
     }
-    if (normalizeScimUsernameLocalPart(existing.userName) !== du.username) {
+    if (normalizeScimUsernameLocalPart(existing.userName).toLowerCase() !== du.username.toLowerCase()) {
       ops.push({ op: 'replace', path: 'userName', value: du.username });
     }
     if (extractScimPrimaryEmail(existing).toLowerCase() !== du.email.toLowerCase()) {
@@ -1491,47 +2035,30 @@ export async function reconcileLdapUsersToVigilScim({
       );
       summary.deactivated++;
     } catch (err) {
+      summary.skipped++;
       summary.warnings.push(`deactivate user ${eu.userName || eu.id}: ${err.message}`);
     }
   }
 
-  let existingGroups = [];
-  try {
-    existingGroups = await listAllScimResources(fetchImpl, scimBaseUrl, scimToken, '/Groups');
-  } catch (err) {
-    summary.warnings.push(`failed to list SCIM groups: ${err.message}`);
-    return summary;
-  }
-
-  const scimGroupByExternal = new Map();
-  for (const sg of existingGroups) {
-    if (sg?.externalId) scimGroupByExternal.set(sg.externalId, sg);
-  }
-
-  const trackedGroups = Array.from(
-    new Set([...DEFAULT_VIGIL_GROUP_ROLES.map(r => r.group), vigilGroup].filter(Boolean))
-  );
-
   for (const groupCn of trackedGroups) {
-    const rawMembers = Array.isArray(ldapGroups?.[groupCn]) ? ldapGroups[groupCn] : [];
     const seenIds = new Set();
     const desiredIds = [];
     const membersPayload = [];
 
-    for (const uname of rawMembers) {
-      const scimId = activeUserIdByUsername.get(uname);
+    for (const unameKey of desiredGroupMembers.get(groupCn.toLowerCase()) || []) {
+      const scimId = activeUserIdByUsername.get(unameKey);
       if (scimId && !seenIds.has(scimId)) {
         seenIds.add(scimId);
         desiredIds.push(scimId);
         membersPayload.push({
           value: scimId,
-          display: desiredByUsername.get(uname)?.displayName || uname
+          display: desiredByUsername.get(unameKey)?.displayName || unameKey
         });
       }
     }
     membersPayload.sort((a, b) => a.value.localeCompare(b.value));
 
-    const existingGrp = scimGroupByExternal.get(groupCn);
+    const existingGrp = scimGroupByExternal.get(groupCn.toLowerCase());
     if (!existingGrp) {
       if (desiredIds.length === 0) continue;
       if (dryRun) {
@@ -1548,6 +2075,7 @@ export async function reconcileLdapUsersToVigilScim({
         });
         summary.groupsSynced++;
       } catch (err) {
+        summary.skipped++;
         summary.warnings.push(`group ${groupCn} create failed: ${err.message}`);
       }
       continue;
@@ -1582,10 +2110,12 @@ export async function reconcileLdapUsersToVigilScim({
       );
       summary.groupsSynced++;
     } catch (err) {
+      summary.skipped++;
       summary.warnings.push(`group ${groupCn} update failed: ${err.message}`);
     }
   }
 
+  summary.ok = summary.warnings.length === 0 && summary.skipped === 0;
   return summary;
 }
 
@@ -1629,7 +2159,12 @@ async function persistSyncConfigs({
   const ingressScimUrl = ingressHost ? `https://${ingressHost}/scim/v2` : '';
   const clusterScimUrl = `http://${backendSvc}.${namespace}.svc.cluster.local:6987/scim/v2`;
 
+  // V32: merge with existing state instead of clobbering it —
+  // bootstrap used to drop lastSummary/lastSyncAt, and concurrent
+  // writers lost each other's fields.
+  const existingLocal = await readJsonFileSafe(localPath).catch(() => null);
   const stateDoc = {
+    ...(existingLocal || {}),
     enabled: true,
     namespace,
     releaseName,
@@ -1641,7 +2176,11 @@ async function persistSyncConfigs({
     dexConnectorId: DEFAULT_DEX_CONNECTOR_ID,
     vigilGroup: ldapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP,
     updatedAt: now,
-    ...(lastSummary ? { lastSyncAt: now, lastSummary } : {})
+    ...(lastSummary
+      ? { lastSyncAt: now, lastSummary }
+      : existingLocal?.lastSummary
+        ? { lastSyncAt: existingLocal.lastSyncAt || null, lastSummary: existingLocal.lastSummary }
+        : {})
   };
 
   await writePrivateJsonFile(localPath, stateDoc);
@@ -1650,10 +2189,13 @@ async function persistSyncConfigs({
   try {
     const axonDir = path.dirname(DEFAULT_AXONWALL_SCIM_CONFIG_PATH);
     if (fsSync.existsSync(axonDir) || fsSync.existsSync('/var/lib/axonwall')) {
+      const existingAxon = await readJsonFileSafe(DEFAULT_AXONWALL_SCIM_CONFIG_PATH).catch(() => null);
       const axonDoc = {
+        ...(existingAxon || {}),
         enabled: true,
         scimBaseUrl: ingressScimUrl || 'https://127.0.0.1/scim/v2',
-        fallbackUrl: ingressHost ? `http://127.0.0.1/scim/v2` : clusterScimUrl,
+        // V27: no plain-http fallback carrying the bearer token.
+        fallbackUrl: clusterScimUrl,
         scimToken: scimToken || '',
         dexConnectorId: DEFAULT_DEX_CONNECTOR_ID,
         vigilGroup: ldapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP,
@@ -1691,18 +2233,27 @@ export async function bootstrapVigilSsoAndScim({
   onLog = null
 }) {
   if (!ingressHost) throw new Error('ingressHost is required for Vigil SSO bootstrap');
+  assertDnsHostname(ingressHost, 'ingressHost');
 
   const kubeEnv = getKubeExecutionEnv();
   const ctxArgs = await getClusterContextArgs(clusterName, provider);
   const backendDeploy = resolveVigilBackendServiceName(releaseName);
   const ldapCfg = resolveVigilanteLdapConfig();
+  if (Boolean(ldapCfg.bindDN) !== Boolean(ldapCfg.bindPassword)) {
+    throw new Error('LDAP bindDN and bindPassword must be configured together (half-configured bind).');
+  }
 
   if (onLog) onLog(`[vigil-sync] Waiting for Dex and Vigil backend (${backendDeploy}) readiness...`);
-  await execa(
+  const dexRollout = await execa(
     'kubectl',
     [...ctxArgs, 'rollout', 'status', 'deployment/vigil-dex', '-n', namespace, '--timeout=120s'],
     { env: kubeEnv, reject: false }
   );
+  // V21: Dex rollout failure was ignored and bootstrap reported
+  // success with SSO entirely broken.
+  if (dexRollout.exitCode !== 0) {
+    throw new Error(`Dex deployment rollout failed in namespace '${namespace}': ${(dexRollout.stderr || dexRollout.stdout || '').trim()}`);
+  }
   await execa(
     'kubectl',
     [...ctxArgs, 'rollout', 'status', `deployment/${backendDeploy}`, '-n', namespace, '--timeout=180s'],
@@ -1772,12 +2323,40 @@ export async function bootstrapVigilSsoAndScim({
 
   const lines = execRes.stdout.trim().split('\n').filter(Boolean);
   const parsed = JSON.parse(lines[lines.length - 1]);
+  if (parsed.ok === false) {
+    throw new Error(`Vigil SSO/SCIM bootstrap failed: ${parsed.error || 'unknown error'}`);
+  }
+  // V21 defense-in-depth: verify issuer + discovery on the JS side too.
+  if (parsed.discoverWarning) {
+    throw new Error(`Vigil SSO discovery failed: ${parsed.discoverWarning}`);
+  }
+  const expectedIssuer = `https://${ingressHost}/dex`;
+  if (String(parsed.issuer || '').replace(/\/+$/, '') !== expectedIssuer) {
+    throw new Error(`Vigil SSO issuer mismatch: bootstrap returned '${parsed.issuer}', expected '${expectedIssuer}'.`);
+  }
   const scimToken = parsed.scimToken || existingScimToken;
   if (!scimToken) {
     throw new Error('Vigil SSO/SCIM bootstrap completed without returning or preserving a SCIM token');
   }
 
-  if (parsed.breakGlassCreated || !existingBgPass) {
+  // V22: only write the break-glass Secret with values Python confirms
+  // it actually set. Writing generated-but-unapplied credentials made
+  // the operator's recovery record non-working.
+  const bgPasswordSet = Boolean(parsed.breakGlassPasswordSet);
+  const bgCodesSet = Boolean(parsed.breakGlassRecoveryCodesSet);
+  if (bgPasswordSet !== bgCodesSet) {
+    throw new Error(
+      'Break-glass credential desync: only one of password/recovery codes was set by bootstrap; ' +
+      'refusing to write a Secret that does not match the account. Reset break-glass credentials deliberately in Vigil.'
+    );
+  }
+  if (!bgPasswordSet && !existingBgPass) {
+    throw new Error(
+      'Break-glass account already has credentials but no vigil-breakglass-admin Secret exists; ' +
+      'the recovery record cannot be reconstructed. Reset break-glass credentials deliberately in Vigil.'
+    );
+  }
+  if (bgPasswordSet && bgCodesSet) {
     const bgSecretYaml = yamlDump({
       apiVersion: 'v1',
       kind: 'Secret',
@@ -1793,7 +2372,7 @@ export async function bootstrapVigilSsoAndScim({
         recoveryCodes: bgRecoveryCodes.join('\n')
       }
     });
-    await safeKubectlApply(bgSecretYaml, { clusterName, provider });
+    await safeKubectlApply(bgSecretYaml, { clusterName, provider, ctxArgs });
   }
 
   await persistSyncConfigs({
@@ -1805,12 +2384,43 @@ export async function bootstrapVigilSsoAndScim({
     ldapCfg
   });
 
+  // V25: update the in-cluster sync Secret with the (possibly reminted)
+  // token. Previously only finalize reapplied CronJob manifests, so a
+  // standalone --remint left cron + manual sync using the revoked
+  // token forever. Preserve the existing bind password if the resolved
+  // config has none.
+  const existingBindPw = ldapCfg?.bindPassword
+    ? null
+    : await readK8sSecretKey({
+        namespace,
+        secretName: 'vigil-ldap-sync-auth',
+        key: 'LDAP_BIND_PASSWORD',
+        clusterName,
+        provider
+      });
+  const syncSecretYaml = yamlDump({
+    apiVersion: 'v1',
+    kind: 'Secret',
+    metadata: {
+      name: 'vigil-ldap-sync-auth',
+      namespace,
+      labels: { 'app.kubernetes.io/part-of': 'vigil-ldap-integration' }
+    },
+    type: 'Opaque',
+    stringData: {
+      SCIM_TOKEN: String(scimToken),
+      LDAP_BIND_PASSWORD: String(ldapCfg?.bindPassword || existingBindPw || '')
+    }
+  });
+  await safeKubectlApply(syncSecretYaml, { clusterName, provider, ctxArgs });
+
   if (onLog) {
     onLog(`[vigil-sync] Configured Vigil SSO issuer ${parsed.issuer} and SCIM directory sync.`);
   }
 
   return {
     ...parsed,
+    ok: true,
     scimToken
   };
 }
@@ -1875,28 +2485,38 @@ export async function syncLdapGroupToVigilSoc({
   scimBaseUrl = null,
   scimToken = null,
   ldapOverrides = {},
+  forceMassDeactivation = false,
   onLog = null,
   fetchImpl = globalThis.fetch
 } = {}) {
+  if (scimBaseUrl) assertScimBaseUrl(scimBaseUrl);
   const ldapRes = await listLdapUsersForVigilSync(ldapOverrides);
   if (!ldapRes.ok) {
     throw new Error(ldapRes.error || `OpenLDAP query failed (${ldapRes.code})`);
+  }
+  // V18: vigilGroupFound was computed but never enforced — a renamed
+  // vigil group produced an empty desired set and mass deactivation.
+  if (!ldapRes.vigilGroupFound && !forceMassDeactivation) {
+    throw new Error(
+      `Vigil group '${ldapRes.vigilGroup}' not found in LDAP; refusing to sync (desired set would be empty). ` +
+      'Fix the group/config, or pass forceMassDeactivation to proceed deliberately.'
+    );
   }
 
   const savedLocal = await readJsonFileSafe(getLocalSyncStatePath(namespace));
   const savedAxon = await readJsonFileSafe(DEFAULT_AXONWALL_SCIM_CONFIG_PATH);
 
-  const token =
-    scimToken ||
-    (await readK8sSecretKey({
-      namespace,
-      secretName: 'vigil-ldap-sync-auth',
-      key: 'SCIM_TOKEN',
-      clusterName,
-      provider
-    })) ||
-    savedLocal?.scimToken ||
-    savedAxon?.scimToken;
+  const secretToken = scimToken
+    ? null
+    : await readK8sSecretKey({
+        namespace,
+        secretName: 'vigil-ldap-sync-auth',
+        key: 'SCIM_TOKEN',
+        clusterName,
+        provider
+      });
+  const stateToken = savedLocal?.scimToken || savedAxon?.scimToken || null;
+  const token = scimToken || secretToken || stateToken;
 
   if (!token) {
     throw new Error(`SCIM token not found for namespace '${namespace}'. Run vigil bootstrap first.`);
@@ -1918,17 +2538,32 @@ export async function syncLdapGroupToVigilSoc({
       effectiveBaseUrl = pf.baseUrl;
     }
 
-    const summary = await reconcileLdapUsersToVigilScim({
+    const runReconcile = (tok) => reconcileLdapUsersToVigilScim({
       scimBaseUrl: effectiveBaseUrl,
-      scimToken: token,
+      scimToken: tok,
       baseDN: ldapRes.baseDN,
       ldapUsers: ldapRes.users,
       ldapGroups: ldapRes.groups,
       vigilGroup: ldapRes.vigilGroup,
       connectorId: DEFAULT_DEX_CONNECTOR_ID,
       dryRun,
+      forceMassDeactivation,
       fetchImpl
     });
+    let summary;
+    try {
+      summary = await runReconcile(token);
+    } catch (err) {
+      // V25: if the cluster Secret token is stale (401/403) and the
+      // state file holds a different token, retry once with it.
+      const status = err.statusCode || err.status;
+      if ((status === 401 || status === 403) && !scimToken && stateToken && stateToken !== token) {
+        if (onLog) onLog('[vigil-sync] Cluster Secret SCIM token rejected; retrying with state-file token.');
+        summary = await runReconcile(stateToken);
+      } else {
+        throw err;
+      }
+    }
 
     if (!dryRun && savedLocal) {
       await writePrivateJsonFile(getLocalSyncStatePath(namespace), {
@@ -1940,16 +2575,18 @@ export async function syncLdapGroupToVigilSoc({
 
     if (onLog) {
       onLog(
-        `[vigil-sync] ${dryRun ? '[dry-run] ' : ''}desired=${summary.desiredUsers} created=${summary.created} reactivated=${summary.reactivated} updated=${summary.updated} deactivated=${summary.deactivated} groupsSynced=${summary.groupsSynced}`
+        `[vigil-sync] ${dryRun ? '[dry-run] ' : ''}desired=${summary.desiredUsers} created=${summary.created} reactivated=${summary.reactivated} updated=${summary.updated} deactivated=${summary.deactivated} groupsSynced=${summary.groupsSynced} skipped=${summary.skipped} warnings=${summary.warnings.length}`
       );
+      for (const w of summary.warnings) onLog(`[vigil-sync] warning: ${w}`);
     }
 
+    // V23: ok reflects partial failure, not unconditional success.
     return {
-      ok: true,
       namespace,
       releaseName,
       vigilGroup: ldapRes.vigilGroup,
-      ...summary
+      ...summary,
+      ok: summary.ok !== false && summary.warnings.length === 0 && summary.skipped === 0
     };
   } finally {
     if (pf) await pf.close();
@@ -1967,14 +2604,25 @@ export async function getVigilLdapSyncStatus({
   ldapOverrides = {}
 } = {}) {
   const ldapCfg = resolveVigilanteLdapConfig(ldapOverrides);
-  const localState = await readJsonFileSafe(getLocalSyncStatePath(namespace));
-  const axonState = await readJsonFileSafe(DEFAULT_AXONWALL_SCIM_CONFIG_PATH);
+  // V31: report state-file errors distinctly instead of swallowing
+  // them into indistinguishable false/not-found.
+  let localState = null;
+  let axonState = null;
+  let stateError = null;
+  try { localState = await readJsonFileSafe(getLocalSyncStatePath(namespace)); } catch (err) { stateError = err.message; }
+  try { axonState = await readJsonFileSafe(DEFAULT_AXONWALL_SCIM_CONFIG_PATH); } catch (err) { stateError = stateError || err.message; }
 
   let ldapUsers = null;
+  let ldapError = null;
   if (ldapCfg.enabled) {
     try {
       ldapUsers = await listLdapUsersForVigilSync(ldapOverrides);
-    } catch {
+      if (ldapUsers && !ldapUsers.ok) {
+        ldapError = ldapUsers.error || ldapUsers.code || 'LDAP query failed';
+        ldapUsers = null;
+      }
+    } catch (err) {
+      ldapError = err.message;
       ldapUsers = null;
     }
   }
@@ -1982,6 +2630,7 @@ export async function getVigilLdapSyncStatus({
   let dexReady = false;
   let cronJobPresent = false;
   let secretConfigured = false;
+  let clusterError = null;
   try {
     const kubeEnv = getKubeExecutionEnv();
     const ctxArgs = await getClusterContextArgs(clusterName, provider);
@@ -2002,11 +2651,12 @@ export async function getVigilLdapSyncStatus({
         { env: kubeEnv, reject: false }
       )
     ]);
-    dexReady = Number(dexRes.stdout.trim() || 0) >= 1;
+    dexReady = dexRes.exitCode === 0 && Number(dexRes.stdout.trim() || 0) >= 1;
     cronJobPresent = cronRes.exitCode === 0;
     secretConfigured = secRes.exitCode === 0;
-  } catch {
-    // Cluster may not be running yet
+  } catch (err) {
+    // Cluster may not be running yet — say so, distinctly.
+    clusterError = err.message;
   }
 
   return {
@@ -2014,7 +2664,17 @@ export async function getVigilLdapSyncStatus({
     vigilGroup: ldapCfg.vigilGroup,
     namespace,
     releaseName,
-    configured: Boolean(secretConfigured || localState?.scimToken || axonState?.scimToken),
+    // V31: configured means the cluster Secret for THIS namespace
+    // exists. A stale token file (possibly for another namespace)
+    // no longer reports configured:true on its own.
+    configured: Boolean(secretConfigured),
+    stateTokenPresent: Boolean(
+      (localState?.scimToken && (!localState.namespace || localState.namespace === namespace)) ||
+      (axonState?.scimToken && (!axonState.namespace || axonState.namespace === namespace))
+    ),
+    ldapError,
+    clusterError,
+    stateError,
     dexReady,
     cronJobPresent,
     vigilGroupFound: Boolean(ldapUsers?.vigilGroupFound),
@@ -2041,26 +2701,42 @@ export async function prepareVigilSocLdapPreHelm({
   clusterName = 'vigilante-dev',
   provider = null,
   onLog = null,
-  ldapOverrides = {}
+  ldapOverrides = {},
+  allowMkcertRoot = false
 }) {
   const ldapCfg = resolveVigilanteLdapConfig(ldapOverrides);
   if (!ldapCfg.enabled) {
     return { enabled: false, helmValuesFile: null, cleanup: async () => {} };
   }
+  assertDnsHostname(ingressHost, 'ingressHost');
 
-  if (onLog) onLog(`[vigil-sync] OpenLDAP enabled (${ldapCfg.uri}); preparing Dex OIDC + CA bundle for '${ingressHost}'...`);
-  await ensureNamespace(namespace, { clusterName, provider });
+  if (onLog) {
+    let ldapTargetLabel = 'configured LDAP server';
+    try {
+      const t = parseLdapTarget(ldapCfg.uri);
+      ldapTargetLabel = `${t.isTls ? 'ldaps' : 'ldap'}://${t.host}:${t.port}`;
+    } catch { /* validation below / in target resolution will surface */ }
+    onLog(`[vigil-sync] OpenLDAP enabled (${ldapTargetLabel}); preparing Dex OIDC + CA bundle for '${ingressHost}'...`);
+  }
+  await ensureNamespace(namespace, { clusterName, provider, requireContext: true });
 
   const caBundlePem = await buildCombinedCaBundlePem({
     certPath,
-    extraCaFiles: ldapCfg.tlsCaFile ? [ldapCfg.tlsCaFile] : []
+    extraCaFiles: ldapCfg.tlsCaFile ? [ldapCfg.tlsCaFile] : [],
+    includeMkcertRoot: allowMkcertRoot
   });
+  if (!caBundlePem.trim()) {
+    throw new Error('CA bundle is empty; refusing to deploy Dex/SSO without TLS trust anchors.');
+  }
   await safeKubectlApply(
     buildVigilCaBundleConfigMapYaml({ namespace, caBundlePem }),
-    { clusterName, provider }
+    { clusterName, provider, requireContext: true }
   );
 
-  await ensureInClusterIngressDns({ ingressHost, clusterName, provider, onLog });
+  const ingressDns = await ensureInClusterIngressDns({ ingressHost, clusterName, provider, onLog });
+  if (!ingressDns.updated && ingressDns.reason === 'traefik_not_found' && onLog) {
+    onLog('[vigil-sync] WARNING: in-cluster ingress DNS not configured (Traefik not found); Dex discovery from pods may fail unless external DNS resolves the ingress host.');
+  }
 
   const podLdapTarget = resolvePodReachableLdapTarget(ldapCfg, provider);
   const existingClientSecret = await readK8sSecretKey({
@@ -2080,7 +2756,7 @@ export async function prepareVigilSocLdapPreHelm({
     podLdapTarget,
     clientSecret
   });
-  await safeKubectlApply(dexManifests, { clusterName, provider });
+  await safeKubectlApply(dexManifests, { clusterName, provider, requireContext: true });
 
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigil-ldap-helm-'));
   const helmValuesFile = path.join(tempDir, 'ldap-values.yaml');
@@ -2090,15 +2766,18 @@ export async function prepareVigilSocLdapPreHelm({
     { mode: 0o600 }
   );
 
+  // B2-16/V32: do not hand the caller the client secret or bind
+  // password. finalize re-resolves LDAP config itself when needed.
+  const { bindPassword: _redactedBindPassword, ...safeLdapCfg } = ldapCfg;
   return {
     enabled: true,
     namespace,
     releaseName,
     ingressHost,
     helmValuesFile,
-    ldapCfg,
+    ldapCfg: safeLdapCfg,
     podLdapTarget,
-    clientSecret,
+    ingressDns,
     cleanup: async () => {
       try {
         await fs.rm(tempDir, { recursive: true, force: true });
@@ -2124,6 +2803,13 @@ export async function finalizeVigilSocLdapPostHelm({
   podLdapTarget,
   onLog = null
 }) {
+  // prepare no longer returns secrets; re-resolve full LDAP config
+  // (incl. bind password) here when the passed config lacks it.
+  const resolvedLdapCfg = resolveVigilanteLdapConfig();
+  const effectiveLdapCfg = ldapCfg?.bindPassword
+    ? ldapCfg
+    : { ...resolvedLdapCfg, ...(ldapCfg || {}), bindPassword: resolvedLdapCfg.bindPassword };
+  const effectivePodTarget = podLdapTarget || resolvePodReachableLdapTarget(effectiveLdapCfg, provider);
   const bootstrapRes = await bootstrapVigilSsoAndScim({
     namespace,
     releaseName,
@@ -2131,7 +2817,7 @@ export async function finalizeVigilSocLdapPostHelm({
     domain,
     clusterName,
     provider,
-    vigilGroup: ldapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP,
+    vigilGroup: effectiveLdapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP,
     onLog
   });
 
@@ -2139,12 +2825,12 @@ export async function finalizeVigilSocLdapPostHelm({
   const cronManifests = buildVigilSyncCronJobManifests({
     namespace,
     backendServiceName,
-    ldapCfg,
-    podLdapTarget,
+    ldapCfg: effectiveLdapCfg,
+    podLdapTarget: effectivePodTarget,
     scimToken: bootstrapRes.scimToken,
-    vigilGroup: ldapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP
+    vigilGroup: effectiveLdapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP
   });
-  await safeKubectlApply(cronManifests, { clusterName, provider });
+  await safeKubectlApply(cronManifests, { clusterName, provider, requireContext: true });
 
   const syncRes = await syncLdapGroupToVigilSoc({
     namespace,
@@ -2156,10 +2842,13 @@ export async function finalizeVigilSocLdapPostHelm({
   });
 
   return {
+    // V23: partial sync / discovery warning is not complete success.
+    ok: bootstrapRes.ok !== false && !bootstrapRes.discoverWarning && syncRes.ok !== false,
     bootstrap: {
       issuer: bootstrapRes.issuer,
       version: bootstrapRes.version,
-      syncEnabled: bootstrapRes.syncEnabled
+      syncEnabled: bootstrapRes.syncEnabled,
+      discoverWarning: bootstrapRes.discoverWarning || null
     },
     sync: syncRes
   };
@@ -2172,10 +2861,16 @@ export async function cleanupVigilSocLdapIntegration({
   namespace = 'vigil-soc',
   clusterName = 'vigilante-dev',
   provider = null,
+  ingressHost = null,
   onLog = null
 }) {
   const kubeEnv = getKubeExecutionEnv();
+  // V28: context is resolved (and throws on no-match) before any
+  // delete, so cleanup cannot run against the ambient cluster.
   const ctxArgs = await getClusterContextArgs(clusterName, provider);
+  const failures = [];
+  const removed = [];
+  const warnings = [];
 
   const targets = [
     ['ingress', 'vigil-dex'],
@@ -2183,33 +2878,118 @@ export async function cleanupVigilSocLdapIntegration({
     ['deployment', 'vigil-dex'],
     ['configmap', 'vigil-dex-config'],
     ['secret', 'vigil-dex-client'],
+    ['networkpolicy', 'vigil-dex'],
     ['cronjob', 'vigil-ldap-sync'],
     ['configmap', 'vigil-ldap-sync-script'],
     ['secret', 'vigil-ldap-sync-auth'],
+    ['networkpolicy', 'vigil-ldap-sync'],
     ['secret', 'vigil-breakglass-admin'],
     ['configmap', 'vigil-ca-bundle']
   ];
 
   for (const [kind, name] of targets) {
-    await execa(
+    const res = await execa(
       'kubectl',
       [...ctxArgs, 'delete', kind, name, '-n', namespace, '--ignore-not-found=true'],
       { env: kubeEnv, reject: false }
     );
+    if (res.exitCode !== 0) {
+      failures.push(`delete ${kind}/${name}: ${(res.stderr || res.stdout || '').trim()}`);
+    } else {
+      removed.push(`${kind}/${name}`);
+    }
   }
 
+  // Remove the CoreDNS override key for this ingress host (only the
+  // exact key; other tenants' keys are preserved). Without an
+  // ingressHost we cannot know which key is ours, so say so.
+  if (ingressHost) {
+    try {
+      const host = assertDnsHostname(ingressHost, 'ingressHost');
+      const keyName = `vigil-${host.replace(/[^a-zA-Z0-9.-]/g, '-')}.override`;
+      const cmRes = await execa(
+        'kubectl',
+        [...ctxArgs, 'get', 'cm', 'coredns-custom', '-n', 'kube-system', '-o', 'json'],
+        { env: kubeEnv, reject: false }
+      );
+      if (cmRes.exitCode === 0 && cmRes.stdout.trim()) {
+        const parsed = JSON.parse(cmRes.stdout);
+        const data = { ...(parsed?.data || {}) };
+        if (keyName in data) {
+          delete data[keyName];
+          await safeKubectlApply(
+            yamlDump({
+              apiVersion: 'v1',
+              kind: 'ConfigMap',
+              metadata: { name: 'coredns-custom', namespace: 'kube-system' },
+              data
+            }),
+            { clusterName, provider, ctxArgs }
+          );
+          removed.push(`configmap/coredns-custom key ${keyName}`);
+          const restartRes = await execa(
+            'kubectl',
+            [...ctxArgs, 'rollout', 'restart', 'deployment/coredns', '-n', 'kube-system'],
+            { env: kubeEnv, reject: false }
+          );
+          if (restartRes.exitCode !== 0) {
+            failures.push(`coredns rollout restart: ${(restartRes.stderr || restartRes.stdout || '').trim()}`);
+          }
+        }
+      } else if (cmRes.exitCode !== 0 && !/notfound|not found/i.test(`${cmRes.stderr || ''} ${cmRes.stdout || ''}`)) {
+        failures.push(`read coredns-custom: ${(cmRes.stderr || cmRes.stdout || '').trim()}`);
+      }
+    } catch (err) {
+      failures.push(`coredns cleanup: ${err.message}`);
+    }
+  } else {
+    warnings.push('CoreDNS override key not removed (no ingressHost supplied to cleanup).');
+  }
+
+  // Remove local sync state (contains the SCIM token) and strip the
+  // token from the Axonwall state file. Previously cleanup only
+  // flipped enabled:false and left the token in both files (V27/V28).
+  try {
+    await fs.rm(getLocalSyncStatePath(namespace), { force: true });
+    removed.push('local sync state file');
+  } catch (err) {
+    failures.push(`remove local sync state: ${err.message}`);
+  }
   try {
     const axonDoc = await readJsonFileSafe(DEFAULT_AXONWALL_SCIM_CONFIG_PATH);
     if (axonDoc && (!axonDoc.namespace || axonDoc.namespace === namespace)) {
+      const { scimToken: _removedToken, ...rest } = axonDoc;
       await writePrivateJsonFile(DEFAULT_AXONWALL_SCIM_CONFIG_PATH, {
-        ...axonDoc,
+        ...rest,
         enabled: false,
         updatedAt: new Date().toISOString()
       });
+      removed.push('axonwall sync state token');
     }
-  } catch {
-    // ignore cleanup failure on host state file
+  } catch (err) {
+    failures.push(`axonwall sync state cleanup: ${err.message}`);
   }
 
-  if (onLog) onLog(`[vigil-sync] Cleaned up Dex & LDAP sync resources in namespace '${namespace}'.`);
+  // Honest residuals: Vigil's own DB still holds SSO settings, the
+  // break-glass user, and SCIM token validity. Those live behind the
+  // backend and are not revoked here; do not claim otherwise.
+  warnings.push(
+    'Vigil SSO settings, break-glass user, and SCIM token validity in the Vigil database were NOT revoked by cleanup; disable/revoke them in Vigil if decommissioning.'
+  );
+
+  const result = { ok: failures.length === 0, namespace, removed, failures, warnings };
+  if (onLog) {
+    onLog(
+      failures.length === 0
+        ? `[vigil-sync] Cleaned up Dex & LDAP sync resources in namespace '${namespace}'.`
+        : `[vigil-sync] Cleanup in namespace '${namespace}' INCOMPLETE: ${failures.join('; ')}`
+    );
+    for (const w of warnings) onLog(`[vigil-sync] warning: ${w}`);
+  }
+  if (failures.length > 0) {
+    const err = new Error(`Vigil LDAP cleanup incomplete in namespace '${namespace}': ${failures.join('; ')}`);
+    err.cleanupResult = result;
+    throw err;
+  }
+  return result;
 }

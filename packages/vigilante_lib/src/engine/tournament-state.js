@@ -10,13 +10,15 @@ import { getVigilanteConfigDir } from './config.js';
  * Read-only view of the persisted tournament state.
  *
  * The web portal (apps/web/src/lib/ctf-tournament-server.ts) is the only
- * writer: it persists exportState() to <configDir>/ctf-tournament.json on
+ * writer: it must persist exportState() via writeTournamentStateFile()
+ * below (atomic, 0600 — standings/state are not world-readable) to
+ * <configDir>/ctf-tournament.json on
  * a successful flag submission (and on RedAiRange bridge creation). The
  * TUI, MCP server, and CLI are readers — they rebuild a live
  * TournamentEngine from that file so participants see real standings
  * instead of hardcoded demo data.
  *
- * This loader never writes, never mutates the file, and never fabricates
+ * The loader below never writes, never mutates the file, and never fabricates
  * teams, solves, or scores: when no state has been persisted yet (or the
  * file is unreadable / not a tournament state), it returns null and the
  * caller says so honestly.
@@ -44,7 +46,10 @@ function seedChallenges(engine) {
         difficulty: chal.difficulty,
         port: chal.port,
         protocol: chal.protocol,
-        defaultFlag: chal.defaultFlag || null,
+        // Never seed from a template flag (R13): dynamic per-team flags
+        // are the expected value; addChallenge generates a random
+        // non-accepted default when none is supplied.
+        defaultFlag: null,
         isDynamicFlag: true,
         description: chal.description,
         hints: chal.hints || [],
@@ -111,7 +116,12 @@ export async function loadTournamentEngineFromDisk() {
   if (saved.endTime) engine.endTime = saved.endTime;
 
   for (const t of saved.teams) {
-    if (t && typeof t.id === 'string') engine.teams.set(t.id, t);
+    if (t && typeof t.id === 'string') {
+      // Legacy state files may carry team tokens: never restore them
+      // into a live engine (exportState strips them on the way out).
+      const { token, ...rest } = t;
+      engine.teams.set(t.id, rest);
+    }
   }
   if (Array.isArray(saved.solves)) engine.solves = saved.solves;
   if (Array.isArray(saved.announcements)) engine.announcements = saved.announcements;
@@ -128,11 +138,38 @@ export async function loadTournamentEngineFromDisk() {
     }
   }
   if (saved.adState && typeof saved.adState === 'object') {
-    engine.adState = saved.adState;
+    engine.adState = {
+      ...saved.adState,
+      services: Array.isArray(saved.adState.services)
+        ? saved.adState.services.map((s) => {
+            const { defaultFlag, flag, token, ...rest } = s || {};
+            return rest;
+          })
+        : []
+    };
   }
   if (saved.kothState && typeof saved.kothState === 'object') {
     engine.kothState = saved.kothState;
   }
 
   return engine;
+}
+
+/**
+ * Persist tournament state atomically with 0600 permissions (R29).
+ * exportState() already strips team tokens and challenge/service flags;
+ * the file itself must still not be world-readable. The web writer
+ * (apps/web/src/lib/ctf-tournament-server.ts) should call this instead
+ * of writing ctf-tournament.json directly. Tmp+rename so readers never
+ * see a partial file; chmod before rename so a pre-existing tmp file
+ * with looser permissions cannot carry into place.
+ */
+export async function writeTournamentStateFile(state) {
+  const file = getTournamentStateFile();
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const tmpFile = `${file}.tmp`;
+  await fs.writeFile(tmpFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+  await fs.chmod(tmpFile, 0o600);
+  await fs.rename(tmpFile, file);
+  return file;
 }

@@ -123,6 +123,7 @@ export function generateChainOfCustodyRecord(caseMetadata = {}) {
     seizureAuthority: caseMetadata.authority || 'Incident Response Policy Clause 4.2 / Warrant Authorization',
     seizureTimestamp: seizureTime,
     hardwareUUID,
+    hardwareUUIDSource: caseMetadata.hardwareUUID ? 'operator-supplied' : (caseMetadata.evidenceHash ? 'derived-from-evidence-hash (not a hardware identity)' : 'random (not a hardware identity)'),
     custodyChain: [
       {
         action: 'ACQUISITION_AND_HASHING',
@@ -206,7 +207,8 @@ if (!tsaKey) {
 } else {
   const expectedSignature = crypto.createHmac('sha256', tsaKey)
     .update(JSON.stringify(manifest.rfc3161Token.tstInfo)).digest('hex');
-  if (expectedSignature === manifest.rfc3161Token.signature) {
+  const _exp = Buffer.from(expectedSignature); const _act = Buffer.from(String(manifest.rfc3161Token.signature || ''));
+  if (_exp.length === _act.length && crypto.timingSafeEqual(_exp, _act)) {
     console.log('[+] HMAC time-stamp token signature verified.');
   } else {
     console.error('[-] HMAC time-stamp token SIGNATURE MISMATCH!');
@@ -263,13 +265,13 @@ export async function createEvidenceBundle(caseMetadata = {}, evidenceItems = []
     let fileBuffer;
     if (item.content) {
       fileBuffer = Buffer.isBuffer(item.content) ? item.content : Buffer.from(item.content, 'utf8');
-      await fs.writeFile(destPath, fileBuffer);
+      await fs.writeFile(destPath, fileBuffer, { mode: 0o600 });
     } else if (item.path && fsSync.existsSync(item.path)) {
       fileBuffer = await fs.readFile(item.path);
-      await fs.writeFile(destPath, fileBuffer);
+      await fs.writeFile(destPath, fileBuffer, { mode: 0o600 });
     } else {
       fileBuffer = Buffer.from(JSON.stringify(item.data || {}), 'utf8');
-      await fs.writeFile(destPath, fileBuffer);
+      await fs.writeFile(destPath, fileBuffer, { mode: 0o600 });
     }
 
     const sha256 = crypto.createHash('sha256').update(fileBuffer).digest('hex');
@@ -306,7 +308,7 @@ export async function createEvidenceBundle(caseMetadata = {}, evidenceItems = []
   };
 
   const manifestPath = path.join(bundleDir, 'evidence_manifest.json');
-  await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+  await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600, encoding: 'utf8' });
 
   // 6. Generate standalone offline verification scripts
   const { bashScript, nodeScript } = generateVerificationScripts('evidence_manifest.json');

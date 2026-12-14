@@ -32,12 +32,14 @@ export function parseStixBundle(bundleData) {
   }
 
   const objects = Array.isArray(bundle.objects) ? bundle.objects : [];
+  if (objects.length > 10000) throw new Error(`STIX bundle has ${objects.length} objects, over the 10000-object parse limit`);
   const objectsByType = {};
   const indicators = [];
   const relationships = [];
 
   for (const obj of objects) {
-    const type = obj.type || 'unknown';
+    const type = (obj && typeof obj === 'object' && obj.type) || 'unknown';
+    if (!obj || typeof obj !== 'object') continue;
     if (!objectsByType[type]) objectsByType[type] = [];
     objectsByType[type].push(obj);
 

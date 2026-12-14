@@ -56,6 +56,7 @@ Options:
   --cluster-name <name>     Cluster name override
   --provider <k3d|k3s>      Cluster provider override
   --dry-run                 Show planned SCIM changes without applying (sync only)
+  --force-mass-deactivation Allow sync that deactivates >50% / empties a tracked group (sync only; use deliberately)
   --remint                  Rotate Vigil SCIM directory-sync bearer token (bootstrap only)
   --json                    Emit machine-readable JSON output
 `);
@@ -116,8 +117,12 @@ export async function runVigilCli(args = [], flags = {}) {
         console.log(`  Dex OIDC Ready:    ${status.dexReady ? 'yes' : 'no'}`);
         console.log(`  Sync CronJob:      ${status.cronJobPresent ? 'installed' : 'not installed'}`);
         console.log(`  Last Sync At:      ${status.lastSyncAt || 'never'}`);
+        if (status.ldapError) console.log(`  LDAP Error:        ${status.ldapError}`);
+        if (status.clusterError) console.log(`  Cluster Error:     ${status.clusterError}`);
+        if (status.stateError) console.log(`  State Error:       ${status.stateError}`);
       }
-      return 0;
+      // V23/V31: status errors are not exit 0.
+      return status.ldapError || status.clusterError || status.stateError ? 1 : 0;
     }
 
     if (sub === 'sync') {
@@ -128,16 +133,19 @@ export async function runVigilCli(args = [], flags = {}) {
         clusterName,
         provider,
         dryRun,
+        forceMassDeactivation: readBoolOption(args, flags, 'force-mass-deactivation'),
         onLog: jsonOutput ? null : msg => console.log(msg)
       });
       if (jsonOutput) {
         console.log(JSON.stringify(res, null, 2));
       } else {
         console.log(
-          `Sync ${dryRun ? '(dry-run) ' : ''}complete: desired=${res.desiredUsers}, created=${res.created}, reactivated=${res.reactivated}, updated=${res.updated}, deactivated=${res.deactivated}, groupsSynced=${res.groupsSynced}`
+          `Sync ${dryRun ? '(dry-run) ' : ''}${res.ok ? 'complete' : 'PARTIAL'}: desired=${res.desiredUsers}, created=${res.created}, reactivated=${res.reactivated}, updated=${res.updated}, deactivated=${res.deactivated}, groupsSynced=${res.groupsSynced}, skipped=${res.skipped}`
         );
+        for (const w of res.warnings || []) console.log(`  warning: ${w}`);
       }
-      return 0;
+      // V23: partial sync exits nonzero.
+      return res.ok ? 0 : 1;
     }
 
     if (sub === 'bootstrap') {
@@ -153,13 +161,16 @@ export async function runVigilCli(args = [], flags = {}) {
         forceRemint: remint,
         onLog: jsonOutput ? null : msg => console.log(msg)
       });
+      const ok = res.ok !== false && !res.discoverWarning;
       if (jsonOutput) {
         const { scimToken: _redacted, ...safeRes } = res;
-        console.log(JSON.stringify({ ...safeRes, hasScimToken: Boolean(_redacted) }, null, 2));
-      } else {
+        console.log(JSON.stringify({ ...safeRes, ok, hasScimToken: Boolean(_redacted) }, null, 2));
+      } else if (ok) {
         console.log(`Vigil SSO/SCIM bootstrap complete for https://${ingressHost} (version=${res.version}).`);
+      } else {
+        console.error(`Vigil SSO/SCIM bootstrap PARTIAL for https://${ingressHost}: ${res.discoverWarning || 'see warnings'}`);
       }
-      return 0;
+      return ok ? 0 : 1;
     }
 
     console.error(`Unknown vigil subcommand: '${sub}'.`);

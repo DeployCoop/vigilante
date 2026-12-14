@@ -1,3 +1,15 @@
+# Sample starter challenges.
+#
+# PR #94 leftover: the flags below are NOT real flags. Each
+# {{KCTF_FLAG:<challenge-id>}} placeholder is replaced at install time
+# (modules/kctf/index.js step 6) with a fresh cryptographically random
+# flag generated per challenge — the same flag for every occurrence of
+# the same challenge id, so the Challenge CRD and its Deployment agree.
+# The file must never be applied as-is: kubectl apply would create
+# challenges whose flags are the literal placeholder strings. Do not
+# commit a real flag value here; the old static values were known to
+# anyone who could read this repo. Flags live only in container env
+# (CTF_FLAG/FLAG); service banners/responses must never echo them.
 # ==============================================================================
 # Category 1: Web Exploitation Dedicated Pod
 # ==============================================================================
@@ -25,7 +37,7 @@ spec:
             image: nginx:alpine
             env:
               - name: CTF_FLAG
-                value: "VIGILANTE{kctf_w3b_1nj3ct10n_succ3ss}"
+                value: "{{KCTF_FLAG:web-flag-leak}}"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -55,7 +67,7 @@ spec:
             - containerPort: 80
           env:
             - name: CTF_FLAG
-              value: "VIGILANTE{kctf_w3b_1nj3ct10n_succ3ss}"
+              value: "{{KCTF_FLAG:web-flag-leak}}"
 ---
 apiVersion: v1
 kind: Service
@@ -122,8 +134,11 @@ spec:
           args:
             - |
               while true; do
-                echo -e "=== kCTF nsjail Protected Sandbox ===\nTarget: echo service\nFlag is hidden in memory\nInput payload: " | nc -lp 31337 -e sh -c 'echo "FLAG: VIGILANTE{kctf_nsj41l_pwn_fl4g_c4ptur3d}"';
+                echo -e "=== kCTF nsjail Protected Sandbox ===\nTarget: echo service\nFlag is hidden in memory\nInput payload: " | nc -lp 31337 -e sh -c 'echo "Connected. The flag is revealed only after solving the challenge."';
               done
+          env:
+            - name: CTF_FLAG
+              value: "{{KCTF_FLAG:pwn-nsjail-echo}}"
           ports:
             - containerPort: 31337
 ---
@@ -192,8 +207,11 @@ spec:
           args:
             - |
               while true; do
-                echo -e "=== Vigilante Crypto Oracle Service ===\nN: 0xd4729fe204... e: 65537\nSend c (hex): " | nc -lp 20001 -e sh -c 'echo "LSB: 1 | FLAG: VIGILANTE{lsb_0r4cl3_b1n4ry_s34rch}"';
+                echo -e "=== Vigilante Crypto Oracle Service ===\nN: 0xd4729fe204... e: 65537\nSend c (hex): " | nc -lp 20001 -e sh -c 'echo "LSB: 1"';
               done
+          env:
+            - name: CTF_FLAG
+              value: "{{KCTF_FLAG:crypto-oracle-rsa}}"
           ports:
             - containerPort: 20001
 ---
@@ -262,7 +280,7 @@ spec:
             - containerPort: 80
           env:
             - name: FLAG
-              value: "VIGILANTE{s3r14l_k3y_v3r1f13d_0x99}"
+              value: "{{KCTF_FLAG:rev-crackme-license}}"
 ---
 apiVersion: v1
 kind: Service
@@ -329,7 +347,7 @@ spec:
             - containerPort: 80
           env:
             - name: FLAG
-              value: "VIGILANTE{pcap_dns_tunn3l_3xf1l}"
+              value: "{{KCTF_FLAG:forensics-pcap-extract}}"
 ---
 apiVersion: v1
 kind: Service
@@ -396,8 +414,11 @@ spec:
           args:
             - |
               while true; do
-                echo -e "=== Python Restricted Sandbox (Builtins Stripped) ===\nEscape to read /flag.txt\n>>> " | nc -lp 13337 -e sh -c 'echo "FLAG: VIGILANTE{pyth0n_subcl4ss3s_3sc4p3}"';
+                echo -e "=== Python Restricted Sandbox (Builtins Stripped) ===\nEscape to read /flag.txt\n>>> " | nc -lp 13337 -e sh -c 'echo "Connected. The flag is revealed only after solving the challenge."';
               done
+          env:
+            - name: CTF_FLAG
+              value: "{{KCTF_FLAG:misc-pyjail-escape}}"
           ports:
             - containerPort: 13337
 ---
@@ -466,8 +487,11 @@ spec:
           args:
             - |
               while true; do
-                echo -e "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"service\":\"Vault-AD\",\"status\":\"SLA_HEALTHY\",\"flag\":\"VIGILANTE{ad_tick_vault_flag_01}\"}" | nc -lp 9200;
+                echo -e "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"service\":\"Vault-AD\",\"status\":\"SLA_HEALTHY\"}" | nc -lp 9200;
               done
+          env:
+            - name: CTF_FLAG
+              value: "{{KCTF_FLAG:ad-service-vault}}"
           ports:
             - containerPort: 9200
 ---

@@ -4,6 +4,7 @@ import { execa } from 'execa';
 import { getVigilanteEvidenceDir, ensureVigilanteConfig, shQuote, sanitizePathComponent } from './config.js';
 import { saveEvidenceFile, listHostEvidence } from './evidence.js';
 import { logger } from '../utils/logger.js';
+import { getClusterContextArgs, getKubeExecutionEnv, KUBECTL_TIMEOUT_MS } from './k8s.js';
 
 /** Escape a value for embedding in the GMP XML payload. */
 export function escapeXml(value) {
@@ -81,8 +82,10 @@ export function getCvssSeverity(score) {
  */
 export async function getOpenVasCredentials({
   namespace = null,
-  clusterName = 'vigilante-dev'
+  clusterName = 'vigilante-dev',
+  provider = null
 } = {}) {
+  const ctxArgs = await getClusterContextArgs(clusterName, provider);
   const candidateNamespaces = namespace ? [namespace] : ['openvas', 'default'];
 
   for (const ns of candidateNamespaces) {
@@ -90,10 +93,10 @@ export async function getOpenVasCredentials({
       const { stdout: b64Data } = await execa('kubectl', [
         'get', 'secret', 'openvas-admin',
         '-n', ns,
-        '--context', `k3d-${clusterName}`,
+        ...ctxArgs,
         '--request-timeout=3s',
         '-o', 'jsonpath={.data.username}|{.data.password}'
-      ]);
+      ], { env: getKubeExecutionEnv(), timeout: KUBECTL_TIMEOUT_MS });
 
       if (b64Data && b64Data.includes('|')) {
         const [b64User, b64Pass] = b64Data.split('|');
@@ -112,12 +115,35 @@ export async function getOpenVasCredentials({
 }
 
 /**
+ * Redacted view of OpenVAS credentials for API/MCP surfaces (R07): the
+ * password must never leave the engine. Internal scan code uses
+ * getOpenVasCredentials directly; anything serialized to a client gets
+ * only whether a password is set.
+ */
+export function redactOpenVasCredentials(creds) {
+  if (!creds) return null;
+  return {
+    username: creds.username || null,
+    namespace: creds.namespace || null,
+    passwordSet: Boolean(creds.password),
+    password: null
+  };
+}
+
+/**
  * Check health of OpenVAS cluster deployment with auto-namespace discovery
  */
 export async function checkOpenVasStatus({
   namespace = null,
-  clusterName = 'vigilante-dev'
+  clusterName = 'vigilante-dev',
+  provider = null
 } = {}) {
+  let ctxArgs;
+  try {
+    ctxArgs = await getClusterContextArgs(clusterName, provider);
+  } catch (err) {
+    return { installed: false, ready: false, reachable: false, status: 'Unknown', error: err.message, pods: [], namespace: namespace || null };
+  }
   const candidateNamespaces = namespace ? [namespace] : ['openvas', 'default'];
 
   for (const ns of candidateNamespaces) {
@@ -126,10 +152,10 @@ export async function checkOpenVasStatus({
         'get', 'pods',
         '-n', ns,
         '-l', 'app.kubernetes.io/name=openvas',
-        '--context', `k3d-${clusterName}`,
+        ...ctxArgs,
         '--request-timeout=3s',
         '-o', 'json'
-      ]);
+      ], { env: getKubeExecutionEnv(), timeout: KUBECTL_TIMEOUT_MS });
       const parsed = JSON.parse(stdout);
       const items = parsed.items || [];
 
@@ -316,6 +342,7 @@ export async function runHostVulnerabilityScan({
   networkTarget = 'local_network',
   namespace = null,
   clusterName = 'vigilante-dev',
+  provider = null,
   onProgress = null,
   onLog = null
 } = {}) {
@@ -332,16 +359,20 @@ export async function runHostVulnerabilityScan({
 
   // Step 2: Querying cluster status & NVTs (35%)
   if (onProgress) onProgress({ phase: 'LOADING_NVTS', percent: 35, message: `Loading Greenbone Community Feed NVTs (${profileObj.nvtCount} tests)...` });
-  const status = await checkOpenVasStatus({ namespace, clusterName });
+  const status = await checkOpenVasStatus({ namespace, clusterName, provider });
   const effectiveNamespace = status.namespace || namespace || 'default';
 
   let gmpTaskCreated = null;
   if (status.ready) {
     if (onLog) onLog(`[openvas] Cluster pods ready in namespace '${effectiveNamespace}'. Connecting to gvmd via GMP.`);
     try {
-      const creds = await getOpenVasCredentials({ namespace: effectiveNamespace, clusterName });
-      const username = creds?.username || 'admin';
-      const password = creds?.password || 'admin';
+      const creds = await getOpenVasCredentials({ namespace: effectiveNamespace, clusterName, provider });
+      if (!creds?.username || !creds?.password) {
+        throw new Error('OpenVAS admin credentials Secret not found; refusing to try a default password');
+      }
+      const username = creds.username;
+      const password = creds.password;
+      const ctxArgs = await getClusterContextArgs(clusterName, provider);
 
       // Map profile to known Greenbone config UUID
       const configMap = {
@@ -356,7 +387,7 @@ export async function runHostVulnerabilityScan({
       const targetXml = `<create_target><name>Target_${hostIp.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now()}</name><hosts>${escapeXml(hostIp)}</hosts><port_list id="33d0cd82-57c6-11e1-8ed1-406186ea4fc5"/></create_target>`;
       const { stdout: targetRes } = await execa('kubectl', [
         'exec', '-n', effectiveNamespace, 'deployment/openvas', '-c', 'gvm-tools',
-        '--context', `k3d-${clusterName}`,
+        ...ctxArgs,
         '--', 'su', '-', 'nobody', '-s', '/bin/sh', '-c',
         gvmCliCommand(username, password, targetXml)
       ]);
@@ -368,7 +399,7 @@ export async function runHostVulnerabilityScan({
         const taskXml = `<create_task><name>Scan_${hostIp.replace(/[^a-zA-Z0-9]/g, '_')}</name><config id="${configId}"/><target id="${targetId}"/><scanner id="08b69003-5fc2-4037-a479-93b440211c73"/></create_task>`;
         const { stdout: taskRes } = await execa('kubectl', [
           'exec', '-n', effectiveNamespace, 'deployment/openvas', '-c', 'gvm-tools',
-          '--context', `k3d-${clusterName}`,
+          ...ctxArgs,
           '--', 'su', '-', 'nobody', '-s', '/bin/sh', '-c',
           gvmCliCommand(username, password, taskXml)
         ]);

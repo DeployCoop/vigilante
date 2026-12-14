@@ -10,13 +10,13 @@ import {
 } from 'lucide-react';
 
 interface ChartItem {
+  // Opaque handle from GET; the API no longer discloses filesystem
+  // paths, and save sends this id instead of a path (V40).
+  id: string;
   moduleId: string;
   chartName: string;
-  defaultPath: string;
-  userOverridePath: string;
-  xdgPath: string;
-  targetPath: string;
   hasOverride: boolean;
+  redacted?: boolean;
   content: string;
 }
 
@@ -69,10 +69,9 @@ export default function ValuesPage() {
     if (!selectedChart) return;
     setSaving(true);
     try {
-      // Save to the existing override, or to the canonical XDG override
-      // location for a first-time edit — never to the shipped default,
-      // which the old targetPath fallback silently overwrote.
-      const filePath = selectedChart.userOverridePath || selectedChart.xdgPath;
+      // Save by opaque chart id; the server resolves it to the override
+      // location (never the shipped default).
+      const filePath = selectedChart.id;
       const res = await fetch('/api/values', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -84,9 +83,11 @@ export default function ValuesPage() {
       });
       const data = await res.json();
       if (data.success) {
-        setStatusMessage(`✔ Saved override to ${filePath}`);
+        setStatusMessage(`✔ Saved override for ${selectedChart.moduleId} / ${selectedChart.chartName}`);
         fetchValues();
         setTimeout(() => setStatusMessage(null), 3000);
+      } else {
+        setStatusMessage(`Error saving: ${data.error || 'save failed'}`);
       }
     } catch (err: unknown) {
       setStatusMessage(`Error saving: ${errorMessage(err)}`);
@@ -107,6 +108,8 @@ export default function ValuesPage() {
         setStatusMessage(`✔ Exported ${data.exported?.length || 0} starter values files!`);
         fetchValues();
         setTimeout(() => setStatusMessage(null), 4000);
+      } else {
+        setStatusMessage(`Error: ${data.error || 'export failed'}`);
       }
     } catch (err: unknown) {
       setStatusMessage(`Error: ${errorMessage(err)}`);
@@ -195,7 +198,7 @@ export default function ValuesPage() {
                       {c.hasOverride ? 'OVERRIDE' : 'DEFAULT'}
                     </span>
                   </div>
-                  <div className="text-[10px] text-slate-500 truncate">{c.targetPath}</div>
+                  <div className="text-[10px] text-slate-500 truncate">{c.id}{c.redacted ? ' · secrets redacted' : ''}</div>
                 </div>
               ))}
             </div>
@@ -212,7 +215,7 @@ export default function ValuesPage() {
                     {selectedChart.moduleId} / {selectedChart.chartName}.yaml
                   </h3>
                   <p className="text-[11px] text-slate-500 pt-0.5">
-                    Target Override: <code>{selectedChart.userOverridePath || selectedChart.xdgPath}</code>
+                    Target Override: <code>{selectedChart.id}</code>{selectedChart.redacted ? ' — secret values are redacted in this view; replace [REDACTED] placeholders before saving' : ''}
                   </p>
                 </div>
 

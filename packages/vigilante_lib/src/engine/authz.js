@@ -21,6 +21,10 @@ export const PERMISSIONS = [
   'simulations:run',
   'ctf:read',
   'ctf:manage',
+  // ARTEX launches autonomous pentests: dedicated permissions, granted only
+  // via owner/admin role expansion below. Never add to operator/webhook/viewer.
+  'artex:run',
+  'artex:auto',
   'users:manage_permissions'
 ];
 
@@ -69,6 +73,8 @@ export const PERMISSION_SUBJECT = {
   'simulations:run': 'Simulation',
   'ctf:read': 'Ctf',
   'ctf:manage': 'Ctf',
+  'artex:run': 'Artex',
+  'artex:auto': 'Artex',
   'users:manage_permissions': 'User'
 };
 

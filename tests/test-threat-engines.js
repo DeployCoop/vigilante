@@ -68,13 +68,17 @@ async function runTests() {
   }
   console.log('✔ Test 4 passed: resolveChartValuesArgs successfully templated module values.');
 
-  // Test 5: Status offline handling
+  // Test 5: Status offline handling. A nonexistent/unreachable cluster
+  // means install state is UNKNOWN — status() must not fabricate
+  // 'Not Installed' for a cluster it could not reach. ('Not Installed'
+  // is only for a reachable cluster with no pods.)
   for (const { mod } of modules) {
     const st = await mod.status({ clusterName: 'nonexistent-cluster' });
     assert.strictEqual(st.installed, false);
-    assert.strictEqual(st.status, 'Not Installed');
+    assert.strictEqual(st.reachable, false);
+    assert.strictEqual(st.status, 'Unknown (cluster unreachable or context unresolved)');
   }
-  console.log('✔ Test 5 passed: status() reports Not Installed when cluster is offline.');
+  console.log('✔ Test 5 passed: status() reports Unknown when cluster is offline.');
 
   console.log('🎉 ALL 5 THREAT MODULE TESTS PASSED SUCCESSFULLY!\n');
 }

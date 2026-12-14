@@ -18,7 +18,7 @@ import { logger } from '../utils/logger.js';
 export async function saveEvidenceFile(networkCidr, hostIp, fileName, content) {
   await ensureVigilanteConfig();
   const hostDir = getHostEvidenceDir(networkCidr, hostIp);
-  await fs.mkdir(hostDir, { recursive: true });
+  await fs.mkdir(hostDir, { recursive: true, mode: 0o700 });
 
   const safeFileName = path.basename(fileName);
   const filePath = path.join(hostDir, safeFileName);
@@ -27,7 +27,8 @@ export async function saveEvidenceFile(networkCidr, hostIp, fileName, content) {
     ? content
     : JSON.stringify(content, null, 2);
 
-  await fs.writeFile(filePath, dataStr, 'utf8');
+  await fs.writeFile(filePath, dataStr, { mode: 0o600, encoding: 'utf8' });
+  await fs.chmod(filePath, 0o600).catch(() => {});
   logger.info('EVIDENCE:SAVE', `Saved evidence artifact: ${filePath} (${dataStr.length} bytes)`);
 
   // Automatically sign if GPG is configured
@@ -394,7 +395,13 @@ export async function readEvidenceContent(target) {
     throw new Error('readEvidenceContent requires a file path');
   }
   const contained = resolvePathInside(getVigilanteEvidenceDir(), targetPath);
-  return await fs.readFile(contained, 'utf8');
+  // R41: lexical containment does not stop a symlink inside the vault
+  // pointing out — verify the real path too.
+  const [realBase, realTarget] = await Promise.all([fs.realpath(getVigilanteEvidenceDir()), fs.realpath(contained)]);
+  if (realTarget !== realBase && !realTarget.startsWith(realBase + path.sep)) {
+    throw new Error('Evidence path escapes the evidence vault (symlink)');
+  }
+  return await fs.readFile(realTarget, 'utf8');
 }
 
 /**
@@ -408,7 +415,11 @@ export async function readEvidenceFile(networkCidr, hostIp, fileName) {
   // Mirror saveEvidenceFile: only a bare filename inside the host evidence
   // directory may be read — never a caller-supplied relative/absolute path.
   const targetPath = resolvePathInside(getHostEvidenceDir(networkCidr, hostIp), path.basename(fileName));
-  return await fs.readFile(targetPath, 'utf8');
+  const [realBase, realTarget] = await Promise.all([fs.realpath(getVigilanteEvidenceDir()), fs.realpath(targetPath)]);
+  if (!realTarget.startsWith(realBase + path.sep)) {
+    throw new Error('Evidence path escapes the evidence vault (symlink)');
+  }
+  return await fs.readFile(realTarget, 'utf8');
 }
 
 /**

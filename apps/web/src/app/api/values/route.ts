@@ -3,35 +3,85 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { listChartValues, exportStarterValues } from 'vigilante_lib/engine/helm.js';
-import { getVigilanteConfigFile, getVigilanteValuesDir, ensureVigilanteConfig } from 'vigilante_lib/engine/config.js';
+import { ensureVigilanteConfig } from 'vigilante_lib/engine/config.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
-// R30: chart values files hold real secrets (bloodhound Neo4j password,
-// openvas admin password, vigil-soc postgresPassword, operator XDG
-// overrides), and GET requires only cluster:read, which viewer holds.
-// Secret-looking keys are redacted line-by-line before serving.
-// Limitation: only the value on the key's own line is redacted — a
-// block-scalar secret (key: | with the value on following lines) is
-// not; none of the shipped values files uses one.
+// R30/V40: chart values files hold real secrets and GET requires only
+// cluster:read, which viewer holds. Secret-looking values are redacted
+// before serving, including the bypasses the old line regex missed:
+// credential/dsn/jwt/cookie/session/signingKey/encryptionKey/salt/hash/
+// auth keys, bare `key:` entries, URL userinfo passwords, env-list
+// `value:` lines under a secret `name:`, and block scalars (value on
+// following indented lines). This is still a heuristic over YAML text —
+// it errs toward redacting.
 export const VALUES_REDACTION_MARKER = '[REDACTED]';
+export const VALUES_MAX_CONTENT_BYTES = 512 * 1024;
 
-const SECRET_KEY_PATTERN = /(password|passwd|pwd|secret|token|api[-_]?key|private[-_]?key|access[-_]?key|client[-_]?secret)/i;
+const SECRET_KEY_PATTERN =
+  /(password|passwd|pwd|secret|token|api[-_]?key|private[-_]?key|public[-_]?key|access[-_]?key|signing[-_]?key|encryption[-_]?key|client[-_]?secret|credential|dsn|connection[-_]?string|jwt|cookie|session|salt|hash|auth|bearer|certificate|keystore|truststore)/i;
+
+function redactUrlUserinfo(line: string): { line: string; redacted: boolean } {
+  let redacted = false;
+  const out = line.replace(
+    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s/:@'"]+):[^\s/@'"]+@/g,
+    (_m, prefix: string) => {
+      redacted = true;
+      return `${prefix}:${VALUES_REDACTION_MARKER}@`;
+    }
+  );
+  return { line: out, redacted };
+}
 
 export function redactValuesContent(content: string): { content: string; redacted: boolean } {
   let redacted = false;
-  const lines = content.split('\n').map((line) => {
-    const match = line.match(/^(\s*[^:#]+:\s*)(.*)$/);
-    if (!match) return line;
-    const [, keyPart, value] = match;
-    if (!SECRET_KEY_PATTERN.test(keyPart)) return line;
+  const lines = content.split('\n');
+  const out: string[] = [];
+  let blockScalarIndent: number | null = null;
+  let pendingEnvSecret = false;
+  for (const rawLine of lines) {
+    const indent = rawLine.length - rawLine.trimStart().length;
+    // Continuation of a secret block scalar: redact until dedent.
+    if (blockScalarIndent !== null) {
+      if (rawLine.trim() === '' || indent > blockScalarIndent) {
+        if (rawLine.trim() !== '') redacted = true;
+        out.push(rawLine.trim() === '' ? rawLine : `${' '.repeat(indent)}${VALUES_REDACTION_MARKER}`);
+        continue;
+      }
+      blockScalarIndent = null;
+    }
+    const match = rawLine.match(/^(\s*-?\s*)([^:#]+):(\s*)(.*)$/);
+    if (!match) {
+      const u = redactUrlUserinfo(rawLine);
+      if (u.redacted) redacted = true;
+      out.push(u.line);
+      continue;
+    }
+    const [, prefix, rawKey, , value] = match;
+    const key = rawKey.trim().replace(/^["']|["']$/g, '');
+    // Env list: `- name: SOME_SECRET` then `value: ...` on a later line.
+    if (key === 'name' && SECRET_KEY_PATTERN.test(value)) pendingEnvSecret = true;
+    const isSecretKey =
+      SECRET_KEY_PATTERN.test(key) || key === 'key' || (key === 'value' && pendingEnvSecret);
+    if (key === 'value') pendingEnvSecret = false;
+    if (!isSecretKey) {
+      const u = redactUrlUserinfo(rawLine);
+      if (u.redacted) redacted = true;
+      out.push(u.line);
+      continue;
+    }
     redacted = true;
+    if (/^[|>][+-]?\d*\s*(#.*)?$/.test(value.trim())) {
+      blockScalarIndent = indent;
+      out.push(`${prefix}${rawKey}: ${VALUES_REDACTION_MARKER}`);
+      continue;
+    }
     const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : '';
-    return `${keyPart}${quote}${VALUES_REDACTION_MARKER}${quote}`;
-  });
-  return { content: lines.join('\n'), redacted };
+    out.push(`${prefix}${rawKey}: ${quote}${VALUES_REDACTION_MARKER}${quote}`);
+  }
+  return { content: out.join('\n'), redacted };
 }
 
 export async function GET(request: Request) {
@@ -46,8 +96,6 @@ export async function GET(request: Request) {
     await ensureVigilanteConfig();
 
     const charts = await listChartValues();
-    const configFile = getVigilanteConfigFile();
-    const xdgValuesDir = getVigilanteValuesDir();
 
     // Map chart items with their content/status. Secret-looking values
     // are redacted (see redactValuesContent): viewers get the shape of
@@ -59,7 +107,6 @@ export async function GET(request: Request) {
       charts.map(async (c) => {
         let content = '';
         let hasOverride = false;
-        const targetPath = c.userOverridePath || c.defaultPath;
 
         if (c.userOverridePath && fsSync.existsSync(c.userOverridePath)) {
           hasOverride = true;
@@ -70,13 +117,12 @@ export async function GET(request: Request) {
 
         const redactedContent = redactValuesContent(content);
 
+        // V40: no absolute filesystem paths to cluster:read holders.
+        // `id` is the opaque handle POST save accepts instead of a path.
         return {
+          id: `${c.moduleId}/${c.chartName}`,
           moduleId: c.moduleId,
           chartName: c.chartName,
-          defaultPath: c.defaultPath,
-          userOverridePath: c.userOverridePath,
-          xdgPath: c.xdgPath,
-          targetPath,
           hasOverride,
           content: redactedContent.content,
           redacted: redactedContent.redacted
@@ -86,8 +132,6 @@ export async function GET(request: Request) {
 
     return NextResponse.json({
       success: true,
-      configFile,
-      xdgValuesDir,
       charts: chartItems
     });
   } catch (err: unknown) {
@@ -107,6 +151,10 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
+    const declared = Number(request.headers.get('content-length') || 0);
+    if (declared > VALUES_MAX_CONTENT_BYTES + 65536) {
+      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
+    }
     const body = await request.json();
 
     const { action = 'save', filePath, content, exportType = 'local' } = body;
@@ -119,8 +167,14 @@ export async function POST(request: Request) {
     }
 
     if (action === 'save') {
-      if (!filePath || typeof content !== 'string') {
+      if (!filePath || typeof filePath !== 'string' || typeof content !== 'string') {
         return NextResponse.json({ success: false, error: 'filePath and content are required' }, { status: 400 });
+      }
+      if (Buffer.byteLength(content, 'utf8') > VALUES_MAX_CONTENT_BYTES) {
+        return NextResponse.json({ success: false, error: 'Content too large' }, { status: 413 });
+      }
+      if (content.includes('\0')) {
+        return NextResponse.json({ success: false, error: 'Content is not valid YAML text' }, { status: 400 });
       }
 
       // The values page round-trips GET content into this save, and GET
@@ -149,15 +203,47 @@ export async function POST(request: Request) {
         if (c.userOverridePath) allowed.add(path.resolve(c.userOverridePath));
         if (c.xdgPath) allowed.add(path.resolve(c.xdgPath));
       }
-      const resolved = path.resolve(filePath);
+      // `filePath` may be the opaque chart id GET returns (preferred —
+      // GET no longer discloses paths) or a legacy absolute path.
+      let resolved = path.resolve(filePath);
       if (!allowed.has(resolved)) {
-        return NextResponse.json({ success: false, error: 'filePath is not a chart values file' }, { status: 403 });
+        const byId = charts.find((c) => `${c.moduleId}/${c.chartName}` === filePath || c.moduleId === filePath || c.chartName === filePath);
+        const target = byId?.xdgPath || byId?.userOverridePath || byId?.defaultPath;
+        if (!target) {
+          return NextResponse.json({ success: false, error: 'filePath is not a chart values file' }, { status: 403 });
+        }
+        resolved = path.resolve(target);
+      }
+      // V40 realpath containment: a symlinked values file (or symlinked
+      // parent dir) must not redirect the write outside the allowed set.
+      const realAllowed = new Set<string>();
+      for (const a of allowed) {
+        try {
+          realAllowed.add(fsSync.realpathSync(a));
+        } catch {
+          try {
+            realAllowed.add(path.join(fsSync.realpathSync(path.dirname(a)), path.basename(a)));
+          } catch {
+            realAllowed.add(a);
+          }
+        }
+      }
+      let realTarget: string;
+      try {
+        realTarget = fsSync.realpathSync(resolved);
+      } catch {
+        await fs.mkdir(path.dirname(resolved), { recursive: true });
+        realTarget = path.join(fsSync.realpathSync(path.dirname(resolved)), path.basename(resolved));
+      }
+      if (!realAllowed.has(realTarget)) {
+        return NextResponse.json({ success: false, error: 'filePath resolves outside the chart values set' }, { status: 403 });
       }
 
-      await fs.mkdir(path.dirname(resolved), { recursive: true });
-      await fs.writeFile(resolved, content, 'utf8');
+      await fs.mkdir(path.dirname(realTarget), { recursive: true });
+      await fs.writeFile(realTarget, content, { encoding: 'utf8', mode: 0o600 });
+      await fs.chmod(realTarget, 0o600).catch(() => {});
 
-      return NextResponse.json({ success: true, saved: filePath });
+      return NextResponse.json({ success: true, saved: true });
     }
 
     return NextResponse.json({ success: false, error: 'Unknown action' }, { status: 400 });

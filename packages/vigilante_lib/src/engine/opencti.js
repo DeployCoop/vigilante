@@ -137,6 +137,9 @@ export function resolveOpenCtiConfig(options = {}) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Invalid OpenCTI URL '${url}': only http(s) URLs are supported`);
   }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Invalid OpenCTI URL: embedded credentials, query, and fragment are not allowed');
+  }
   if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
     throw new Error(
       `Refusing plaintext http:// OpenCTI URL for non-localhost host '${parsed.hostname}': ` +
@@ -150,7 +153,7 @@ export function resolveOpenCtiConfig(options = {}) {
     url,
     graphqlUrl: `${url}/graphql`,
     token,
-    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_OPENCTI_TIMEOUT_MS,
+    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 120000) : DEFAULT_OPENCTI_TIMEOUT_MS,
     configured: Boolean(token)
   };
 }
@@ -161,6 +164,25 @@ export function resolveOpenCtiConfig(options = {}) {
  * `errors` array all throw — a lookup never reports "not found" because
  * the request itself failed.
  */
+export const OPENCTI_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+async function readOpenCtiBodyCapped(response) {
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > OPENCTI_MAX_RESPONSE_BYTES) throw new Error('OpenCTI response exceeded size cap');
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = []; let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value.length;
+    if (received > OPENCTI_MAX_RESPONSE_BYTES) { await reader.cancel().catch(() => {}); throw new Error('OpenCTI response exceeded size cap'); }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 export async function openCtiGraphQL({ url, token, query, variables = {}, timeoutMs = DEFAULT_OPENCTI_TIMEOUT_MS, signal = null } = {}) {
   const cfg = resolveOpenCtiConfig({ url, token, timeoutMs });
   if (!cfg.token) {
@@ -172,6 +194,7 @@ export async function openCtiGraphQL({ url, token, query, variables = {}, timeou
 
   const response = await fetch(cfg.graphqlUrl, {
     method: 'POST',
+    redirect: 'error', // never bounce the Bearer token to another origin
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${cfg.token}`
@@ -180,12 +203,13 @@ export async function openCtiGraphQL({ url, token, query, variables = {}, timeou
     body: JSON.stringify({ query, variables })
   });
 
+  // R34: capped body read — response.json()/text() buffer unbounded.
+  const bodyText = await readOpenCtiBodyCapped(response);
   if (!response.ok) {
-    const errBody = await response.text().catch(() => '');
-    throw new Error(`OpenCTI API error (${response.status}): ${errBody || response.statusText}`);
+    throw new Error(`OpenCTI API error (${response.status}): ${bodyText.slice(0, 500) || response.statusText}`);
   }
-
-  const data = await response.json().catch(() => null);
+  let data = null;
+  try { data = JSON.parse(bodyText); } catch { data = null; }
   if (!data || typeof data !== 'object') {
     throw new Error('OpenCTI API error: unparseable response body');
   }
@@ -453,7 +477,8 @@ export async function syncOpenCtiIndicators(options = {}) {
     count: merged.length,
     indicators: merged
   };
-  await fs.writeFile(getOpenCtiCachePath(), JSON.stringify(cache, null, 2), 'utf8');
+  await fs.writeFile(getOpenCtiCachePath(), JSON.stringify(cache, null, 2), { mode: 0o600, encoding: 'utf8' });
+  await fs.chmod(getOpenCtiCachePath(), 0o600).catch(() => {});
   logger.info('OPENCTI', `Synced ${count} indicator(s) from ${cfg.url} (cache now holds ${merged.length}, pruned ${pruned})`);
   return { ok: true, synced: count, count: merged.length, pruned, fullRefresh, hasMore, file: getOpenCtiCachePath(), syncedAt: cache.syncedAt, url: cfg.url };
 }
@@ -558,6 +583,9 @@ export function buildStixPattern(value, type) {
   const v = String(value || '').trim();
   const t = String(type || '').toLowerCase();
   if (!v) throw new Error('buildStixPattern requires a value');
+  // R32: a quote/backslash/control in the value would break out of the
+  // single-quoted STIX literal (URL values allowed ' before).
+  if (/['\\\u0000-\u001f\u007f]/.test(v)) throw new Error(`Invalid ${t} value: quote, backslash, or control character`);
   if (t === 'ipv4') {
     // Four dot-separated octets, each 0-255 (three digits alone is not
     // enough: 999.999.999.999 matches a naive \d{1,3} pattern).
@@ -567,7 +595,7 @@ export function buildStixPattern(value, type) {
     return `[ipv4-addr:value = '${v}']`;
   }
   if (t === 'ipv6') {
-    if (!/^[0-9a-fA-F:]+:+[0-9a-fA-F:]+$/.test(v)) throw new Error(`Invalid IPv6 value '${v}'`);
+    if (!/^[0-9a-fA-F:]+:+[0-9a-fA-F:]+$/.test(v) || v.split(':').some(g => g.length > 4)) throw new Error(`Invalid IPv6 value '${v}'`);
     return `[ipv6-addr:value = '${v}']`;
   }
   if (t === 'domain') {
@@ -575,7 +603,9 @@ export function buildStixPattern(value, type) {
     return `[domain-name:value = '${v}']`;
   }
   if (t === 'url') {
-    if (!/^https?:\/\/\S+$/i.test(v)) throw new Error(`Invalid URL value '${v}'`);
+    let parsedUrl = null;
+    try { parsedUrl = new URL(v); } catch { parsedUrl = null; }
+    if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') || parsedUrl.username || parsedUrl.password) throw new Error(`Invalid URL value '${v}'`);
     return `[url:value = '${v}']`;
   }
   if (t === 'sha256' || t === 'sha1' || t === 'md5') {
@@ -648,6 +678,7 @@ export async function createOpenCtiObservable({ value, type, score = null, descr
   // Validated before it is interpolated into the mutation (R64): a NaN,
   // Infinity, or out-of-range score used to produce invalid GraphQL.
   const finalScore = validateOpenCtiScore(score, 50);
+  buildStixPattern(raw, t); // R32/R64: value shape validated, not just score
   const arg = observableAddArg(t);
   const typeLabel = { ipv4: 'IPv4-Addr', ipv6: 'IPv6-Addr', domain: 'Domain-Name', url: 'Url', sha256: 'StixFile', sha1: 'StixFile', md5: 'StixFile' }[t];
   let typedInput;

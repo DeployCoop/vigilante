@@ -76,6 +76,19 @@ export function generateTeamDynamicFlag({
 }
 
 /**
+ * Generate a fresh random flag for a challenge added without an explicit
+ * one. The old fallback was derivable from the challenge id alone, so a
+ * non-dynamic challenge with no explicit flag was solvable by anyone who
+ * knew the id. A generated flag is still shared/static on the
+ * non-dynamic path — prefer dynamic per-team flags — but it is not
+ * guessable, and exportState() strips it before persistence.
+ */
+export function generateChallengeFlag(challengeId) {
+  const cleanId = String(challengeId || 'challenge').replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
+  return `VIGILANTE{${cleanId}_${crypto.randomBytes(16).toString('hex')}}`;
+}
+
+/**
  * Constant-time flag comparison. A plain `===` leaks the correct flag
  * length and prefix through timing; submitted flags are secrets, so they
  * are compared the same way hill proof tokens already are (claimHill):
@@ -336,7 +349,7 @@ export class TournamentEngine {
       difficulty,
       port,
       protocol,
-      defaultFlag: defaultFlag || `VIGILANTE{${id}_solve}`,
+      defaultFlag: defaultFlag || generateChallengeFlag(id),
       isDynamicFlag,
       description,
       hints,
@@ -530,8 +543,8 @@ export class TournamentEngine {
       : challenge.defaultFlag;
 
     // Only the expected flag counts. For dynamic-flag challenges the static
-    // defaultFlag must NOT also be accepted: it is a shared, guessable value
-    // (default `VIGILANTE{<id>_solve}`) that would bypass per-team flags.
+    // defaultFlag must NOT also be accepted: it is a shared value that
+    // would bypass per-team flags.
     const isCorrect = flagsEqual(cleanFlag, expectedFlag);
 
     // The submission record keeps correctness only — never the submitted
@@ -1179,7 +1192,8 @@ export class TournamentEngine {
       endTime: this.endTime,
       // Team tokens and challenge default flags are stripped before the
       // state can be persisted: they are live credentials/answers, and
-      // the state file is world-readable by default. This follows the
+      // the state file must additionally be written 0600 (see
+      // writeTournamentStateFile in tournament-state.js). This follows the
       // KotH proof-token pattern — hillProofTokens live outside the
       // exported state for exactly this reason.
       teams: Array.from(this.teams.values(), (t) => {
@@ -1193,7 +1207,16 @@ export class TournamentEngine {
       solves: this.solves,
       announcements: this.announcements,
       alerts: this.alerts,
-      adState: this.adState,
+      // adState services can carry defaultFlag/flag/token material (the
+      // AD vault flag): strip it the same way, or exportState would
+      // persist exactly what the teams/challenges stripping removed.
+      adState: {
+        ...this.adState,
+        services: (this.adState.services || []).map((s) => {
+          const { defaultFlag, flag, token, ...rest } = s || {};
+          return rest;
+        })
+      },
       kothState: this.kothState
     };
   }

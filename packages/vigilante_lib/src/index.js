@@ -122,6 +122,7 @@ export { VulnView } from './ui/VulnView.js';
 export {
   CHALLENGE_CATEGORIES,
   CHALLENGE_TEMPLATES,
+  publicChallengeTemplates,
   generateDynamicFlag,
   generateChallengeManifest,
   spinUpChallenge,

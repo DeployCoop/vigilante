@@ -13,16 +13,16 @@ export const dynamic = 'force-dynamic';
 const CreateCampaignSchema = z.object({
   name: z.string().min(1).max(200),
   target: z.string().min(1).max(512),
-  scope: z.array(z.string().min(1).max(512)).optional(),
-  denyRules: z.array(z.string().min(1).max(512)).optional(),
+  scope: z.array(z.string().min(1).max(512)).max(64).optional(),
+  denyRules: z.array(z.string().min(1).max(512)).max(64).optional(),
   approvalMode: z.enum(['human-in-the-loop', 'auto']).optional(),
   maxTurns: z.number().int().min(1).max(200).optional(),
-  llmProvider: z.string().min(1).max(64).optional(),
-  llmModel: z.string().min(1).max(128).optional()
+  llmProvider: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/).optional(),
+  llmModel: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/).optional()
 });
 
 export async function GET(req: Request) {
-  const denied = await authorizeRequest(req, 'scans:read');
+  const denied = await authorizeRequest(req, 'scans:read', { moduleId: 'artex' });
   if (denied) return denied;
 
   try {
@@ -31,22 +31,43 @@ export async function GET(req: Request) {
       listArtexProjects().catch((err) => ({ projects: [], total: 0, error: publicErrorMessage(err) }))
     ]);
 
-    return NextResponse.json({
-      success: true,
-      campaigns: campaignsRes.campaigns,
-      projects: projectsRes.projects
-    });
+    const errors = {
+      ...('error' in campaignsRes && campaignsRes.error ? { campaigns: campaignsRes.error } : {}),
+      ...('error' in projectsRes && projectsRes.error ? { projects: projectsRes.error } : {})
+    };
+    const partial = Object.keys(errors).length > 0;
+    // Upstream failure is never success:true with empty lists (V06).
+    return NextResponse.json(
+      {
+        success: !partial,
+        partial,
+        ...(partial ? { errors, error: 'ARTEX upstream request failed' } : {}),
+        campaigns: campaignsRes.campaigns,
+        projects: projectsRes.projects
+      },
+      { status: partial && errors.campaigns && errors.projects ? 502 : 200 }
+    );
   } catch (err: unknown) {
     return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }
 }
 
 export async function POST(req: Request) {
-  const denied = await authorizeRequest(req, 'scans:run');
+  // Dedicated permission (V01): scans:run is held by webhook/operator and
+  // must not launch autonomous pentests. Auto mode needs artex:auto too.
+  const denied = await authorizeRequest(req, 'artex:run', { moduleId: 'artex' });
   if (denied) return denied;
 
   try {
+    const contentLength = Number(req.headers.get('content-length') || 0);
+    if (contentLength > 65536) {
+      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
+    }
     const body = await req.json();
+    if (body?.approvalMode === 'auto') {
+      const autoDenied = await authorizeRequest(req, 'artex:auto', { moduleId: 'artex' });
+      if (autoDenied) return autoDenied;
+    }
     const parsed = CreateCampaignSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
@@ -58,6 +79,11 @@ export async function POST(req: Request) {
     const campaign = await createArtexCampaign(parsed.data);
     return NextResponse.json({ success: true, campaign }, { status: 201 });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
+    const message = err instanceof Error ? err.message : '';
+    const isValidation = message.startsWith('ARTEX ');
+    return NextResponse.json(
+      { success: false, error: isValidation ? message : publicErrorMessage(err) },
+      { status: isValidation ? 400 : 500 }
+    );
   }
 }

@@ -43,12 +43,13 @@ import {
 import {
   checkOpenVasStatus,
   getOpenVasCredentials,
+  redactOpenVasCredentials,
   runHostVulnerabilityScan,
   listSavedOpenVasReports,
   SCAN_PROFILES as OPENVAS_SCAN_PROFILES
 } from '../engine/openvas.js';
 import {
-  CHALLENGE_TEMPLATES,
+  publicChallengeTemplates,
   listActiveChallenges,
   spinUpChallenge,
   deleteChallenge,
@@ -171,7 +172,8 @@ import {
   listArtexCampaigns,
   createArtexCampaign,
   getArtexFindings,
-  readArtexCache
+  readArtexCache,
+  summarizeArtexFindings
 } from '../engine/artex.js';
 
 /**
@@ -208,12 +210,15 @@ const DESTRUCTIVE_TOOLS = new Set([
   // Active scans and capture
   'run_nmap_scan', 'run_oob_scan', 'run_recon_scan', 'run_nuclei_scan',
   'run_trivy_audit', 'run_kube_audit', 'run_netexec_audit', 'run_zap_scan',
-  'run_openvas_scan', 'run_triage_capture',
+  'run_openvas_scan', 'run_triage_capture', 'get_openvas_credentials',
   // Simulations that touch the cluster, traffic replay
   'run_threat_simulation', 'run_dynamic_adversary_simulation', 'replay_pcap',
   // Writes to external systems / data ingestion
   'broadcast_mesh_threat', 'opencti_create_indicator', 'opencti_push_stix',
-  'ingest_bloodhound_data', 'artex_start_campaign'
+  'ingest_bloodhound_data', 'artex_start_campaign',
+  // LDAP -> Vigil user sync: creates/deactivates accounts (V19).
+  // dryRun:true is exempted in requireDestructiveConfirmation.
+  'vigil_sync_ldap_users'
 ]);
 
 const CONFIRM_ARG_DESCRIPTION = 'Required for this destructive action: set to true to confirm you intend to run it.';
@@ -248,6 +253,9 @@ function annotateDestructiveTools(tools) {
 function requireDestructiveConfirmation(name, args) {
   if (!DESTRUCTIVE_TOOLS.has(name)) return null;
   if (args && args.confirm === true) return null;
+  // V19: a dry-run LDAP sync writes nothing, so it needs no confirmation;
+  // any real sync (dryRun not exactly true) stays confirm-gated.
+  if (name === 'vigil_sync_ldap_users' && args && args.dryRun === true) return null;
   return {
     content: [{
       type: 'text',
@@ -884,7 +892,7 @@ export function createVigilanteMcpServer() {
             text: JSON.stringify({
               count: active.length,
               activeChallenges: active,
-              templates: CHALLENGE_TEMPLATES
+              templates: publicChallengeTemplates()
             }, null, 2)
           }
         ]
@@ -997,8 +1005,9 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
+            // V11: summary only on MCP surfaces — no evidence/httpTraffic.
             text: JSON.stringify(
-              cache || { findings: [], count: 0, synthetic: true, runner: 'none' },
+              summarizeArtexFindings(cache) || { findings: [], count: 0, synthetic: true, runner: 'none' },
               null,
               2
             )
@@ -1590,7 +1599,7 @@ export function createVigilanteMcpServer() {
         },
         {
           name: 'get_openvas_credentials',
-          description: 'Retrieve administrative login credentials and Web console endpoint for OpenVAS / Greenbone Community Edition.',
+          description: 'Report OpenVAS admin username/namespace and whether a password is set (password itself is never returned). Requires confirm: true.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -2464,13 +2473,15 @@ export function createVigilanteMcpServer() {
         },
         {
           name: 'artex_get_findings',
-          description: 'Query evidence-backed findings from ARTEX with optional campaignId/severity filtering and local cache sync.',
+          description: 'Query ARTEX findings (summary only by default; full evidence/httpTraffic requires includeEvidence: true and confirm: true) with optional campaignId/severity filtering. Sync writes the local cache and requires confirm: true.',
           inputSchema: {
             type: 'object',
             properties: {
               campaignId: { type: 'string', description: 'Optional campaign ID filter' },
               severity: { type: 'string', description: 'Optional severity filter (critical, high, medium, low, info)' },
-              sync: { type: 'boolean', description: 'Persist fetched findings to the local ARTEX cache (default: false)' }
+              sync: { type: 'boolean', description: 'Persist fetched findings to the local ARTEX cache (default: false; requires confirm: true)' },
+              includeEvidence: { type: 'boolean', description: 'Return full evidence/httpTraffic instead of summary (default: false; requires confirm: true)' },
+              confirm: { type: 'boolean', description: 'Required when sync or includeEvidence is true' }
             }
           }
         },
@@ -3917,7 +3928,8 @@ export function createVigilanteMcpServer() {
     // Tool: get_openvas_credentials
     if (name === 'get_openvas_credentials') {
       const { namespace = null, clusterName = 'vigilante-dev' } = args;
-      const creds = await getOpenVasCredentials({ namespace, clusterName });
+      // R07: redacted view only — the password never leaves the engine.
+      const creds = redactOpenVasCredentials(await getOpenVasCredentials({ namespace, clusterName }));
       return {
         content: [
           {
@@ -3994,7 +4006,7 @@ export function createVigilanteMcpServer() {
             type: 'text',
             text: JSON.stringify({
               activeChallenges: active,
-              availableTemplates: CHALLENGE_TEMPLATES
+              availableTemplates: publicChallengeTemplates()
             }, null, 2)
           }
         ]
@@ -4817,7 +4829,8 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
       const connection = await checkArtexConnection();
       const cache = readArtexCache();
       return {
-        content: [{ type: 'text', text: JSON.stringify({ module: modStatus, connection, cache }, null, 2) }]
+        // V11: cached findings summarized (no evidence/httpTraffic) on MCP.
+        content: [{ type: 'text', text: JSON.stringify({ module: modStatus, connection, cache: summarizeArtexFindings(cache) }, null, 2) }]
       };
     }
 
@@ -4839,14 +4852,23 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: artex_get_findings
     if (name === 'artex_get_findings') {
+      // V05/V11: sync (cache write) and full-evidence access are gated;
+      // no synthetic fallback — upstream failure surfaces as an error.
+      if ((args.sync === true || args.includeEvidence === true) && args.confirm !== true) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ success: false, tool: name, error: 'sync/includeEvidence require confirm: true.' }, null, 2) }],
+          isError: true
+        };
+      }
       const result = await getArtexFindings({
         campaignId: args.campaignId || null,
         severity: args.severity || null,
         sync: Boolean(args.sync),
-        allowSyntheticFallback: true
+        allowSyntheticFallback: false
       });
+      const payload = args.includeEvidence === true ? result : summarizeArtexFindings(result);
       return {
-        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
+        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }]
       };
     }
 

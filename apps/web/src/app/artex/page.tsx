@@ -67,22 +67,38 @@ export default function ArtexPage() {
   const [maxTurns, setMaxTurns] = useState(25);
   const [approvalMode, setApprovalMode] = useState<'human-in-the-loop' | 'auto'>('human-in-the-loop');
 
-  const refreshAll = useCallback(async () => {
-    try {
-      const [stRes, campRes, findRes] = await Promise.all([
-        fetch('/api/artex/status').then((r) => r.json()),
-        fetch('/api/artex/campaigns').then((r) => r.json()),
-        fetch('/api/artex/findings').then((r) => r.json())
-      ]);
-      if (stRes.success) setStatusData(stRes);
-      if (campRes.success) setCampaigns(campRes.campaigns || []);
-      if (findRes.success) setFindings(findRes.findings || []);
-      setError(null);
-    } catch {
-      setError('Failed to query ARTEX endpoints');
-    } finally {
-      setLoading(false);
-    }
+  // Promise-chain (not async/await) so the mount effect below performs no
+  // synchronous setState — every setState runs in a .then/.catch/.finally
+  // callback (react-hooks/set-state-in-effect; same pattern as falco/page).
+  // `loading` starts true via useState; handlers re-set it as needed.
+  const refreshAll = useCallback(() => {
+    return Promise.all([
+      fetch('/api/artex/status').then((r) => r.json()),
+      fetch('/api/artex/campaigns').then((r) => r.json()),
+      fetch('/api/artex/findings').then((r) => r.json())
+    ])
+      .then(([stRes, campRes, findRes]) => {
+        // Surface partial/upstream failures instead of rendering them as
+        // Not Installed / Offline / 0 (V06); still show whatever data arrived.
+        if (stRes && (stRes.success || stRes.status)) setStatusData(stRes);
+        if (campRes && Array.isArray(campRes.campaigns)) setCampaigns(campRes.campaigns);
+        if (findRes && Array.isArray(findRes.findings)) setFindings(findRes.findings);
+        const problems = [
+          stRes?.success === false ? stRes.error || 'status request failed' : null,
+          stRes?.degraded ? 'ARTEX degraded or unreachable' : null,
+          campRes?.success === false ? campRes.error || 'campaigns request failed' : null,
+          findRes?.success === false
+            ? findRes.stale ? 'Showing stale cached findings (ARTEX unavailable)' : findRes.error || 'findings request failed'
+            : null
+        ].filter(Boolean);
+        setError(problems.length > 0 ? problems.join('; ') : null);
+      })
+      .catch(() => {
+        setError('Failed to query ARTEX endpoints');
+      })
+      .finally(() => {
+        setLoading(false);
+      });
   }, []);
 
   useEffect(() => {
@@ -95,11 +111,12 @@ export default function ArtexPage() {
     try {
       const res = await fetch('/api/artex/findings?sync=1');
       const data = await res.json();
-      if (data.success) {
+      if (data.success && !data.cached && !data.synthetic) {
         setFindings(data.findings || []);
         setMessage(`Synced ${data.count ?? 0} ARTEX findings`);
       } else {
-        setError(data.error || 'Sync failed');
+        if (Array.isArray(data.findings)) setFindings(data.findings);
+        setError(data.error || 'Sync failed (no fresh findings)');
       }
     } catch {
       setError('Sync request failed');
@@ -110,6 +127,10 @@ export default function ArtexPage() {
 
   const handleLaunch = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (approvalMode === 'auto' &&
+        !window.confirm('Launch a fully autonomous (auto-approval) pentest campaign against this target?')) {
+      return;
+    }
     setLaunching(true);
     setError(null);
     setMessage(null);
@@ -231,7 +252,7 @@ export default function ArtexPage() {
           <div className="text-xs uppercase text-slate-400">Evidence Findings</div>
           <div className="mt-1 text-lg font-semibold">{findings.length}</div>
           <div className="mt-1 text-xs text-slate-400">
-            Active campaigns: {campaigns.length}
+            Campaigns (total, incl. historical): {campaigns.length}
           </div>
         </div>
       </div>

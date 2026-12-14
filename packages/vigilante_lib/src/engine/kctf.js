@@ -6,7 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { logger } from '../utils/logger.js';
 import { getCtfSandboxesFile, requireCtfFlagSecret, assertDnsLabel, isValidHostname } from './config.js';
-import { KUBECTL_TIMEOUT_MS } from './k8s.js';
+import { KUBECTL_TIMEOUT_MS, getClusterContextArgs, getKubeExecutionEnv } from './k8s.js';
 
 export const CHALLENGE_CATEGORIES = [
   { id: 'web', name: 'Web Exploitation', icon: '🌐', color: 'blue', description: 'HTTP/HTTPS vulnerabilities, auth bypass, injection & token flaws' },
@@ -18,6 +18,17 @@ export const CHALLENGE_CATEGORIES = [
   { id: 'hunt', name: 'Agent Hunts', icon: '🕵️', color: 'teal', description: 'Static telemetry investigations — hunt a rogue agent across logs, EDR, DNS and firewall data; one verified finding at a time' }
 ];
 
+// Templates carry NO flag material (R13): no defaultFlag, no FLAG env.
+// A flag is generated fresh per deployment (generateDynamicFlag) or
+// derived per team (deriveTeamHmacFlag); the previously published static
+// values are compromised and must be rotated wherever they were used.
+// E3: never hardcode `k3d-<cluster>` — resolve the named cluster's
+// context (provider is a hard constraint) or fail closed.
+async function resolveKctfCtxArgs(clusterName, provider) {
+  return getClusterContextArgs(clusterName || 'vigilante-dev', provider || null);
+}
+
+// Listings must serve publicChallengeTemplates(), never this array raw.
 export const CHALLENGE_TEMPLATES = [
   // --- Web Exploitation ---
   {
@@ -28,15 +39,13 @@ export const CHALLENGE_TEMPLATES = [
     port: 8080,
     protocol: 'TCP',
     serviceType: 'HTTP',
-    defaultFlag: 'VIGILANTE{kctf_w3b_1nj3ct10n_succ3ss}',
     description: 'Nginx static service with hidden administrative headers and debug endpoints.',
     image: 'nginx:alpine',
     hints: ['Inspect HTTP response headers and look for non-standard administrative parameters.'],
     containerConfig: {
       ports: [80],
       env: [
-        { name: 'CHALLENGE_NAME', value: 'Flag Leak Portal' },
-        { name: 'FLAG', value: 'VIGILANTE{kctf_w3b_1nj3ct10n_succ3ss}' }
+        { name: 'CHALLENGE_NAME', value: 'Flag Leak Portal' }
       ]
     }
   },
@@ -48,7 +57,6 @@ export const CHALLENGE_TEMPLATES = [
     port: 8081,
     protocol: 'TCP',
     serviceType: 'HTTP',
-    defaultFlag: 'VIGILANTE{jwt_n0n3_4lg0r1thm_byp4ss}',
     description: 'Web API accepting bearer tokens with algorithm misconfiguration flaws.',
     image: 'busybox:latest',
     hints: ['Test the algorithm header parameter or forge an unverified signature token.'],
@@ -68,7 +76,6 @@ export const CHALLENGE_TEMPLATES = [
     port: 8082,
     protocol: 'TCP',
     serviceType: 'HTTP',
-    defaultFlag: 'VIGILANTE{un10n_s3l3ct_fl4g_dump3d}',
     description: 'Simulated backend directory search interface with structured database queries.',
     image: 'busybox:latest',
     hints: ['Probe the search parameter using boolean-based or union-based inputs.'],
@@ -90,7 +97,6 @@ export const CHALLENGE_TEMPLATES = [
     port: 31337,
     protocol: 'TCP',
     serviceType: 'TCP',
-    defaultFlag: 'VIGILANTE{kctf_nsj41l_pwn_fl4g_c4ptur3d}',
     description: 'Isolated network socket echoing contestant input running inside nsjail container.',
     image: 'busybox:latest',
     hints: ['Connect via netcat and probe how the input stream is reflected back.'],
@@ -110,7 +116,6 @@ export const CHALLENGE_TEMPLATES = [
     port: 31338,
     protocol: 'TCP',
     serviceType: 'TCP',
-    defaultFlag: 'VIGILANTE{r3t_2_w1n_c4ll_ch41n}',
     description: 'TCP service vulnerable to standard stack smashing and control flow redirection.',
     image: 'busybox:latest',
     hints: ['Determine the offset between the stack buffer and the saved return pointer.'],
@@ -130,7 +135,6 @@ export const CHALLENGE_TEMPLATES = [
     port: 31339,
     protocol: 'TCP',
     serviceType: 'TCP',
-    defaultFlag: 'VIGILANTE{tcache_p01s0n_pr1m1t1v3}',
     description: 'Interactive chunk allocator challenge testing use-after-free and double-free handling.',
     image: 'busybox:latest',
     hints: ['Observe allocation order and chunk reuse behavior after deletion.'],
@@ -152,7 +156,6 @@ export const CHALLENGE_TEMPLATES = [
     port: 20001,
     protocol: 'TCP',
     serviceType: 'TCP',
-    defaultFlag: 'VIGILANTE{lsb_0r4cl3_b1n4ry_s34rch}',
     description: 'Interactive TCP service providing least-significant-bit parity feedback for ciphertexts.',
     image: 'busybox:latest',
     hints: ['Multiply ciphertext by 2^e mod N and query parity to perform a binary search.'],
@@ -172,7 +175,6 @@ export const CHALLENGE_TEMPLATES = [
     port: 20002,
     protocol: 'TCP',
     serviceType: 'TCP',
-    defaultFlag: 'VIGILANTE{m4ny_t1m3_p4d_x0r_cr4ck}',
     description: 'Demonstrates many-time-pad vulnerability by encrypting multiple plaintexts with identical keystreams.',
     image: 'busybox:latest',
     hints: ['XOR two ciphertexts together to eliminate the keystream and analyze character cribs.'],
@@ -194,15 +196,11 @@ export const CHALLENGE_TEMPLATES = [
     port: 9001,
     protocol: 'TCP',
     serviceType: 'HTTP',
-    defaultFlag: 'VIGILANTE{s3r14l_k3y_v3r1f13d_0x99}',
     description: 'Web service providing the crackme binary for download and an online key verification endpoint.',
     image: 'nginx:alpine',
     hints: ['Disassemble the validation routine to extract the mathematical key check algorithm.'],
     containerConfig: {
       ports: [80],
-      env: [
-        { name: 'FLAG', value: 'VIGILANTE{s3r14l_k3y_v3r1f13d_0x99}' }
-      ]
     }
   },
   {
@@ -213,15 +211,11 @@ export const CHALLENGE_TEMPLATES = [
     port: 9002,
     protocol: 'TCP',
     serviceType: 'HTTP',
-    defaultFlag: 'VIGILANTE{w4sm_byt3c0d3_d3c0mp1l3d}',
     description: 'Client-side WebAssembly module validating passphrases through obfuscated linear memory logic.',
     image: 'nginx:alpine',
     hints: ['Convert the .wasm binary to WAT (WebAssembly text) or inspect exports with Ghidra.'],
     containerConfig: {
       ports: [80],
-      env: [
-        { name: 'FLAG', value: 'VIGILANTE{w4sm_byt3c0d3_d3c0mp1l3d}' }
-      ]
     }
   },
 
@@ -234,15 +228,11 @@ export const CHALLENGE_TEMPLATES = [
     port: 9101,
     protocol: 'TCP',
     serviceType: 'HTTP',
-    defaultFlag: 'VIGILANTE{pcap_dns_tunn3l_3xf1l}',
     description: 'Forensics case file containing network PCAP capture with hidden covert channel transmissions.',
     image: 'nginx:alpine',
     hints: ['Filter DNS query logs in Wireshark for base64 or hex encoded subdomains.'],
     containerConfig: {
       ports: [80],
-      env: [
-        { name: 'FLAG', value: 'VIGILANTE{pcap_dns_tunn3l_3xf1l}' }
-      ]
     }
   },
   {
@@ -253,15 +243,11 @@ export const CHALLENGE_TEMPLATES = [
     port: 9102,
     protocol: 'TCP',
     serviceType: 'HTTP',
-    defaultFlag: 'VIGILANTE{s13m_t1m3l1n3_c0rr3l4t10n}',
     description: 'Simulated multi-source log stream recording an adversary pivoting across internal subnets.',
     image: 'nginx:alpine',
     hints: ['Correlate user logon events (4624) with suspicious parent-child process invocations.'],
     containerConfig: {
       ports: [80],
-      env: [
-        { name: 'FLAG', value: 'VIGILANTE{s13m_t1m3l1n3_c0rr3l4t10n}' }
-      ]
     }
   },
 
@@ -274,7 +260,6 @@ export const CHALLENGE_TEMPLATES = [
     port: 13337,
     protocol: 'TCP',
     serviceType: 'TCP',
-    defaultFlag: 'VIGILANTE{pyth0n_subcl4ss3s_3sc4p3}',
     description: 'Python REPL with __builtins__ stripped, challenging contestants to reach os.system or open.',
     image: 'busybox:latest',
     hints: ['Traverse the object subclass inheritance tree: "".__class__.__mro__[1].__subclasses__()'],
@@ -294,7 +279,6 @@ export const CHALLENGE_TEMPLATES = [
     port: 13338,
     protocol: 'TCP',
     serviceType: 'TCP',
-    defaultFlag: 'VIGILANTE{b4sh_p4r4m3t3r_3xp4ns10n}',
     description: 'Restricted shell rejecting spaces, slashes, and control symbols, requiring parameter expansion.',
     image: 'busybox:latest',
     hints: ['Use ${IFS} for whitespace and construct command strings from environment variable slices.'],
@@ -312,11 +296,36 @@ export const CHALLENGE_TEMPLATES = [
  * Generates a unique, cryptographically random CTF flag
  */
 export function generateDynamicFlag(prefix = 'kctf', challengeName = '') {
-  const hash = crypto.randomBytes(6).toString('hex');
+  const hash = crypto.randomBytes(16).toString('hex');
   const cleanPrefix = prefix.replace(/[^a-zA-Z0-9_]/g, '').toLowerCase();
   const cleanName = (challengeName || '').replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
   const middle = cleanName ? `${cleanName}_` : '';
   return `VIGILANTE{${cleanPrefix}_${middle}${hash}}`;
+}
+
+/**
+ * Redacted template view for listings (MCP resource/tool, web API).
+ * Templates no longer carry flags, but strip defensively anyway: a
+ * future template that re-adds defaultFlag or a FLAG/CTF_FLAG env entry
+ * (or embeds a concrete flag value in a banner/command string) must
+ * never leak through a listing. Banners must never echo a flag.
+ */
+export function publicChallengeTemplates() {
+  return CHALLENGE_TEMPLATES.map((tpl) => {
+    const copy = { ...tpl };
+    delete copy.defaultFlag;
+    if (tpl.containerConfig) {
+      const cc = { ...tpl.containerConfig };
+      if (Array.isArray(cc.env)) {
+        cc.env = cc.env.filter((e) => e?.name !== 'FLAG' && e?.name !== 'CTF_FLAG');
+      }
+      if (Array.isArray(cc.args)) {
+        cc.args = cc.args.map((a) => String(a).replace(/VIGILANTE\{[^}]*\}/g, '[flag redacted]'));
+      }
+      copy.containerConfig = cc;
+    }
+    return copy;
+  });
 }
 
 /**
@@ -343,7 +352,9 @@ export function generateChallengeManifest({
     throw new Error(`Invalid powDifficultySeconds '${powDifficultySeconds}': expected a non-negative number`);
   }
   const port = customPort ? parseInt(customPort, 10) : tpl.port;
-  const flag = customFlag || tpl.defaultFlag;
+  // No static fallback (R13): a caller who omits customFlag gets a fresh
+  // random flag for this manifest, never a published template value.
+  const flag = customFlag || generateDynamicFlag('kctf', name);
   const targetPort = tpl.containerConfig?.ports?.[0] || port;
   const containerImage = tpl.image || 'busybox:latest';
   const appLabel = `chal-${name}`;
@@ -459,6 +470,7 @@ export async function spinUpChallenge({
   powDifficultySeconds = 0,
   namespace = 'kctf',
   clusterName = 'vigilante-dev',
+  provider = null,
   onLog = null
 } = {}) {
   const tpl = CHALLENGE_TEMPLATES.find(t => t.id === templateId) || CHALLENGE_TEMPLATES[0];
@@ -485,13 +497,15 @@ export async function spinUpChallenge({
       onLog(`[kctf] Applying Challenge '${name}' into namespace '${namespace}' on cluster '${clusterName}'...`);
     }
 
+    const ctxArgs = await resolveKctfCtxArgs(clusterName, provider);
     await execa('kubectl', [
+      ...ctxArgs,
       'apply',
-      '--context', `k3d-${clusterName}`,
       '-n', namespace,
       '-f', '-'
     ], {
       input: manifest,
+      env: getKubeExecutionEnv(),
       timeout: KUBECTL_TIMEOUT_MS
     });
 
@@ -532,6 +546,7 @@ export async function spinUpChallenge({
 export async function listActiveChallenges({
   namespace = 'kctf',
   clusterName = 'vigilante-dev',
+  provider = null,
   domain = 'vigilante.local'
 } = {}) {
   const challenges = [];
@@ -544,25 +559,26 @@ export async function listActiveChallenges({
   let queryError = null;
 
   try {
+    const ctxArgs = await resolveKctfCtxArgs(clusterName, provider);
     // 1. Query kctf Challenge CRDs
     const { stdout: chalJson } = await execa('kubectl', [
+      ...ctxArgs,
       'get', 'challenges.kctf.dev',
       '-n', namespace,
-      '--context', `k3d-${clusterName}`,
       '--request-timeout=4s',
       '-o', 'json'
-    ]);
+    ], { env: getKubeExecutionEnv(), timeout: KUBECTL_TIMEOUT_MS });
 
     const parsedChals = JSON.parse(chalJson);
 
     // 2. Query Pods in namespace
     const { stdout: podJson } = await execa('kubectl', [
+      ...ctxArgs,
       'get', 'pods',
       '-n', namespace,
-      '--context', `k3d-${clusterName}`,
       '--request-timeout=4s',
       '-o', 'json'
-    ]);
+    ], { env: getKubeExecutionEnv(), timeout: KUBECTL_TIMEOUT_MS });
 
     const parsedPods = JSON.parse(podJson);
 
@@ -617,8 +633,8 @@ export async function listActiveChallenges({
   }
 
   // A genuinely empty namespace is an empty list — not the sample
-  // templates. Callers that want templates read CHALLENGE_TEMPLATES
-  // directly (the MCP kctf/challenges resource already includes them).
+  // templates. Callers that want templates use
+  // publicChallengeTemplates() (the redacted listing view).
   return challenges;
 }
 
@@ -629,6 +645,7 @@ export async function deleteChallenge({
   challengeName,
   namespace = 'kctf',
   clusterName = 'vigilante-dev',
+  provider = null,
   onLog = null
 } = {}) {
   if (!challengeName) return { success: false, error: 'Challenge name required' };
@@ -639,12 +656,13 @@ export async function deleteChallenge({
 
   try {
     const appLabel = `chal-${challengeName}`;
+    const ctxArgs = await resolveKctfCtxArgs(clusterName, provider);
 
     // 1. Delete Challenge CRD
     await execa('kubectl', [
       'delete', 'challenge.kctf.dev', challengeName,
       '-n', namespace,
-      '--context', `k3d-${clusterName}`,
+      ...ctxArgs,
       '--ignore-not-found=true'
     ], { timeout: KUBECTL_TIMEOUT_MS });
 
@@ -652,7 +670,7 @@ export async function deleteChallenge({
     await execa('kubectl', [
       'delete', 'deployment', appLabel,
       '-n', namespace,
-      '--context', `k3d-${clusterName}`,
+      ...ctxArgs,
       '--ignore-not-found=true'
     ], { timeout: KUBECTL_TIMEOUT_MS });
 
@@ -660,7 +678,7 @@ export async function deleteChallenge({
     await execa('kubectl', [
       'delete', 'service', appLabel,
       '-n', namespace,
-      '--context', `k3d-${clusterName}`,
+      ...ctxArgs,
       '--ignore-not-found=true'
     ], { timeout: KUBECTL_TIMEOUT_MS });
 
@@ -682,9 +700,11 @@ export async function toggleChallengeStatus({
   challengeName,
   deployed = true,
   namespace = 'kctf',
-  clusterName = 'vigilante-dev'
+  clusterName = 'vigilante-dev',
+  provider = null
 } = {}) {
   try {
+    const ctxArgs = await resolveKctfCtxArgs(clusterName, provider);
     const appLabel = `chal-${challengeName}`;
     const replicas = deployed ? '1' : '0';
 
@@ -692,7 +712,7 @@ export async function toggleChallengeStatus({
       'scale', 'deployment', appLabel,
       `--replicas=${replicas}`,
       '-n', namespace,
-      '--context', `k3d-${clusterName}`
+      ...ctxArgs
     ], { timeout: KUBECTL_TIMEOUT_MS });
 
     // A failed patch must fail the toggle: the old `.catch(() => {})`
@@ -703,7 +723,7 @@ export async function toggleChallengeStatus({
       '--type=merge',
       `-p={"spec":{"deployed":${deployed}}}`,
       '-n', namespace,
-      '--context', `k3d-${clusterName}`
+      ...ctxArgs
     ], { timeout: KUBECTL_TIMEOUT_MS });
 
     return { success: true, name: challengeName, deployed };
@@ -771,16 +791,18 @@ export async function getChallengeLogs({
   challengeName,
   namespace = 'kctf',
   clusterName = 'vigilante-dev',
+  provider = null,
   lines = 40
 } = {}) {
   try {
+    const ctxArgs = await resolveKctfCtxArgs(clusterName, provider);
     const { stdout } = await execa('kubectl', [
+      ...ctxArgs,
       'logs',
       `-l=kctf.dev/challenge=${challengeName}`,
       '-n', namespace,
-      '--context', `k3d-${clusterName}`,
       `--tail=${lines}`
-    ], { timeout: KUBECTL_TIMEOUT_MS });
+    ], { env: getKubeExecutionEnv(), timeout: KUBECTL_TIMEOUT_MS });
     return stdout || '(No logs emitted yet)';
   } catch (err) {
     return `Error fetching logs: ${err.message}`;
@@ -927,11 +949,18 @@ function legacySandboxAppName(teamId, challengeId) {
 // (post-fix records), legacy derivation and caller fallbacks otherwise.
 // Cleanup must delete what spawn actually created, not what the caller
 // happens to pass today.
-function cleanupTargetForRecord(record, { namespace, clusterName } = {}) {
+async function cleanupTargetForRecord(record, { namespace, clusterName, provider } = {}) {
+  let kubeContext = record.kubeContext || null;
+  if (!kubeContext) {
+    // Legacy record with no stored context: resolve from its cluster
+    // name (provider-constrained) instead of assuming k3d-.
+    const ctxArgs = await resolveKctfCtxArgs(record.clusterName || clusterName, record.provider || provider);
+    kubeContext = ctxArgs[ctxArgs.indexOf('--context') + 1];
+  }
   return {
     appName: record.appName || legacySandboxAppName(record.teamId, record.challengeId),
     namespace: record.namespace || namespace || 'ctf-sandboxes',
-    kubeContext: record.kubeContext || `k3d-${record.clusterName || clusterName || 'vigilante-dev'}`
+    kubeContext
   };
 }
 
@@ -956,7 +985,11 @@ async function persistSandboxRegistry() {
     const file = getCtfSandboxesFile();
     await fs.mkdir(path.dirname(file), { recursive: true });
     const tmpFile = `${file}.tmp`;
-    await fs.writeFile(tmpFile, JSON.stringify(Array.from(activeSandboxesRegistry.values()), null, 2));
+    // Records carry flags and flag-bearing manifests: 0600 from creation,
+    // and chmod before rename so a pre-existing tmp file with looser
+    // permissions cannot carry them into place.
+    await fs.writeFile(tmpFile, JSON.stringify(Array.from(activeSandboxesRegistry.values()), null, 2), { mode: 0o600 });
+    await fs.chmod(tmpFile, 0o600);
     await fs.rename(tmpFile, file);
   } catch (err) {
     logger.warn('KCTF:REGISTRY', `Failed to persist sandbox registry: ${err.message}`);
@@ -1179,6 +1212,7 @@ export async function spawnEphemeralSandbox({
   domain = 'vigilante.local',
   secretKey,
   clusterName = 'vigilante-dev',
+  provider = null,
   mock = false
 } = {}) {
   if (!teamId || !challengeId) {
@@ -1235,7 +1269,7 @@ export async function spawnEphemeralSandbox({
   const expiresAt = new Date(now + effectiveTtlMinutes * 60 * 1000).toISOString();
   const host = `${appName}.ctf.${domain}`;
   const connectionUrl = chal.serviceType === 'HTTP' ? `http://${host}` : `nc ${domain} ${chal.port}`;
-  const kubeContext = `k3d-${clusterName}`;
+  const kubeContext = mock ? null : (await resolveKctfCtxArgs(clusterName, provider))[1];
 
   // 6. Generate Kubernetes manifest
   const manifest = generateEphemeralSandboxManifest({
@@ -1284,6 +1318,7 @@ export async function spawnEphemeralSandbox({
     namespace,
     appName,
     clusterName,
+    provider,
     kubeContext,
     createdAt: new Date(now).toISOString(),
     expiresAt,
@@ -1410,6 +1445,7 @@ export async function extendSandboxTtl({
 export async function reapExpiredSandboxes({
   namespace = 'ctf-sandboxes',
   clusterName = 'vigilante-dev',
+  provider = null,
   mock = false
 } = {}) {
   return withSandboxRegistryMutation(async () => {
@@ -1425,7 +1461,7 @@ export async function reapExpiredSandboxes({
       // objects past TTL with no record left to clean them.
       if (!mock) {
         try {
-          await deleteSandboxObjects(cleanupTargetForRecord(sbx, { namespace, clusterName }));
+          await deleteSandboxObjects(await cleanupTargetForRecord(sbx, { namespace, clusterName, provider }));
         } catch (err) {
           logger.warn('KCTF:REAPER', `Cleanup failed for sandbox '${id}': ${err.message}; record retained for retry`);
           continue;
@@ -1465,6 +1501,7 @@ export async function terminateSandbox({
   challengeId,
   namespace = 'ctf-sandboxes',
   clusterName = 'vigilante-dev',
+  provider = null,
   mock = false
 } = {}) {
   return withSandboxRegistryMutation(async () => {
@@ -1492,7 +1529,7 @@ export async function terminateSandbox({
   // deleted the record, swallowed the error, and reported success.
   if (!mock) {
     try {
-      await deleteSandboxObjects(cleanupTargetForRecord(targetRecord, { namespace, clusterName }));
+      await deleteSandboxObjects(await cleanupTargetForRecord(targetRecord, { namespace, clusterName, provider }));
     } catch (err) {
       return { success: false, message: `Cluster cleanup failed for sandbox '${targetId}': ${err.message}; record retained for retry` };
     }

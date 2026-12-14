@@ -17,22 +17,16 @@ export async function GET(req: Request) {
   try {
     const files = await listCarvedFiles();
 
-    
-    // Generate sample reconstructed streams if none present for interactive inspection
-    const samplePackets = [
-      { srcIp: '10.42.0.15', srcPort: 49152, dstIp: '10.42.1.22', dstPort: 80, flags: ['SYN'], length: 0 },
-      { srcIp: '10.42.1.22', srcPort: 80, dstIp: '10.42.0.15', dstPort: 49152, flags: ['SYN', 'ACK'], length: 0 },
-      { srcIp: '10.42.0.15', srcPort: 49152, dstIp: '10.42.1.22', dstPort: 80, flags: ['ACK'], length: 0 },
-      { srcIp: '10.42.0.15', srcPort: 49152, dstIp: '10.42.1.22', dstPort: 80, flags: ['PSH', 'ACK'], length: 240 },
-      { srcIp: '10.42.1.22', srcPort: 80, dstIp: '10.42.0.15', dstPort: 49152, flags: ['ACK'], length: 0 },
-      { srcIp: '10.42.1.22', srcPort: 80, dstIp: '10.42.0.15', dstPort: 49152, flags: ['PSH', 'ACK'], length: 1460 }
-    ];
+
+    // V35: no sample TCP stream presented alongside real carved files.
+    const samplePackets: unknown[] = [];
 
     const streams = reconstructTcpStreams(samplePackets);
     const ladder = streams.length > 0 ? generateFlowLadder(streams[0]) : '';
 
     return NextResponse.json({
       success: true,
+      synthetic: false,
       files,
       streams,
       ladder
@@ -54,11 +48,15 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
+    const declared = Number(request.headers.get('content-length') || 0);
+    if (declared > 4 * 1024 * 1024) {
+      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
+    }
     const body = await request.json();
 
-    const { payload } = body;
+    const { payload } = body ?? {};
 
-    if (!payload) {
+    if (!payload || (typeof payload === 'string' && payload.length > 4 * 1024 * 1024)) {
       return NextResponse.json({ success: false, error: 'Payload data is required' }, { status: 400 });
     }
 

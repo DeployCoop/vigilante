@@ -4,6 +4,8 @@ import path from 'node:path';
 import { getVigilanteCtiDir, ensureVigilanteConfig } from './config.js';
 import { matchOpenCtiIndicators } from './opencti.js';
 import { logger } from '../utils/logger.js';
+import crypto from 'node:crypto';
+import net from 'node:net';
 
 // Sample fallback CTI indicators for offline testing / baseline detection
 export const SAMPLE_C2_IPS = [
@@ -62,10 +64,12 @@ export async function syncFeodoTrackerC2(options = {}) {
     }
   } else {
     try {
-      const resp = await fetchWithTimeout('https://feodotracker.abuse.ch/downloads/ipblocklist.json', 2500);
-      if (resp.ok) {
-        const data = await resp.json();
-        const fetchedIps = (Array.isArray(data) ? data : []).map(item => item.ip_address).filter(Boolean);
+      // R34: capped read (resp.json() buffered unbounded, timeout was
+      // cleared before the body arrived).
+      const text = await fetchTextCapped('https://feodotracker.abuse.ch/downloads/ipblocklist.json', 10000, 10 * 1024 * 1024);
+      if (text) {
+        const data = JSON.parse(text);
+        const fetchedIps = (Array.isArray(data) ? data : []).map(item => item.ip_address).filter(ip => net.isIP(String(ip)) !== 0).slice(0, 100000);
         if (fetchedIps.length > 0) {
           ips = Array.from(new Set([...ips, ...fetchedIps]));
           logger.info('CTI', `Synchronized ${ips.length} C2 IPs from abuse.ch Feodo Tracker`);
@@ -115,10 +119,10 @@ export async function syncUrlhausThreats(options = {}) {
     }
   } else {
     try {
-      const resp = await fetchWithTimeout('https://urlhaus.abuse.ch/downloads/json_recent/', 2500);
-      if (resp.ok) {
-        const data = await resp.json();
-        const fetched = Object.values(data).flatMap(item => Array.isArray(item) ? item.map(u => u.url) : []);
+      const text = await fetchTextCapped('https://urlhaus.abuse.ch/downloads/json_recent/', 10000, 32 * 1024 * 1024);
+      if (text) {
+        const data = JSON.parse(text);
+        const fetched = Object.values(data).flatMap(item => Array.isArray(item) ? item.map(u => u.url) : []).filter(u => typeof u === 'string' && /^https?:\/\//i.test(u)).slice(0, 100000);
         if (fetched.length > 0) urls = Array.from(new Set([...urls, ...fetched]));
         logger.info('CTI', `Synchronized ${urls.length} malicious URLs from abuse.ch URLhaus`);
       }
@@ -251,7 +255,7 @@ export const MAX_SURICATA_RULES_BYTES = 32 * 1024 * 1024;
  */
 export async function fetchTextCapped(url, timeoutMs = 10000, maxBytes = MAX_SURICATA_RULES_BYTES) {
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
     if (!res.ok) return null;
     const declared = res.headers.get('content-length');
     if (declared !== null && Number(declared) > maxBytes) return null;
@@ -379,7 +383,11 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
     logger.warn('CTI', `Remote ET Open rules download failed, using baseline rule set: ${err.message}`);
   }
 
-  await fs.writeFile(rulesFile, ruleContent, 'utf8');
+  await fs.writeFile(rulesFile, ruleContent, { mode: 0o600, encoding: 'utf8' });
+  // R34 integrity record: no upstream checksum is published, so pin the
+  // SHA-256 of what was validated/written in a sidecar for later audit.
+  const rulesSha256 = crypto.createHash('sha256').update(ruleContent).digest('hex');
+  await fs.writeFile(`${rulesFile}.sha256`, `${rulesSha256}  suricata-et-open.rules\n`, { mode: 0o600, encoding: 'utf8' }).catch(() => {});
 
   // Count rules
   const ruleLines = ruleContent.split('\n').filter(l => l.trim().startsWith('alert ') || l.trim().startsWith('drop '));
@@ -392,6 +400,7 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
     updatedAt: new Date().toISOString(),
     status,
     source,
-    validated
+    validated,
+    sha256: rulesSha256
   };
 }

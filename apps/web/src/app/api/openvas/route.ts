@@ -3,6 +3,7 @@ import {
   SCAN_PROFILES,
   checkOpenVasStatus,
   getOpenVasCredentials,
+  redactOpenVasCredentials,
   runHostVulnerabilityScan,
   listSavedOpenVasReports
 } from 'vigilante_lib/engine/openvas.js';
@@ -29,7 +30,8 @@ export async function GET(request: Request) {
 
     if (action === 'status') {
       const status = await checkOpenVasStatus({ clusterName });
-      const credentials = await getOpenVasCredentials({ namespace: status.namespace, clusterName });
+      // R07: never return the password to scans:read — redacted view only.
+      const credentials = redactOpenVasCredentials(await getOpenVasCredentials({ namespace: status.namespace, clusterName }));
       
       // Also get discovered hosts from Nmap scans to populate target picker
       const discoveredHosts: { ip: string }[] = [];
