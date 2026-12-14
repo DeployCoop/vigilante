@@ -35,7 +35,9 @@ const { getVigilanteContainmentsDir, getHostEvidenceDir } = await import(engine(
 //    backend here; the DuckDB adapter returns a Promise from the same API).
 // ---------------------------------------------------------------------------
 {
-  const pending = queryDataLake('SELECT 1 AS one');
+  // Read from security_events: validateReadOnlySql requires every query to
+  // name that table, so a table-less 'SELECT 1' ping is rejected by design.
+  const pending = queryDataLake('SELECT COUNT(*) AS n FROM security_events');
   assert.ok(pending instanceof Promise, 'queryDataLake must return a Promise (DuckDB cannot be queried synchronously)');
   await pending;
   ingestSecurityEvents('PORT_SCAN', [{ id: 'suspect-evt-1', severity: 'HIGH', sourceIp: '198.51.100.7', destIp: '10.0.0.5', destPort: 22, indicator: 'evil.example', timestamp: new Date().toISOString() }]);
