@@ -14,6 +14,7 @@ import { ARTEX_IMAGE, ARTEX_IMAGE_PINNED } from '../packages/vigilante_lib/src/m
 import { FLAMINGO_IMAGE, FLAMINGO_IMAGE_PINNED } from '../packages/vigilante_lib/src/modules/flamingo/index.js';
 
 const FLOATING = /:(latest|stable|edge|main|master)$|:alpine$/; // versioned -alpine tags (nginx:1.31.11-alpine) are pinned
+const EXACT_TAG = /:v?\d+\.\d+\.\d+/; // optional v prefix (naabu:v2.8.0); suffixes like -alpine allowed after the patch version
 const pinned = {
   TRIVY_IMAGE, NAABU_IMAGE, HTTPX_IMAGE, NUCLEI_IMAGE,
   KUBE_BENCH_IMAGE, KUBE_HUNTER_IMAGE, BUSYBOX_IMAGE, NGINX_IMAGE,
@@ -21,7 +22,7 @@ const pinned = {
 };
 for (const [name, ref] of Object.entries(pinned)) {
   assert.ok(!FLOATING.test(ref), `${name} must not float: ${ref}`);
-  assert.match(ref, /:\d+\.\d+\.\d+/, `${name} must carry an exact version tag: ${ref}`);
+  assert.match(ref, EXACT_TAG, `${name} must carry an exact version tag: ${ref}`);
 }
 assert.strictEqual(ARTEX_IMAGE_PINNED, true);
 
@@ -33,6 +34,9 @@ assert.ok(FLOATING.test(FLAMINGO_IMAGE));
 
 // Every built-in kCTF template image is pinned.
 for (const tpl of CHALLENGE_TEMPLATES) {
-  if (tpl.image) assert.ok(!FLOATING.test(tpl.image), `template ${tpl.id} floats: ${tpl.image}`);
+  if (tpl.image) {
+    assert.ok(!FLOATING.test(tpl.image), `template ${tpl.id} floats: ${tpl.image}`);
+    assert.match(tpl.image, EXACT_TAG, `template ${tpl.id} must carry an exact version tag: ${tpl.image}`);
+  }
 }
 console.log('✔ image pinning (R44/#74) assertions passed');
