@@ -44,6 +44,13 @@ export const OPENCTI_MAX_PUSH_OBJECTS = 100;
 export const OPENCTI_MAX_PUSH_BUNDLE_BYTES = 1024 * 1024;
 export const OPENCTI_PUSH_CONCURRENCY = 5;
 export const OPENCTI_MAX_PUSH_TIME_MS = 300000;
+// R34 residual: the indicator cache file was read and written unbounded —
+// a corrupt/hostile cache (or years of watermarked merges) could OOM the
+// matcher, which reads it on every CTI match. Reads stat-check the size
+// before parsing and cap the indicator list; writes refuse (leaving the
+// previous cache and watermark intact) rather than truncating silently.
+export const OPENCTI_MAX_CACHE_BYTES = 32 * 1024 * 1024;
+export const OPENCTI_MAX_CACHE_INDICATORS = 100000;
 
 const ME_QUERY = `query { me { id name user_email } }`;
 
@@ -411,9 +418,23 @@ export function readOpenCtiIndicatorCache() {
   const cacheFile = getOpenCtiCachePath();
   try {
     if (!fsSync.existsSync(cacheFile)) return null;
+    const stats = fsSync.statSync(cacheFile);
+    if (stats.size > OPENCTI_MAX_CACHE_BYTES) {
+      logger.warn('OPENCTI', `Ignoring oversized indicator cache ${cacheFile}: ${stats.size} bytes over the ${OPENCTI_MAX_CACHE_BYTES}-byte cap`);
+      return null;
+    }
     const parsed = JSON.parse(fsSync.readFileSync(cacheFile, 'utf8'));
     if (!parsed || !Array.isArray(parsed.indicators)) return null;
-    return parsed;
+    const indicators = parsed.indicators
+      .filter((ind) => ind && typeof ind === 'object' && !Array.isArray(ind))
+      .slice(0, OPENCTI_MAX_CACHE_INDICATORS);
+    return {
+      ...parsed,
+      syncedAt: typeof parsed.syncedAt === 'string' ? parsed.syncedAt : null,
+      url: typeof parsed.url === 'string' ? parsed.url : null,
+      count: indicators.length,
+      indicators
+    };
   } catch (err) {
     logger.warn('OPENCTI', `Ignoring unreadable indicator cache ${cacheFile}: ${err?.message || err}`);
     return null;
@@ -477,7 +498,13 @@ export async function syncOpenCtiIndicators(options = {}) {
     count: merged.length,
     indicators: merged
   };
-  await fs.writeFile(getOpenCtiCachePath(), JSON.stringify(cache, null, 2), { mode: 0o600, encoding: 'utf8' });
+  const serialized = JSON.stringify(cache, null, 2);
+  if (merged.length > OPENCTI_MAX_CACHE_INDICATORS || Buffer.byteLength(serialized, 'utf8') > OPENCTI_MAX_CACHE_BYTES) {
+    // Fail closed: keep the previous cache/watermark so the next sync
+    // retries from the same point instead of silently dropping IOCs.
+    throw new Error(`OpenCTI indicator cache would exceed bounds (${merged.length} indicators, ${Buffer.byteLength(serialized, 'utf8')} bytes; caps ${OPENCTI_MAX_CACHE_INDICATORS} / ${OPENCTI_MAX_CACHE_BYTES}); previous cache left intact`);
+  }
+  await fs.writeFile(getOpenCtiCachePath(), serialized, { mode: 0o600, encoding: 'utf8' });
   await fs.chmod(getOpenCtiCachePath(), 0o600).catch(() => {});
   logger.info('OPENCTI', `Synced ${count} indicator(s) from ${cfg.url} (cache now holds ${merged.length}, pruned ${pruned})`);
   return { ok: true, synced: count, count: merged.length, pruned, fullRefresh, hasMore, file: getOpenCtiCachePath(), syncedAt: cache.syncedAt, url: cfg.url };
@@ -491,7 +518,7 @@ export function matchOpenCtiIndicators(values = [], options = {}) {
   const cache = options.cache || readOpenCtiIndicatorCache();
   if (!cache) return [];
   const byValue = new Map();
-  for (const ind of cache.indicators) {
+  for (const ind of cache.indicators.slice(0, OPENCTI_MAX_CACHE_INDICATORS)) {
     if (!ind?.iocValue) continue;
     // Belt and braces with the sync prune (R31): a revoked indicator that
     // is still sitting in an older cache must never match.

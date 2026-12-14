@@ -8,6 +8,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/joshuacox/flamingo
+  # TODO(#74): no verifiable version tag (checked 2026-12-14).
   tag: "latest"
 
 config:

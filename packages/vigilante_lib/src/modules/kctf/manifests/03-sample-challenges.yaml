@@ -34,7 +34,7 @@ spec:
       spec:
         containers:
           - name: challenge
-            image: nginx:alpine
+            image: nginx:1.31.11-alpine
             env:
               - name: CTF_FLAG
                 value: "{{KCTF_FLAG:web-flag-leak}}"
@@ -62,7 +62,7 @@ spec:
     spec:
       containers:
         - name: challenge
-          image: nginx:alpine
+          image: nginx:1.31.11-alpine
           ports:
             - containerPort: 80
           env:
@@ -129,7 +129,7 @@ spec:
     spec:
       containers:
         - name: challenge
-          image: busybox:latest
+          image: busybox:1.38.0
           command: ["sh", "-c"]
           args:
             - |
@@ -202,7 +202,7 @@ spec:
     spec:
       containers:
         - name: challenge
-          image: busybox:latest
+          image: busybox:1.38.0
           command: ["sh", "-c"]
           args:
             - |
@@ -275,7 +275,7 @@ spec:
     spec:
       containers:
         - name: challenge
-          image: nginx:alpine
+          image: nginx:1.31.11-alpine
           ports:
             - containerPort: 80
           env:
@@ -342,7 +342,7 @@ spec:
     spec:
       containers:
         - name: challenge
-          image: nginx:alpine
+          image: nginx:1.31.11-alpine
           ports:
             - containerPort: 80
           env:
@@ -409,7 +409,7 @@ spec:
     spec:
       containers:
         - name: challenge
-          image: busybox:latest
+          image: busybox:1.38.0
           command: ["sh", "-c"]
           args:
             - |
@@ -482,7 +482,7 @@ spec:
     spec:
       containers:
         - name: challenge
-          image: busybox:latest
+          image: busybox:1.38.0
           command: ["sh", "-c"]
           args:
             - |
@@ -555,7 +555,7 @@ spec:
     spec:
       containers:
         - name: challenge
-          image: busybox:latest
+          image: busybox:1.38.0
           command: ["sh", "-c"]
           args:
             - |

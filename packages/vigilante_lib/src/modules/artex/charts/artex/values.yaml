@@ -2,7 +2,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/baarai/artex
-  tag: latest
+  tag: "0.7.1" # R44 (#74) pinned
   pullPolicy: IfNotPresent
 
 nameOverride: ""
@@ -17,7 +17,7 @@ postgresql:
   enabled: true
   image:
     repository: postgres
-    tag: "16-alpine"
+    tag: "16.16-alpine" # R44 (#74) pinned within 16 line
     pullPolicy: IfNotPresent
   database: artex
   username: artex

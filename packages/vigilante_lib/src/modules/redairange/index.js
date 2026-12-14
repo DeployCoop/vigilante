@@ -42,8 +42,8 @@ export class RedAiRangeModule extends BaseModule {
       mode: 'k8s-isolated-dind',
       hostDockerSocketMounted: false,
       socketTransport: 'unix:///var/run/dind/docker.sock',
-      appImage: 'erdemozgen/redairange:1',
-      dindImage: 'docker:27-dind',
+      appImage: 'erdemozgen/redairange:1.2.0', // R44 (#74): exact tag `1` resolved to (sha256:370666fd...)
+      dindImage: 'docker:27.5.1-dind', // R44 (#74): exact tag 27-dind resolved to (sha256:aa3df78e...)
       uiPort: 5002,
       stacksDir: '/opt/stacks',
       scenarioPorts: [11000, 11001, 11002, 11003, 11004, 11005, 11006],

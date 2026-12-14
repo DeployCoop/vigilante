@@ -10,14 +10,14 @@ ingress:
 
 image:
   repository: erdemozgen/redairange
-  tag: "1"
+  tag: "1.2.0" # R44 (#74) pinned
   pullPolicy: IfNotPresent
 
 dind:
   enabled: true
   image:
     repository: docker
-    tag: "27-dind"
+    tag: "27.5.1-dind" # R44 (#74) pinned
     pullPolicy: IfNotPresent
   storageDriver: overlay2
 

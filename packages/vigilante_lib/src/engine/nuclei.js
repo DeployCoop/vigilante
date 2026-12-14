@@ -12,6 +12,10 @@ import { saveEvidenceFile } from './evidence.js';
 import { calculateNistIncidentScore, generateNistIncidentRecord } from './nist.js';
 import { logger } from '../utils/logger.js';
 
+// R44 (#74): pinned to the exact release tag `latest` resolved to on
+// 2026-12-14 (Docker Hub digest sha256:582d5546...).
+export const NUCLEI_IMAGE = 'projectdiscovery/nuclei:v3.11.1';
+
 export const NUCLEI_PROFILES = [
   {
     id: 'cves',
@@ -89,7 +93,7 @@ export async function checkNucleiInstalled() {
     };
   } catch {
     try {
-      await execa('docker', ['image', 'inspect', 'projectdiscovery/nuclei:latest'], { timeout: 3000 });
+      await execa('docker', ['image', 'inspect', NUCLEI_IMAGE], { timeout: 3000 });
       return { installed: true, version: 'docker (projectdiscovery/nuclei)', runner: 'docker' };
     } catch {
       return { installed: false, version: 'offline / emulation fallback', runner: 'none' };
@@ -167,7 +171,7 @@ export async function runNucleiScan(target, profileId = 'cves', opts = {}) {
       findings = parseNucleiOutput(rawOutput);
     }
   } else if (tool.runner === 'docker') {
-    const args = ['run', '--rm', 'projectdiscovery/nuclei:latest', ...profile.buildArgs(target, opts)];
+    const args = ['run', '--rm', NUCLEI_IMAGE, ...profile.buildArgs(target, opts)];
     try {
       const res = await execa('docker', args);
       rawOutput = res.stdout;

@@ -1,5 +1,4 @@
 import fs from 'node:fs/promises';
-import fsSync from 'node:fs';
 import path from 'node:path';
 import { getVigilanteCtiDir, ensureVigilanteConfig } from './config.js';
 import { matchOpenCtiIndicators } from './opencti.js';
@@ -23,19 +22,85 @@ export const SAMPLE_MALICIOUS_DOMAINS = [
   'update-system-secure.biz'
 ];
 
+// R34 residual: cache files were read unbounded and unvalidated (a
+// corrupt or hostile feodo_ips.json / urlhaus_urls.json could OOM the
+// process or smuggle non-IP/non-URL entries into matching), and the
+// URLhaus cache had no TTL at all. Cache reads now stat-check the size
+// before parsing, expire after the TTL, and sanitize every entry;
+// oversized/stale/invalid caches are ignored and overwritten with a
+// bounded dataset on the next sync (that overwrite is the prune).
+export const MAX_CTI_CACHE_ITEMS = 100000;
+export const MAX_FEODO_CACHE_BYTES = 16 * 1024 * 1024;
+export const MAX_URLHAUS_CACHE_BYTES = 32 * 1024 * 1024;
+export const CTI_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const MAX_CACHED_URL_CHARS = 2048;
+
 /**
- * Fetch with timeout helper
+ * Sanitize a parsed Feodo cache / fetched IP list: strings that are
+ * real IPs only, deduped and capped. Non-arrays yield [].
+ * @param {unknown} value
+ * @returns {string[]}
  */
-async function fetchWithTimeout(url, timeoutMs = 3000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+export function sanitizeCachedIps(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string' || item.length > 45) continue;
+    const ip = item.trim();
+    if (net.isIP(ip) === 0 || seen.has(ip)) continue;
+    seen.add(ip);
+    out.push(ip);
+    if (out.length >= MAX_CTI_CACHE_ITEMS) break;
+  }
+  return out;
+}
+
+/**
+ * Sanitize a parsed URLhaus cache / fetched URL list: http(s) URLs
+ * only, length-capped, deduped and item-capped. Non-arrays yield [].
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function sanitizeCachedUrls(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string' || item.length > MAX_CACHED_URL_CHARS) continue;
+    const url = item.trim();
+    let parsed;
+    try { parsed = new URL(url); } catch { continue; }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    out.push(url);
+    if (out.length >= MAX_CTI_CACHE_ITEMS) break;
+  }
+  return out;
+}
+
+/**
+ * Read a JSON cache file only if it is fresh and within the size cap.
+ * Returns the parsed value, or null when the cache is missing, stale,
+ * oversized, or unparseable — callers then re-sync and overwrite it.
+ * @param {string} cacheFile
+ * @param {Object} [options]
+ * @param {number} [options.maxBytes]
+ * @param {number} [options.ttlMs]
+ * @returns {Promise<unknown|null>}
+ */
+export async function readBoundedJsonCache(cacheFile, { maxBytes = MAX_URLHAUS_CACHE_BYTES, ttlMs = CTI_CACHE_TTL_MS } = {}) {
   try {
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-    return res;
-  } catch (err) {
-    clearTimeout(timer);
-    throw err;
+    const stats = await fs.stat(cacheFile);
+    if (stats.size > maxBytes) {
+      logger.warn('CTI', `Ignoring oversized cache ${cacheFile}: ${stats.size} bytes over the ${maxBytes}-byte cap`);
+      return null;
+    }
+    if (Date.now() - stats.mtimeMs >= ttlMs) return null;
+    return JSON.parse(await fs.readFile(cacheFile, 'utf8'));
+  } catch {
+    return null;
   }
 }
 
@@ -51,17 +116,11 @@ export async function syncFeodoTrackerC2(options = {}) {
 
   let ips = [...SAMPLE_C2_IPS];
 
-  if (!options.forceRefresh && fsSync.existsSync(cacheFile)) {
-    try {
-      const stats = await fs.stat(cacheFile);
-      const ageHours = (Date.now() - stats.mtimeMs) / (1000 * 60 * 60);
-      if (ageHours < 12) {
-        const raw = await fs.readFile(cacheFile, 'utf8');
-        ips = JSON.parse(raw);
-      }
-    } catch {
-      // fallback
-    }
+  const cached = options.forceRefresh
+    ? []
+    : sanitizeCachedIps(await readBoundedJsonCache(cacheFile, { maxBytes: MAX_FEODO_CACHE_BYTES }));
+  if (cached.length > 0) {
+    ips = cached;
   } else {
     try {
       // R34: capped read (resp.json() buffered unbounded, timeout was
@@ -69,16 +128,16 @@ export async function syncFeodoTrackerC2(options = {}) {
       const text = await fetchTextCapped('https://feodotracker.abuse.ch/downloads/ipblocklist.json', 10000, 10 * 1024 * 1024);
       if (text) {
         const data = JSON.parse(text);
-        const fetchedIps = (Array.isArray(data) ? data : []).map(item => item.ip_address).filter(ip => net.isIP(String(ip)) !== 0).slice(0, 100000);
+        const fetchedIps = sanitizeCachedIps((Array.isArray(data) ? data : []).map(item => item?.ip_address));
         if (fetchedIps.length > 0) {
-          ips = Array.from(new Set([...ips, ...fetchedIps]));
+          ips = sanitizeCachedIps([...ips, ...fetchedIps]);
           logger.info('CTI', `Synchronized ${ips.length} C2 IPs from abuse.ch Feodo Tracker`);
         }
       }
     } catch (err) {
       logger.warn('CTI', `Feodo Tracker remote sync offline, using local/cached dataset: ${err.message}`);
     }
-    await fs.writeFile(cacheFile, JSON.stringify(ips, null, 2), 'utf8');
+    await fs.writeFile(cacheFile, JSON.stringify(ips, null, 2), { mode: 0o600, encoding: 'utf8' });
   }
 
   const indicatorObjects = ips.map(ip => ({ ip, indicator: ip, type: 'C2_IP', source: 'abuse.ch Feodo Tracker' }));
@@ -110,26 +169,24 @@ export async function syncUrlhausThreats(options = {}) {
     'http://update-system-secure.biz/payload.sh'
   ];
 
-  if (!options.forceRefresh && fsSync.existsSync(cacheFile)) {
-    try {
-      const raw = await fs.readFile(cacheFile, 'utf8');
-      urls = JSON.parse(raw);
-    } catch {
-      // fallback
-    }
+  const cached = options.forceRefresh
+    ? []
+    : sanitizeCachedUrls(await readBoundedJsonCache(cacheFile, { maxBytes: MAX_URLHAUS_CACHE_BYTES }));
+  if (cached.length > 0) {
+    urls = cached;
   } else {
     try {
       const text = await fetchTextCapped('https://urlhaus.abuse.ch/downloads/json_recent/', 10000, 32 * 1024 * 1024);
       if (text) {
         const data = JSON.parse(text);
-        const fetched = Object.values(data).flatMap(item => Array.isArray(item) ? item.map(u => u.url) : []).filter(u => typeof u === 'string' && /^https?:\/\//i.test(u)).slice(0, 100000);
-        if (fetched.length > 0) urls = Array.from(new Set([...urls, ...fetched]));
+        const fetched = sanitizeCachedUrls(Object.values(data).flatMap(item => Array.isArray(item) ? item.map(u => u?.url) : []));
+        if (fetched.length > 0) urls = sanitizeCachedUrls([...urls, ...fetched]);
         logger.info('CTI', `Synchronized ${urls.length} malicious URLs from abuse.ch URLhaus`);
       }
     } catch (err) {
       logger.warn('CTI', `URLhaus remote sync offline, using local dataset: ${err.message}`);
     }
-    await fs.writeFile(cacheFile, JSON.stringify(urls, null, 2), 'utf8');
+    await fs.writeFile(cacheFile, JSON.stringify(urls, null, 2), { mode: 0o600, encoding: 'utf8' });
   }
 
   const indicatorObjects = urls.map(u => ({ url: u, indicator: u, type: 'MALICIOUS_URL', source: 'abuse.ch URLhaus' }));
@@ -239,9 +296,7 @@ export async function matchCtiIndicators(indicatorsInput = [], options = {}) {
 
 // R34: the ET Open ruleset is ~25MB today, so the download cap must exceed
 // it — 32 MiB leaves headroom while still bounding a runaway or hostile
-// response. fetchWithTimeout's other callers (Feodo/URLhaus) are NOT given
-// this cap: URLhaus payloads can be multi-MB and a shared default would
-// break them.
+// response. Feodo/URLhaus pass their own caps to fetchTextCapped.
 export const MAX_SURICATA_RULES_BYTES = 32 * 1024 * 1024;
 
 /**
@@ -335,9 +390,53 @@ export function validateSuricataRulesContent(content) {
   return badLines;
 }
 
+export const ET_OPEN_RULES_URL = 'https://rules.emergingthreats.net/open/suricata-7.0.0/emerging-all.rules';
+export const ET_RULES_SHA256_ENV = 'VIGILANTE_ET_RULES_SHA256';
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+/**
+ * Verify ruleset content against an optional operator-pinned SHA-256
+ * (R34 residual). ET Open publishes no SHA-256 for emerging-all.rules
+ * (only MD5 files for the tar/zip archives, same-origin), so there is
+ * no upstream checksum to check by default — an operator who has
+ * vetted a ruleset out of band can pin its hash via
+ * options.expectedSha256 or $VIGILANTE_ET_RULES_SHA256 and any
+ * mismatch (or a malformed pin) fails closed to the baseline.
+ * Pure: no I/O, safe to unit-test.
+ * @param {string|Buffer} content
+ * @param {string|null|undefined} expected Pin; empty/null = not configured
+ * @returns {{configured: boolean, validFormat: boolean, matched: boolean|null,
+ *   sha256: string|null, expectedSha256: string|null, error: string|null}}
+ */
+export function verifyRulesSha256(content, expected) {
+  const sha256 = (typeof content === 'string' || Buffer.isBuffer(content))
+    ? crypto.createHash('sha256').update(content).digest('hex')
+    : null;
+  if (expected === undefined || expected === null || String(expected).trim() === '') {
+    return { configured: false, validFormat: true, matched: null, sha256, expectedSha256: null, error: null };
+  }
+  const pin = String(expected).trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(pin)) {
+    return { configured: true, validFormat: false, matched: false, sha256, expectedSha256: null, error: 'Pinned ET rules SHA-256 is malformed (expected 64 hex characters); refusing remote ruleset' };
+  }
+  const matched = sha256 !== null
+    && crypto.timingSafeEqual(Buffer.from(sha256, 'hex'), Buffer.from(pin, 'hex'));
+  return {
+    configured: true,
+    validFormat: true,
+    matched,
+    sha256,
+    expectedSha256: pin,
+    error: matched ? null : 'Downloaded ET ruleset SHA-256 does not match the pinned hash; refusing remote ruleset'
+  };
+}
+
 /**
  * Download or update Emerging Threats (ET Open) rules for Suricata
  * @param {Object} [options]
+ * @param {string} [options.expectedSha256] Optional pinned SHA-256 of the
+ *   remote ruleset (else $VIGILANTE_ET_RULES_SHA256); mismatch or a
+ *   malformed pin fails closed to the baseline ruleset.
  * @returns {Promise<Object>}
  */
 export async function updateSuricataRules(options = {}) {
@@ -357,37 +456,87 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
   let source = 'baseline';
   let validated = false;
   let status = 'fallback';
-  try {
-    // R34: capped download (the old fetchWithTimeout + resp.text() read
-    // the whole body unbounded) + structural validation before anything
-    // is written to disk. A bad or oversized payload falls back to the
-    // baseline instead of landing an unparseable ruleset. No published
-    // checksum exists for the ET Open feed, so validation is the check.
-    // Timeout raised 2500ms -> 10000ms: a ~25MB ruleset cannot arrive
-    // inside 2.5s on most links, so the old value made remote sync
-    // nearly unreachable.
-    const text = await fetchTextCapped('https://rules.emergingthreats.net/open/suricata-7.0.0/emerging-all.rules', 10000, MAX_SURICATA_RULES_BYTES);
-    if (text && text.length > 1000) {
-      const badLines = validateSuricataRulesContent(text);
-      if (badLines.length === 0) {
-        ruleContent = text;
-        source = 'remote';
-        validated = true;
-        status = 'synced';
-        logger.info('CTI', `Updated Suricata signatures (${(text.length / 1024).toFixed(1)} KB)`);
+  let error = null;
+  let fetchedAt = null;
+  let remoteSha256 = null;
+  // Optional operator pin (see verifyRulesSha256). A malformed pin
+  // fails closed before any download: a typo'd pin must never silently
+  // degrade to "no pin".
+  const pin = options.expectedSha256 ?? process.env[ET_RULES_SHA256_ENV];
+  const pinCheck = verifyRulesSha256('', pin);
+  const pinConfigured = pinCheck.configured;
+  let pinMatched = null;
+  let attemptedRemote = false;
+  if (pinConfigured && !pinCheck.validFormat) {
+    pinMatched = false;
+    error = pinCheck.error;
+    logger.warn('CTI', `${error}; using baseline rule set`);
+  } else {
+    try {
+      // R34: capped download (the old unbounded resp.text() read the
+      // whole body) + structural validation + optional pinned-hash
+      // check before anything is written to disk. A bad, oversized, or
+      // pin-mismatched payload falls back to the baseline instead of
+      // landing an unvetted ruleset; the mismatched remote content is
+      // never written. Timeout 10000ms: a ~25MB ruleset cannot arrive
+      // inside the old 2.5s on most links.
+      attemptedRemote = true;
+      const text = await fetchTextCapped(ET_OPEN_RULES_URL, 10000, MAX_SURICATA_RULES_BYTES);
+      if (text && text.length > 1000) {
+        fetchedAt = new Date().toISOString();
+        const verification = verifyRulesSha256(text, pin);
+        remoteSha256 = verification.sha256;
+        pinMatched = verification.matched;
+        const badLines = validateSuricataRulesContent(text);
+        if (pinConfigured && !verification.matched) {
+          error = verification.error;
+          logger.warn('CTI', `${error} (remote sha256 ${remoteSha256}); using baseline rule set`);
+        } else if (badLines.length === 0) {
+          ruleContent = text;
+          source = 'remote';
+          validated = true;
+          status = 'synced';
+          logger.info('CTI', `Updated Suricata signatures (${(text.length / 1024).toFixed(1)} KB)`);
+        } else {
+          error = `ET ruleset failed structural validation (${badLines.length} bad lines, first: ${badLines.slice(0, 5).join(',')})`;
+          logger.warn('CTI', `${error}; using baseline rule set`);
+        }
       } else {
-        logger.warn('CTI', `ET ruleset failed validation (${badLines.length} bad lines, first: ${badLines.slice(0, 5).join(',')}); using baseline rule set`);
+        error = 'ET rules download failed, was oversized, or was implausibly small; using baseline rule set';
+        logger.warn('CTI', error);
       }
+    } catch (err) {
+      error = `Remote ET Open rules download failed: ${err.message}`;
+      logger.warn('CTI', `${error}; using baseline rule set`);
     }
-  } catch (err) {
-    logger.warn('CTI', `Remote ET Open rules download failed, using baseline rule set: ${err.message}`);
   }
 
   await fs.writeFile(rulesFile, ruleContent, { mode: 0o600, encoding: 'utf8' });
-  // R34 integrity record: no upstream checksum is published, so pin the
-  // SHA-256 of what was validated/written in a sidecar for later audit.
+  // R34 integrity record: pin the SHA-256 of what was validated/written
+  // in a sidecar for later audit, plus a provenance JSON recording where
+  // the written ruleset came from and how the pin check went. On a
+  // rejected remote payload, remoteSha256 records what was refused.
   const rulesSha256 = crypto.createHash('sha256').update(ruleContent).digest('hex');
+  const sizeBytes = Buffer.byteLength(ruleContent, 'utf8');
   await fs.writeFile(`${rulesFile}.sha256`, `${rulesSha256}  suricata-et-open.rules\n`, { mode: 0o600, encoding: 'utf8' }).catch(() => {});
+  const provenance = {
+    source,
+    sourceUrl: source === 'remote' ? ET_OPEN_RULES_URL : null,
+    attemptedSourceUrl: attemptedRemote ? ET_OPEN_RULES_URL : null,
+    fetchedAt,
+    writtenAt: new Date().toISOString(),
+    sha256: rulesSha256,
+    remoteSha256,
+    bytes: sizeBytes,
+    validated,
+    status,
+    pinConfigured,
+    pinMatched,
+    expectedSha256: pinCheck.expectedSha256,
+    error
+  };
+  const provenanceFile = `${rulesFile}.provenance.json`;
+  await fs.writeFile(provenanceFile, `${JSON.stringify(provenance, null, 2)}\n`, { mode: 0o600, encoding: 'utf8' }).catch(() => {});
 
   // Count rules
   const ruleLines = ruleContent.split('\n').filter(l => l.trim().startsWith('alert ') || l.trim().startsWith('drop '));
@@ -396,11 +545,17 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
     filePath: rulesFile,
     rulesPath: rulesFile,
     ruleCount: ruleLines.length > 0 ? ruleLines.length : 4,
-    sizeBytes: Buffer.byteLength(ruleContent, 'utf8'),
-    updatedAt: new Date().toISOString(),
+    sizeBytes,
+    updatedAt: provenance.writtenAt,
     status,
     source,
+    sourceUrl: provenance.sourceUrl,
+    fetchedAt,
     validated,
-    sha256: rulesSha256
+    sha256: rulesSha256,
+    pinConfigured,
+    pinMatched,
+    error,
+    provenanceFile
   };
 }

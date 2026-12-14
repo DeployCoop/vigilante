@@ -15,12 +15,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const ARTEX_CHART_VERSION = '0.1.0';
-// TODO(V04): pin by digest once a verifiable upstream digest/tag is confirmed
-// (chart appVersion claims 0.7.1 but the published tag was not verifiable in
-// the 2026-12-14 audit). Do not invent a digest. Until then installs pull
-// :latest -- see docs/ARTEX.md.
-export const ARTEX_IMAGE = 'ghcr.io/baarai/artex:latest';
-export const ARTEX_IMAGE_PINNED = false;
+// R44 (#74): pinned to 0.7.1, the current upstream release (2026-12-01,
+// matches chart appVersion); upstream publishes multi-arch GHCR images
+// under version tags from 0.7.1. See docs/ARTEX.md.
+export const ARTEX_IMAGE = 'ghcr.io/baarai/artex:0.7.1';
+export const ARTEX_IMAGE_PINNED = true;
 
 const SYSTEM_NAMESPACES = new Set(['kube-system', 'kube-public', 'kube-node-lease']);
 const HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/i;

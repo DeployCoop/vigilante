@@ -275,7 +275,7 @@ postgresql:
   enabled: true
   image:
     repository: postgres
-    tag: "16-alpine"
+    tag: "16.16-alpine" # R44 (#74) pinned within 16 line
     pullPolicy: IfNotPresent
   auth:
     database: deeptempo_soc
@@ -349,7 +349,7 @@ redis:
   enabled: true
   image:
     repository: redis
-    tag: "7-alpine"
+    tag: "7.4.12-alpine" # R44 (#74) pinned within 7 line
     pullPolicy: IfNotPresent
   service:
     port: 6379
@@ -411,7 +411,7 @@ dbInit:
   image:
     # Uses the same image as Postgres so psql is available.
     repository: postgres
-    tag: "16-alpine"
+    tag: "16.16-alpine" # R44 (#74) pinned within 16 line
     pullPolicy: IfNotPresent
   # Explicit ordering — files added under infra/database/init/ will NOT auto-run.
   # Update this list when new init SQL lands.
@@ -832,6 +832,7 @@ otelCollector:
   # Upstream chart requires image.repository to be set explicitly.
   image:
     repository: otel/opentelemetry-collector-contrib
+    tag: "0.167.0" # R44 (#74): was untagged (=latest); exact current tag (sha256:f563e1c9...)
   # Default pipeline dumps everything to stdout for debugging — swap in
   # Jaeger / Prometheus / Datadog exporters once the collector is producing data.
   config:
@@ -916,7 +917,7 @@ splunk:
   enabled: false
   image:
     repository: splunk/splunk
-    tag: "latest"
+    tag: "10.6.2" # R44 (#74): exact tag latest resolved to (sha256:45c8805d...)
     pullPolicy: IfNotPresent
   auth:
     # Pre-created Secret with key SPLUNK_PASSWORD — overrides .password
@@ -939,7 +940,7 @@ pgadmin:
   enabled: false
   image:
     repository: dpage/pgadmin4
-    tag: "latest"
+    tag: "9.20.0" # R44 (#74): exact tag latest resolved to (sha256:be5b963a...)
     pullPolicy: IfNotPresent
   auth:
     email: "admin@vigil.local"

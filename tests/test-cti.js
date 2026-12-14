@@ -1,12 +1,21 @@
 import assert from 'node:assert';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import {
   syncFeodoTrackerC2,
   syncUrlhausThreats,
   matchCtiIndicators,
   updateSuricataRules,
   validateSuricataRulesContent,
-  fetchTextCapped
+  fetchTextCapped,
+  verifyRulesSha256,
+  sanitizeCachedIps,
+  sanitizeCachedUrls,
+  readBoundedJsonCache,
+  MAX_CTI_CACHE_ITEMS
 } from '../src/engine/cti.js';
 
 async function runTests() {
@@ -122,7 +131,86 @@ async function runTests() {
     });
   });
 
-  console.log('🎉 ALL 6 CTI & FEED SYNC TESTS PASSED SUCCESSFULLY!\n');
+  // Test 7: R34 residual — pinned ET rules SHA-256 verification (pure)
+  const rulesText = 'alert tcp any any -> any any (msg:"T"; sid:1; rev:1;)\n';
+  const goodPin = crypto.createHash('sha256').update(rulesText).digest('hex');
+  const match = verifyRulesSha256(rulesText, goodPin);
+  assert.strictEqual(match.configured, true);
+  assert.strictEqual(match.validFormat, true);
+  assert.strictEqual(match.matched, true);
+  assert.strictEqual(match.sha256, goodPin);
+  assert.strictEqual(match.error, null);
+  assert.strictEqual(verifyRulesSha256(rulesText, goodPin.toUpperCase()).matched, true, 'Uppercase pin must match');
+  const mismatch = verifyRulesSha256(rulesText, '0'.repeat(64));
+  assert.strictEqual(mismatch.matched, false, 'Wrong pin must not match');
+  assert(mismatch.error && mismatch.error.includes('does not match'));
+  for (const badPin of ['not-a-hash', 'abc123', 'g'.repeat(64), goodPin.slice(1)]) {
+    const malformed = verifyRulesSha256(rulesText, badPin);
+    assert.strictEqual(malformed.configured, true);
+    assert.strictEqual(malformed.validFormat, false, `Malformed pin ${badPin} must be flagged`);
+    assert.strictEqual(malformed.matched, false, 'Malformed pin must fail closed');
+    assert.strictEqual(malformed.expectedSha256, null, 'Malformed pin must not be echoed as expected hash');
+  }
+  const unpinned = verifyRulesSha256(rulesText, undefined);
+  assert.strictEqual(unpinned.configured, false);
+  assert.strictEqual(unpinned.matched, null);
+  assert.strictEqual(unpinned.sha256, goodPin);
+  console.log('✔ Test 7 passed: verifyRulesSha256 matches a correct pin (any case), rejects mismatch and malformed pins fail-closed, and reports unconfigured when no pin is set.');
+
+  // Test 8: R34 residual — malformed pin fails closed to baseline, with provenance
+  const pinned = await updateSuricataRules({ expectedSha256: 'not-a-hash' });
+  assert.strictEqual(pinned.source, 'baseline', 'Malformed pin must never land remote rules');
+  assert.strictEqual(pinned.status, 'fallback');
+  assert.strictEqual(pinned.validated, false);
+  assert.strictEqual(pinned.pinConfigured, true);
+  assert.strictEqual(pinned.pinMatched, false);
+  assert(pinned.error && pinned.error.includes('malformed'), 'Error field must explain the pin failure');
+  const provenance = JSON.parse(await fs.readFile(pinned.provenanceFile, 'utf8'));
+  assert.strictEqual(provenance.source, 'baseline');
+  assert.strictEqual(provenance.sourceUrl, null);
+  assert.strictEqual(provenance.attemptedSourceUrl, null, 'Malformed pin must fail before any download attempt');
+  assert.strictEqual(provenance.sha256, pinned.sha256);
+  assert.strictEqual(provenance.bytes, pinned.sizeBytes);
+  assert.strictEqual(provenance.pinConfigured, true);
+  assert.strictEqual(provenance.pinMatched, false);
+  assert.strictEqual(provenance.expectedSha256, null);
+  console.log('✔ Test 8 passed: malformed ET pin falls back to baseline before downloading, reports pinConfigured/pinMatched/error, and writes a provenance sidecar.');
+
+  // Test 9: R34 residual — cache sanitizers and bounded cache reads
+  assert.deepStrictEqual(
+    sanitizeCachedIps(['1.2.3.4', 'not-an-ip', 42, null, '1.2.3.4', ' 5.6.7.8 ', '999.1.1.1']),
+    ['1.2.3.4', '5.6.7.8'],
+    'Only deduped real IPs survive cache sanitization'
+  );
+  assert.deepStrictEqual(sanitizeCachedIps('1.2.3.4'), [], 'Non-array IP cache yields []');
+  assert.deepStrictEqual(sanitizeCachedIps(null), [], 'Missing IP cache yields []');
+  const manyIps = Array.from({ length: MAX_CTI_CACHE_ITEMS + 5 }, (_, i) => `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`);
+  assert.strictEqual(sanitizeCachedIps(manyIps).length, MAX_CTI_CACHE_ITEMS, 'IP cache is item-capped');
+  assert.deepStrictEqual(
+    sanitizeCachedUrls(['http://evil.example/x', 'https://evil.example/y', 'javascript:alert(1)', 'ftp://evil.example/z', 'not a url', 42, 'http://evil.example/x']),
+    ['http://evil.example/x', 'https://evil.example/y'],
+    'Only deduped http(s) URLs survive cache sanitization'
+  );
+  assert.deepStrictEqual(sanitizeCachedUrls({ url: 'http://evil.example/x' }), [], 'Non-array URL cache yields []');
+
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-cti-cache-'));
+  try {
+    const cacheFile = path.join(cacheDir, 'feodo_ips.json');
+    await fs.writeFile(cacheFile, JSON.stringify(['1.2.3.4']), 'utf8');
+    assert.deepStrictEqual(await readBoundedJsonCache(cacheFile, { maxBytes: 1024 }), ['1.2.3.4'], 'Fresh bounded cache is read');
+    assert.strictEqual(await readBoundedJsonCache(cacheFile, { maxBytes: 4 }), null, 'Oversized cache file is ignored, not parsed');
+    const stale = new Date(Date.now() - 13 * 60 * 60 * 1000);
+    await fs.utimes(cacheFile, stale, stale);
+    assert.strictEqual(await readBoundedJsonCache(cacheFile, { maxBytes: 1024 }), null, 'Stale cache (past TTL) is ignored');
+    await fs.writeFile(cacheFile, '{corrupt', 'utf8');
+    assert.strictEqual(await readBoundedJsonCache(cacheFile, { maxBytes: 1024 }), null, 'Corrupt cache is ignored');
+    assert.strictEqual(await readBoundedJsonCache(path.join(cacheDir, 'missing.json'), { maxBytes: 1024 }), null, 'Missing cache is ignored');
+  } finally {
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+  console.log('✔ Test 9 passed: cache sanitizers keep only deduped IPs/http(s) URLs under the item cap, and bounded cache reads ignore oversized, stale, corrupt, and missing files.');
+
+  console.log('🎉 ALL 9 CTI & FEED SYNC TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {
