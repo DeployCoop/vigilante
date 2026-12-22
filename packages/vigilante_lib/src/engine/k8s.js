@@ -243,19 +243,19 @@ export async function safeKubectlApply(yamlContent, options = {}) {
  * @param {Object} [options] - Options
  */
 export async function ensureNamespace(namespace = 'default', options = {}) {
-  // AB-17: resolve/validate the named cluster first, even for
-  // 'default', so a missing/unnamed context fails closed instead of
-  // silently creating the namespace on the ambient cluster.
+  // Validate the name before resolving any cluster: an invalid name is
+  // rejected on its own terms (S9 — the UI sanitizer's contract is
+  // enforced at the engine boundary), not masked by the ambient-context
+  // error from cluster resolution. Valid names still resolve the named
+  // cluster first (AB-17), even for 'default', so a missing/unnamed
+  // context fails closed instead of silently creating the namespace on
+  // the ambient cluster.
+  if (namespace && namespace !== 'default' && !isValidDnsLabel(namespace)) {
+    throw new Error(`Invalid namespace '${namespace}': expected a DNS label (lowercase alphanumerics and '-', 1-63 chars, starting and ending with an alphanumeric).`);
+  }
   const { ctxArgs, kubeEnv } = await resolveKubeContextOptions(options, 'ensureNamespace');
   if (!namespace || namespace === 'default') {
     return;
-  }
-
-  // A namespace is a DNS label: reject names kubectl would refuse (or
-  // that arrived unsanitized from UI input) with a clear error instead
-  // of passing them verbatim to kubectl create.
-  if (!isValidDnsLabel(namespace)) {
-    throw new Error(`Invalid namespace '${namespace}': expected a DNS label (lowercase alphanumerics and '-', 1-63 chars, starting and ending with an alphanumeric).`);
   }
 
   const { onLog = null, timeoutMs = KUBECTL_TIMEOUT_MS } = options;

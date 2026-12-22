@@ -241,7 +241,7 @@ console.log('✔ Group 6 passed: config dir resolution is stable and theme color
     kubectl: '#!/bin/sh\nif [ "$1" = "get" ]; then echo \'Error from server (NotFound): namespaces "valid-ns-1" not found\' >&2; exit 1; fi\nexit 0\n'
   });
   await withPath(stubDir, async () => {
-    await ensureNamespace('valid-ns-1'); // must not throw
+    await ensureNamespace('valid-ns-1', { allowAmbient: true }); // must not throw (stub kubectl, no cluster)
   });
 }
 console.log('✔ Group 7 passed: ensureNamespace validates DNS labels; valid names proceed.');
