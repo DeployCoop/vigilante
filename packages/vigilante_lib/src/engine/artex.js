@@ -240,16 +240,18 @@ function assertScopeEntryAllowed(entry, label, { allowWildcard = false } = {}) {
       || bareHost.includes('%')) {
     throw new Error(`ARTEX ${label} host '${host}' uses a non-canonical address encoding`);
   }
+  const ip = parseIpv4(bareHost);
+  // CIDR breadth is checked before the metadata-host rejection so an
+  // entry that violates both (e.g. 0.0.0.0/0) surfaces the breadth
+  // error; either way the entry is rejected.
+  if (ip !== null && cidr !== null) {
+    if (cidr > 32) throw new Error(`ARTEX ${label} has invalid CIDR prefix /${cidr}`);
+    if (cidr < 16) throw new Error(`ARTEX ${label} CIDR /${cidr} is too broad (minimum /16); enumerate narrower ranges`);
+  }
   if (BLOCKED_HOSTS.has(bareHost) || isBlockedIpLiteral(bareHost)) {
     throw new Error(`ARTEX ${label} must not target cloud metadata/link-local host '${host}'`);
   }
-  const ip = parseIpv4(bareHost);
-  if (ip !== null) {
-    if (cidr !== null) {
-      if (cidr > 32) throw new Error(`ARTEX ${label} has invalid CIDR prefix /${cidr}`);
-      if (cidr < 16) throw new Error(`ARTEX ${label} CIDR /${cidr} is too broad (minimum /16); enumerate narrower ranges`);
-    }
-  } else if (cidr !== null) {
+  if (ip === null && cidr !== null) {
     throw new Error(`ARTEX ${label} CIDR entries must be IPv4`);
   }
   return parsed;
