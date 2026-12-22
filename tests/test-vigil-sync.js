@@ -536,13 +536,16 @@ async function runTests() {
     assert.equal(dryRes.deactivated, 1);
     assert.equal(scimMock.state.mutations, mutBeforePass2);
 
-    // Pass 4: Apply real sync (create dave, update alice, deactivate bob)
+    // Pass 4: Apply real sync (create dave, update alice, deactivate bob).
+    // Deactivating 1 of 2 is exactly 50%, which FG-11 refuses unless
+    // the removal is deliberate -- this fixture pass is one.
     const applyRes = await reconcileLdapUsersToVigilScim({
       scimBaseUrl: scimMock.baseUrl,
       scimToken: 'scim-secret-token',
       baseDN: 'dc=axonwall,dc=local',
       ldapUsers: nextUsers,
-      ldapGroups: nextGroups
+      ldapGroups: nextGroups,
+      forceMassDeactivation: true
     });
     assert.equal(applyRes.created, 1);
     assert.equal(applyRes.updated, 1);
@@ -562,12 +565,14 @@ async function runTests() {
     // Pass 6: Last-manager 409 guard emits warning without failing sync
     const aliceRecord = Array.from(scimMock.state.users.values()).find(u => u.externalId === encodeDexSubject('alice'));
     scimMock.state.lastManagerIds.add(aliceRecord.id);
+    // Same FG-11 note as Pass 4: removing 2 of 3 here is deliberate.
     const guardRes = await reconcileLdapUsersToVigilScim({
       scimBaseUrl: scimMock.baseUrl,
       scimToken: 'scim-secret-token',
       baseDN: 'dc=axonwall,dc=local',
       ldapUsers: [nextUsers[1]],
-      ldapGroups: { vigil: ['dave'], 'axonwall-readonly': ['dave'] }
+      ldapGroups: { vigil: ['dave'], 'axonwall-readonly': ['dave'] },
+      forceMassDeactivation: true
     });
     assert.ok(guardRes.warnings.some(w => w.includes('409')));
   } finally {
