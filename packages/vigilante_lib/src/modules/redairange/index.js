@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { BaseModule } from '../base.js';
 import { execStream } from '../../utils/exec.js';
 import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
+import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv, resolveClusterContext, getModuleHelmStatus } from '../../engine/k8s.js';
 import { resolveChartValuesArgs } from '../../engine/helm.js';
 import {
   REDAIRANGE_SCENARIOS,
@@ -75,6 +75,7 @@ export class RedAiRangeModule extends BaseModule {
     clusterName = 'vigilante-dev',
     namespace = null,
     onLog = null,
+    provider = null,
     options = {}
   } = {}) {
     const targetNamespace = namespace || options?.namespace || this.namespace;
@@ -84,9 +85,15 @@ export class RedAiRangeModule extends BaseModule {
     const ingressHost = isStandardNs ? `redairange.${domain}` : `${targetNamespace}-redairange.${domain}`;
 
     if (onLog) {
-      onLog(`[redairange] Preparing namespace '${targetNamespace}' on cluster '${clusterName}' (isolated DinD sidecar, zero host docker.sock)...`);
+      onLog(`[redairange] Preparing namespace '${targetNamespace}' on cluster '${clusterName}' (${options?.enableDind === true ? 'privileged DinD sidecar explicitly enabled, zero host docker.sock' : 'DinD sidecar disabled — opt in with options.enableDind'})...`);
     }
-    await ensureNamespace(targetNamespace, { onLog });
+    // AB-14/FG-1/NEW-3: resolve the named cluster ONCE, fail-closed;
+    // thread ctxArgs+kubeEnv through namespace/TLS/helm. Provider
+    // may arrive top-level or in options (AB-15).
+    const resolvedProvider = provider || options?.provider || null;
+    const kubeEnv = getKubeExecutionEnv();
+    const { ctxArgs, context: kubeContext } = await resolveClusterContext(clusterName, resolvedProvider, kubeEnv);
+    await ensureNamespace(targetNamespace, { onLog, clusterName, provider: resolvedProvider, ctxArgs, kubeEnv, requireContext: true });
 
     if (certPath && keyPath) {
       if (onLog) {
@@ -96,7 +103,12 @@ export class RedAiRangeModule extends BaseModule {
         namespace: targetNamespace,
         secretName: targetTlsSecret,
         certPath,
-        keyPath
+        keyPath,
+        clusterName,
+        provider: resolvedProvider,
+        ctxArgs,
+        kubeEnv,
+        requireContext: true
       });
     }
 
@@ -125,13 +137,19 @@ export class RedAiRangeModule extends BaseModule {
       releaseName, chartPath,
       '--version', REDAIRANGE_CHART_VERSION,
       '--namespace', targetNamespace,
+      '--kube-context', kubeContext,
       ...valuesArgs,
+      // FG-17: privileged DinD is opt-in only. Without the explicit
+      // option the sidecar is forced off, overriding chart/values
+      // defaults; with it, the chart's acknowledge gate is satisfied.
+      '--set', `dind.enabled=${options?.enableDind === true}`,
+      '--set', `dind.acknowledgePrivileged=${options?.enableDind === true}`,
       '--set', `ingress.hosts[0].host=${ingressHost}`,
       '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
       '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
     ];
 
-    await execStream('helm', helmArgs, { onLog, env: getKubeExecutionEnv() });
+    await execStream('helm', helmArgs, { onLog, env: kubeEnv });
 
     if (onLog) {
       onLog(`[redairange] Successfully deployed RedAiRange in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
@@ -142,123 +160,85 @@ export class RedAiRangeModule extends BaseModule {
   /**
    * Uninstall RedAiRange and clean up isolated DinD resources & PVCs.
    */
-  async uninstall({
-    clusterName = 'vigilante-dev',
-    namespace = null,
-    onLog = null,
-    deleteNamespace = false,
-    provider = null
-  } = {}) {
+  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'redairange';
     const releaseName = isStandardNs ? 'redairange' : `${targetNamespace}-redairange`;
+    // AB-14: resolve the named cluster first, fail-closed; uninstall
+    // failures propagate (never swallowed as success).
+    const resolvedProvider = provider || options?.provider || null;
     const kubeEnv = getKubeExecutionEnv();
-    // Resolve lazily inside the PVC try: a context failure must not throw
-    // out of best-effort uninstall. ctxArgs stays [] then, and the kubectl
-    // calls below fail the same way and are ignored, as before.
-    let ctxArgs = [];
-
-    if (onLog) onLog(`[redairange] Uninstalling RedAiRange from namespace '${targetNamespace}'...`);
+    const { ctxArgs, context: kubeContext } = await resolveClusterContext(clusterName, resolvedProvider, kubeEnv);
+    const errors = [];
+    const steps = { helm: 'pending', namespace: 'skipped' };
+    if (onLog) onLog(`[redairange] Uninstalling from namespace '${targetNamespace}' on cluster '${clusterName}' (context '${kubeContext}')...`);
     try {
-      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace], { env: kubeEnv });
-    } catch {
-      // Ignore if already uninstalled
-    }
-
-    try {
-      ctxArgs = await getClusterContextArgs(clusterName, provider);
-      await execa(
-        'kubectl',
-        [
-          'delete', 'pvc',
-          '-n', targetNamespace,
-          '-l', 'app.kubernetes.io/name=redairange',
-          '--ignore-not-found=true',
-          ...ctxArgs
-        ],
-        { env: kubeEnv }
-      );
-    } catch {
-      // Ignore if cluster unreachable
-    }
-
-    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
-      if (onLog) onLog(`[redairange] Deleting namespace '${targetNamespace}'...`);
-      try {
-        await execa(
-          'kubectl',
-          ['delete', 'namespace', targetNamespace, '--timeout=60s', ...ctxArgs],
-          { env: kubeEnv }
-        );
-      } catch {
-        // Ignore if already deleted
+      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace, '--kube-context', kubeContext], { env: kubeEnv });
+      steps.helm = 'done';
+    } catch (err) {
+      if (/release: not found|not found/i.test(`${err.stderr || ''} ${err.message || ''}`)) {
+        steps.helm = 'absent';
+      } else {
+        steps.helm = 'failed';
+        errors.push(`helm uninstall failed: ${err.message}`);
       }
     }
+
+    try {
+      await execa('kubectl', [...ctxArgs, 'delete', 'pvc', '-n', targetNamespace,
+        '-l', 'app.kubernetes.io/name=redairange', '--ignore-not-found=true'], { env: kubeEnv });
+      steps.pvc = 'done';
+    } catch (err) {
+      steps.pvc = 'failed';
+      errors.push(`PVC delete failed: ${err.message}`);
+    }
+    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
+      if (steps.helm === 'failed') {
+        steps.namespace = 'skipped-helm-failed';
+      } else {
+        if (onLog) onLog(`[redairange] Deleting namespace '${targetNamespace}'...`);
+        try {
+          await execa('kubectl', [...ctxArgs, 'delete', 'namespace', targetNamespace, '--timeout=60s'], { env: kubeEnv });
+          steps.namespace = 'done';
+        } catch (err) {
+          if (/notfound|not found/i.test(`${err.stderr || ''} ${err.message || ''}`)) {
+            steps.namespace = 'absent';
+          } else {
+            steps.namespace = 'failed';
+            errors.push(`namespace delete failed: ${err.message}`);
+          }
+        }
+      }
+    }
+    const result = { success: errors.length === 0, ok: errors.length === 0, namespace: targetNamespace, releaseName, clusterName, context: kubeContext, steps, errors };
+    if (errors.length) {
+      const err = new Error(`redairange uninstall incomplete: ${errors.join('; ')}`);
+      err.result = result;
+      throw err;
+    }
+    return result;
   }
 
   /**
    * Check deployment status of RedAiRange (supports both k3d and k3s contexts).
    */
-  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null } = {}) {
+  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
-    const kubeEnv = getKubeExecutionEnv();
-
-    try {
-      // Resolve inside the try so a context failure returns Not Installed
-      // (the catch below) instead of throwing out of a status call.
-      const ctxArgs = await getClusterContextArgs(clusterName, provider);
-      const { stdout: podsJson } = await execa(
-        'kubectl',
-        [
-          'get', 'pods',
-          '-n', targetNamespace,
-          '-l', 'app.kubernetes.io/name=redairange',
-          '--request-timeout=3s',
-          '-o', 'json',
-          ...ctxArgs
-        ],
-        { env: kubeEnv }
-      );
-
-      const parsed = JSON.parse(podsJson);
-      const pods = (parsed.items || []).map((p) => ({
-        name: p.metadata.name,
-        namespace: p.metadata.namespace || targetNamespace,
-        phase: p.status.phase,
-        ready: p.status.containerStatuses?.every((c) => c.ready) || false,
-        containers: (p.status.containerStatuses || []).map((c) => ({
-          name: c.name,
-          ready: c.ready,
-          restarts: c.restartCount
-        })),
-        restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
-      }));
-
-      const isInstalled = pods.length > 0;
-      const allReady = isInstalled && pods.every((p) => p.ready || p.phase === 'Succeeded');
-
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: isInstalled,
-        status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
-        pods,
-        runtime: this.getRuntimeInfo(),
-        endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
-      };
-    } catch {
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: false,
-        status: 'Not Installed',
-        pods: [],
-        runtime: this.getRuntimeInfo(),
-        endpoints: []
-      };
-    }
+    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'redairange';
+    const releaseName = isStandardNs ? 'redairange' : `${targetNamespace}-redairange`;
+    // CDE-9: resolver context + Helm-release installed-ness; Unknown
+    // stays Unknown (installed:null), never Not Installed.
+    const result = await getModuleHelmStatus({
+      id: this.id,
+      name: this.name,
+      namespace: targetNamespace,
+      releaseName,
+      clusterName,
+      provider: provider || options?.provider || null,
+      labelSelector: 'app.kubernetes.io/name=redairange',
+      endpoints: await this.getEndpoints({ domain, namespace: targetNamespace }).catch(() => [])
+    });
+    return { ...result, runtime: this.getRuntimeInfo(), endpoints: result.installed ? result.endpoints : [] };
   }
 
   /**

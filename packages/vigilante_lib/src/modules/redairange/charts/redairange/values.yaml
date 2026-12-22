@@ -9,7 +9,10 @@ image:
 # NEVER mounts the host /var/run/docker.sock; communicates exclusively via a
 # pod-scoped emptyDir Unix socket (/var/run/dind/docker.sock).
 dind:
-  enabled: true
+  # FG-17: privileged DinD is opt-in. Enabling requires BOTH flags;
+  # the vigilante module sets them only with options.enableDind.
+  enabled: false
+  acknowledgePrivileged: false
   image:
     repository: docker
     tag: "27.5.1-dind" # R44 (#74) pinned

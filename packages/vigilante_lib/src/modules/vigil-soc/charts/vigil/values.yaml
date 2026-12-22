@@ -594,17 +594,17 @@ secrets:
 
   # DB password. Materialized as POSTGRES_PASSWORD; db-init and app pods
   # consume the discrete POSTGRES_* parts, not an assembled DSN.
-  postgresPassword: ""  # Generated at install by the vigil-soc module (stored 0600, reused on reinstall); empty here so a missing password fails closed via the template required.
+  postgresPassword: ""  # FG-9: generated at install / required — no shipped default
 
   # Required when DEV_MODE=false (see env.example). Generate with:
   #   python -c "import secrets; print(secrets.token_urlsafe(64))"
-  jwtSecretKey: "vigil_dev_jwt_secret_key_32_bytes_long_minimum!"
+  jwtSecretKey: ""  # FG-9: generated at install / required — no shipped default
 
   # Shared secret the agent worker presents on the /internal endpoints. Required
   # to run a workflow: without it every /internal call answers 503. The worker
   # must be given the same value. Generate with:
   #   python -c "import secrets; print(secrets.token_urlsafe(48))"
-  agentInternalToken: "vigil_dev_agent_internal_token_secret_48_bytes!"
+  agentInternalToken: ""  # FG-9: generated at install / required — no shipped default
 
   # Optional data-source integrations.
   splunkPassword: ""
@@ -649,7 +649,7 @@ secrets:
 # -----------------------------------------------------------------------------
 config:
   # Development Mode — MUST be false in production. Enabled for local dev sandbox.
-  DEV_MODE: "true"
+  DEV_MODE: "false"  # FG-9: dev mode is explicit opt-in only
 
   # Secrets / auth policy
   SECRETS_BACKEND: "dotenv"

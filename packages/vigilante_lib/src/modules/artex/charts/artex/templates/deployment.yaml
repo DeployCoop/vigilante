@@ -16,11 +16,16 @@ spec:
     metadata:
       labels:
         {{- include "artex.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: artex
     spec:
       # V04: dedicated SA, no API token in the pentest workload.
       serviceAccountName: {{ include "artex.fullname" . }}
       automountServiceAccountToken: false
       securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.securityContext.runAsUser }}
+        runAsGroup: {{ .Values.securityContext.runAsGroup }}
+        fsGroup: {{ .Values.securityContext.fsGroup }}
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -29,6 +34,8 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: {{ .Values.securityContext.runAsUser }}
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]

@@ -32,6 +32,7 @@ spec:
   resources:
     requests:
       storage: {{ .Values.persistence.stacksSize }}
+{{- if .Values.dind.enabled }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -49,4 +50,5 @@ spec:
   resources:
     requests:
       storage: {{ .Values.persistence.dindStorageSize }}
+{{- end }}
 {{- end }}

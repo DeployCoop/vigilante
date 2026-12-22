@@ -11,7 +11,7 @@ global:
   imagePullPolicy: IfNotPresent
 
 config:
-  DEV_MODE: "true"
+  DEV_MODE: "false"  # FG-9: explicit opt-in only
   VIGIL_COOKIE_SECURE: "false"
   BIND_HOST: "0.0.0.0"
 
@@ -115,4 +115,4 @@ ingress:
 
 secrets:
   anthropicApiKey: ""  # Set a real key to enable Anthropic-backed features; empty omits the key.
-  postgresPassword: ""  # Generated at install by the vigil-soc module; never ship a default here.
+  postgresPassword: ""  # FG-9: generated at install — no shipped default

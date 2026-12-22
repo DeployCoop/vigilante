@@ -23,6 +23,10 @@ spec:
       serviceAccountName: {{ include "artex.fullname" . }}
       automountServiceAccountToken: false
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -31,6 +35,8 @@ spec:
           imagePullPolicy: {{ .Values.postgresql.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 70
             capabilities:
               drop: ["ALL"]
           ports:

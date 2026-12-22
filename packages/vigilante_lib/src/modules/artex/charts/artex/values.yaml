@@ -59,3 +59,18 @@ resources:
   limits:
     cpu: 2000m
     memory: 2Gi
+
+# AB-18/FG-16: console ingress only from the ingress-controller
+# namespace (k3s/k3d Traefik lives in kube-system by default). Set
+# ingressControllerPodLabels to further pin the controller pods.
+networkPolicy:
+  ingressControllerNamespace: kube-system
+  ingressControllerPodLabels: {}
+
+# FG-16: non-root workload identity. The image must be able to run
+# as this UID (writable /data via fsGroup); override if upstream
+# requires a different UID — never root.
+securityContext:
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001

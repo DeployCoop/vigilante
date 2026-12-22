@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { BaseModule } from '../base.js';
 import { execStream } from '../../utils/exec.js';
 import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace } from '../../engine/k8s.js';
+import { ensureNamespace, resolveClusterContext, getKubeExecutionEnv, getModuleHelmStatus } from '../../engine/k8s.js';
 import { resolveChartValuesArgs } from '../../engine/helm.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -43,6 +43,7 @@ export class FlamingoModule extends BaseModule {
     clusterName = 'vigilante-dev',
     namespace = null,
     onLog = null,
+    provider = null,
     options = {}
   } = {}) {
     const targetNamespace = namespace || options?.namespace || this.namespace;
@@ -53,7 +54,13 @@ export class FlamingoModule extends BaseModule {
 
     if (onLog) onLog(`[flamingo] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
 
-    await ensureNamespace(targetNamespace, { onLog });
+    // AB-14/FG-1/NEW-3: resolve the named cluster ONCE, fail-closed;
+    // thread ctxArgs+kubeEnv through namespace/TLS/helm. Provider
+    // may arrive top-level or in options (AB-15).
+    const resolvedProvider = provider || options?.provider || null;
+    const kubeEnv = getKubeExecutionEnv();
+    const { ctxArgs, context: kubeContext } = await resolveClusterContext(clusterName, resolvedProvider, kubeEnv);
+    await ensureNamespace(targetNamespace, { onLog, clusterName, provider: resolvedProvider, ctxArgs, kubeEnv, requireContext: true });
 
     if (certPath && keyPath) {
       if (onLog) onLog(`[flamingo] Injecting mkcert TLS secret '${targetTlsSecret}' into namespace '${targetNamespace}'...`);
@@ -61,12 +68,19 @@ export class FlamingoModule extends BaseModule {
         namespace: targetNamespace,
         secretName: targetTlsSecret,
         certPath,
-        keyPath
+        keyPath,
+        clusterName,
+        provider: resolvedProvider,
+        ctxArgs,
+        kubeEnv,
+        requireContext: true
       });
     }
 
-    // Ensure local image is imported into k3d cluster if present on host
+    // Ensure local image is imported into k3d cluster if present on
+    // host — only when the resolved context actually is k3d (FG-1).
     try {
+      if (!kubeContext.startsWith('k3d-')) throw new Error('not a k3d context; skipping image import');
       const { stdout: imgExists } = await execa('docker', ['images', '-q', FLAMINGO_IMAGE]);
       if (imgExists && imgExists.trim()) {
         if (onLog) onLog(`[flamingo] Importing local image '${FLAMINGO_IMAGE}' into k3d cluster '${clusterName}'...`);
@@ -97,16 +111,22 @@ export class FlamingoModule extends BaseModule {
       'upgrade', '--install', releaseName, chartPath,
       '--version', FLAMINGO_CHART_VERSION,
       '--namespace', targetNamespace,
+      '--kube-context', kubeContext,
       ...valuesArgs,
-      '--set', `ingress.hosts[0].host=${ingressHost}`,
-      '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+      // FG-4: ingress is opt-in (options.enableIngress === true).
+      '--set', `ingress.enabled=${options?.enableIngress === true}`,
+      ...(options?.enableIngress === true ? [
+        '--set', `ingress.hosts[0].host=${ingressHost}`,
+        '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
+        '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+      ] : [])
     ];
 
-    await execStream('helm', helmArgs, { onLog });
+    await execStream('helm', helmArgs, { onLog, env: kubeEnv });
 
     if (onLog) {
-      onLog(`[flamingo] Successfully deployed Flamingo in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
+      onLog(`[flamingo] Successfully deployed Flamingo in namespace '${targetNamespace}'!${options?.enableIngress === true ? ` Ingress: https://${ingressHost}` : ' Ingress disabled (opt-in via options.enableIngress).'}`);
+      onLog('[flamingo] WARNING: captured credentials are written to the configured outputs (default stdout = pod logs). Restrict pod-log access or configure a file/webhook output.');
       onLog('[flamingo] Protocol listeners active: SSH (22), HTTP/S (80/443), LDAP/S (389/636), DNS (53), FTP (21), SNMP (161)');
     }
   }
@@ -114,86 +134,85 @@ export class FlamingoModule extends BaseModule {
   /**
    * Uninstall Flamingo and optionally delete the namespace.
    */
-  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false } = {}) {
+  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'flamingo';
     const releaseName = isStandardNs ? 'flamingo' : `${targetNamespace}-flamingo`;
-
-    if (onLog) onLog(`[flamingo] Uninstalling Flamingo Credential Harvester from namespace '${targetNamespace}'...`);
+    // AB-14: resolve the named cluster first, fail-closed; uninstall
+    // failures propagate (never swallowed as success).
+    const resolvedProvider = provider || options?.provider || null;
+    const kubeEnv = getKubeExecutionEnv();
+    const { ctxArgs, context: kubeContext } = await resolveClusterContext(clusterName, resolvedProvider, kubeEnv);
+    const errors = [];
+    const steps = { helm: 'pending', namespace: 'skipped' };
+    if (onLog) onLog(`[flamingo] Uninstalling from namespace '${targetNamespace}' on cluster '${clusterName}' (context '${kubeContext}')...`);
     try {
-      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace]);
-    } catch {
-      // Ignore if already uninstalled
-    }
-
-    try {
-      await execa('kubectl', [
-        'delete', 'pvc',
-        '-n', targetNamespace,
-        '-l', 'app.kubernetes.io/name=flamingo',
-        '--ignore-not-found=true'
-      ]);
-    } catch {
-      // Ignore if the API is unreachable
-    }
-
-    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
-      if (onLog) onLog(`[flamingo] Deleting namespace '${targetNamespace}'...`);
-      try {
-        await execa('kubectl', ['delete', 'namespace', targetNamespace, '--timeout=60s']);
-      } catch {
-        // Ignore if already deleted
+      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace, '--kube-context', kubeContext], { env: kubeEnv });
+      steps.helm = 'done';
+    } catch (err) {
+      if (/release: not found|not found/i.test(`${err.stderr || ''} ${err.message || ''}`)) {
+        steps.helm = 'absent';
+      } else {
+        steps.helm = 'failed';
+        errors.push(`helm uninstall failed: ${err.message}`);
       }
     }
+
+    try {
+      await execa('kubectl', [...ctxArgs, 'delete', 'pvc', '-n', targetNamespace,
+        '-l', 'app.kubernetes.io/name=flamingo', '--ignore-not-found=true'], { env: kubeEnv });
+      steps.pvc = 'done';
+    } catch (err) {
+      steps.pvc = 'failed';
+      errors.push(`PVC delete failed: ${err.message}`);
+    }
+    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
+      if (steps.helm === 'failed') {
+        steps.namespace = 'skipped-helm-failed';
+      } else {
+        if (onLog) onLog(`[flamingo] Deleting namespace '${targetNamespace}'...`);
+        try {
+          await execa('kubectl', [...ctxArgs, 'delete', 'namespace', targetNamespace, '--timeout=60s'], { env: kubeEnv });
+          steps.namespace = 'done';
+        } catch (err) {
+          if (/notfound|not found/i.test(`${err.stderr || ''} ${err.message || ''}`)) {
+            steps.namespace = 'absent';
+          } else {
+            steps.namespace = 'failed';
+            errors.push(`namespace delete failed: ${err.message}`);
+          }
+        }
+      }
+    }
+    const result = { success: errors.length === 0, ok: errors.length === 0, namespace: targetNamespace, releaseName, clusterName, context: kubeContext, steps, errors };
+    if (errors.length) {
+      const err = new Error(`flamingo uninstall incomplete: ${errors.join('; ')}`);
+      err.result = result;
+      throw err;
+    }
+    return result;
   }
 
   /**
    * Check status of Flamingo components.
    */
-  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null } = {}) {
+  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
-
-    try {
-      const { stdout: podsJson } = await execa('kubectl', [
-        'get', 'pods',
-        '-n', targetNamespace,
-        '-l', 'app.kubernetes.io/name=flamingo',
-        '--context', `k3d-${clusterName}`,
-        '--request-timeout=3s',
-        '-o', 'json'
-      ]);
-      const parsed = JSON.parse(podsJson);
-      const pods = (parsed.items || []).map(p => ({
-        name: p.metadata.name,
-        namespace: p.metadata.namespace || targetNamespace,
-        phase: p.status.phase,
-        ready: p.status.containerStatuses?.every(c => c.ready) || false,
-        restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
-      }));
-
-      const isInstalled = pods.length > 0;
-      const allReady = isInstalled && pods.every(p => p.ready || p.phase === 'Succeeded');
-
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: isInstalled,
-        status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
-        pods,
-        endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
-      };
-    } catch {
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: false,
-        status: 'Not Installed',
-        pods: [],
-        endpoints: []
-      };
-    }
+    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'flamingo';
+    const releaseName = isStandardNs ? 'flamingo' : `${targetNamespace}-flamingo`;
+    // CDE-9: resolver context + Helm-release installed-ness; Unknown
+    // stays Unknown (installed:null), never Not Installed.
+    const result = await getModuleHelmStatus({
+      id: this.id,
+      name: this.name,
+      namespace: targetNamespace,
+      releaseName,
+      clusterName,
+      provider: provider || options?.provider || null,
+      labelSelector: 'app.kubernetes.io/name=flamingo',
+      endpoints: await this.getEndpoints({ domain, namespace: targetNamespace }).catch(() => [])
+    });
+    return { ...result,  endpoints: result.installed ? result.endpoints : [] };
   }
 
   /**

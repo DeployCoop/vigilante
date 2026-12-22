@@ -19,6 +19,8 @@ namespaceOverride: ""
 serviceAccount:
   # Specifies whether a service account should be created
   create: true
+  # FG-4: no API token in the harvester pod.
+  automountServiceAccountToken: false
   # Annotations to add to the service account
   annotations: {}
   # The name of the service account to use.
@@ -26,13 +28,26 @@ serviceAccount:
 
 podAnnotations: {}
 
-podSecurityContext: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+  sysctls:
+    # FG-4: bind privileged listener ports as non-root without
+    # NET_BIND_SERVICE (which needs root/ambient caps to be effective).
+    - name: net.ipv4.ip_unprivileged_port_start
+      value: "0"
 
 securityContext:
-  # Capabilities required to bind to privileged ports (e.g., 21, 22, 53, 80, 161, 389, 443)
+  allowPrivilegeEscalation: false
+  runAsNonRoot: true
+  runAsUser: 10001
   capabilities:
-    add:
-      - NET_BIND_SERVICE
+    drop:
+      - ALL
 
 # Flamingo configuration options
 config:
@@ -72,6 +87,9 @@ config:
   #   - "/var/log/flamingo/creds.log"
   #   - "https://webhook.site/..."
   #   - "syslog:udp:syslog-server:514"
+  # WARNING (FG-4): captured credentials go to these outputs. The
+  # default "stdout" puts them in pod logs — restrict log access, or
+  # use a file on the persistence volume / a TLS webhook instead.
   outputs:
     - "stdout"
 
@@ -138,7 +156,7 @@ service:
       protocol: TCP
 
 ingress:
-  enabled: true
+  enabled: false  # FG-4: opt-in only
   annotations: {}
   hosts:
     - host: flamingo.vigilante.local

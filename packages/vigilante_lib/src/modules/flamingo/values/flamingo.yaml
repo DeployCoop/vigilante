@@ -15,6 +15,7 @@ config:
   # Enable selected listener protocols
   protocols: "ssh,snmp,ldap,http,dns,ftp"
   httpAuthMode: "ntlm" # ntlm or basic
+  # WARNING: captured credentials in pod logs with stdout — restrict log access.
   outputs:
     - "stdout"
     # - "/var/log/flamingo/creds.log"
@@ -30,7 +31,7 @@ service:
   type: ClusterIP
 
 ingress:
-  enabled: true
+  enabled: false  # FG-4: opt-in only (options.enableIngress)
   annotations:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure
   hosts:

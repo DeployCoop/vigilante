@@ -1,3 +1,6 @@
+{{- if and .Values.dind.enabled (not .Values.dind.acknowledgePrivileged) }}
+{{- fail "dind.enabled requires dind.acknowledgePrivileged=true: the DinD sidecar runs privileged (near-host-equivalent). Opt in explicitly." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -54,8 +57,10 @@ spec:
               value: {{ .Values.service.port | quote }}
             - name: REDAIRANGE_STACKS_DIR
               value: {{ .Values.stacks.dir | quote }}
+            {{- if .Values.dind.enabled }}
             - name: DOCKER_HOST
               value: "unix:///var/run/dind/docker.sock"
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
@@ -66,8 +71,10 @@ spec:
               protocol: TCP
             {{- end }}
           volumeMounts:
+            {{- if .Values.dind.enabled }}
             - name: dind-socket
               mountPath: /var/run/dind
+            {{- end }}
             - name: app-data
               mountPath: /app/data
             - name: stacks-storage
