@@ -17,14 +17,30 @@ export function escapeXml(value) {
 }
 
 /**
- * Build the in-pod gvm-cli invocation. kubectl exec runs this through
- * `sh -c` inside the openvas pod, so every interpolated value — credentials
- * and the XML payload alike — is single-quote escaped with shQuote: a
- * quote, space, or $ in a password or host can no longer break out of its
- * argument and execute as shell inside the pod.
+ * Build the in-pod gvm-cli invocation (CDE-5). The admin password is
+ * NEVER interpolated into this string: it previously travelled in the
+ * kubectl exec argv (host `ps`, audit logs) and the pod's `sh -c` argv.
+ * Instead the script reads the password from stdin (kubectl exec -i,
+ * execa `input`) into a shell variable. Residual, documented: the
+ * expanded --gmp-password value is still visible in the pod-local
+ * gvm-cli process argv; eliminating that needs an env-from-secret or
+ * config-file credential source in the module (B2), which gvm-cli does
+ * not offer a flag for. Username/XML remain shQuote-escaped.
+ * Breaking: signature was gvmCliCommand(username, password, xml).
  */
-export function gvmCliCommand(username, password, xml) {
-  return `gvm-cli --gmp-username=${shQuote(username)} --gmp-password=${shQuote(password)} socket --socketpath=/run/gvmd/gvmd.sock -X ${shQuote(xml)}`;
+export function gvmCliCommand(username, xml) {
+  return `IFS= read -r GVM_PW; exec gvm-cli --gmp-username=${shQuote(username)} --gmp-password="$GVM_PW" socket --socketpath=/run/gvmd/gvmd.sock -X ${shQuote(xml)}`;
+}
+
+/** Run one GMP XML command in the pod, password via stdin only. */
+async function execGmpXml({ namespace, ctxArgs, username, password, xml }) {
+  const { stdout } = await execa('kubectl', [
+    'exec', '-i', '-n', namespace, 'deployment/openvas', '-c', 'gvm-tools',
+    ...ctxArgs,
+    '--', 'su', '-', 'nobody', '-s', '/bin/sh', '-c',
+    gvmCliCommand(username, xml)
+  ], { input: `${password}\n`, timeout: KUBECTL_TIMEOUT_MS });
+  return stdout;
 }
 
 export const SCAN_PROFILES = [
@@ -356,7 +372,8 @@ export async function runHostVulnerabilityScan({
   clusterName = 'vigilante-dev',
   provider = null,
   onProgress = null,
-  onLog = null
+  onLog = null,
+  ...options
 } = {}) {
   const hostIp = typeof host === 'string' ? host : host?.ip || '127.0.0.1';
   const profileObj = SCAN_PROFILES.find(p => p.id === profile) || SCAN_PROFILES[0];
@@ -375,6 +392,8 @@ export async function runHostVulnerabilityScan({
   const effectiveNamespace = status.namespace || namespace || 'default';
 
   let gmpTaskCreated = null;
+  let gmpError = null;
+  let gmpTaskStatus = null;
   if (status.ready) {
     if (onLog) onLog(`[openvas] Cluster pods ready in namespace '${effectiveNamespace}'. Connecting to gvmd via GMP.`);
     try {
@@ -397,34 +416,51 @@ export async function runHostVulnerabilityScan({
       const configId = configMap[profile] || 'daba56c8-73ec-11df-a475-002264764cea';
 
       const targetXml = `<create_target><name>Target_${hostIp.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now()}</name><hosts>${escapeXml(hostIp)}</hosts><port_list id="33d0cd82-57c6-11e1-8ed1-406186ea4fc5"/></create_target>`;
-      const { stdout: targetRes } = await execa('kubectl', [
-        'exec', '-n', effectiveNamespace, 'deployment/openvas', '-c', 'gvm-tools',
-        ...ctxArgs,
-        '--', 'su', '-', 'nobody', '-s', '/bin/sh', '-c',
-        gvmCliCommand(username, password, targetXml)
-      ]);
+      const targetRes = await execGmpXml({ namespace: effectiveNamespace, ctxArgs, username, password, xml: targetXml });
 
       const targetIdMatch = targetRes.match(/id="([^"]+)"/);
       const targetId = targetIdMatch ? targetIdMatch[1] : null;
 
       if (targetId) {
         const taskXml = `<create_task><name>Scan_${hostIp.replace(/[^a-zA-Z0-9]/g, '_')}</name><config id="${configId}"/><target id="${targetId}"/><scanner id="08b69003-5fc2-4037-a479-93b440211c73"/></create_task>`;
-        const { stdout: taskRes } = await execa('kubectl', [
-          'exec', '-n', effectiveNamespace, 'deployment/openvas', '-c', 'gvm-tools',
-          ...ctxArgs,
-          '--', 'su', '-', 'nobody', '-s', '/bin/sh', '-c',
-          gvmCliCommand(username, password, taskXml)
-        ]);
+        const taskRes = await execGmpXml({ namespace: effectiveNamespace, ctxArgs, username, password, xml: taskXml });
         const taskIdMatch = taskRes.match(/id="([^"]+)"/);
         if (taskIdMatch) {
-          gmpTaskCreated = { taskId: taskIdMatch[1], targetId };
+          gmpTaskCreated = { taskId: taskIdMatch[1], targetId, started: false, reportId: null };
           if (onLog) onLog(`[openvas] Registered GMP task ${gmpTaskCreated.taskId} in gvmd scheduler.`);
+          // CDE-5: actually start the task (previously registered and
+          // never run, implying a real scan existed), then poll its
+          // status briefly. Findings below remain heuristic regardless —
+          // GMP results are not fetched/parsed here — and the result
+          // status says HEURISTIC_ONLY so nobody mistakes them for the
+          // GMP report.
+          const startRes = await execGmpXml({
+            namespace: effectiveNamespace, ctxArgs, username, password,
+            xml: `<start_task task_id="${escapeXml(gmpTaskCreated.taskId)}"/>`
+          });
+          const reportIdMatch = startRes.match(/<report_id>([^<]+)<\/report_id>/);
+          gmpTaskCreated.started = true;
+          gmpTaskCreated.reportId = reportIdMatch ? reportIdMatch[1] : null;
+          if (onLog) onLog(`[openvas] Started GMP task ${gmpTaskCreated.taskId}.`);
+          const pollDeadline = Date.now() + Math.min(Math.max(Number(options?.gmpPollMs) || 15000, 0), 120000);
+          while (Date.now() < pollDeadline) {
+            await new Promise(r => setTimeout(r, 3000));
+            const statusRes = await execGmpXml({
+              namespace: effectiveNamespace, ctxArgs, username, password,
+              xml: `<get_tasks task_id="${escapeXml(gmpTaskCreated.taskId)}"/>`
+            });
+            const statusMatch = statusRes.match(/<status>([^<]+)<\/status>/);
+            gmpTaskStatus = statusMatch ? statusMatch[1] : null;
+            if (gmpTaskStatus && !/running|requested|queued/i.test(gmpTaskStatus)) break;
+          }
         }
       }
     } catch (gmpErr) {
+      gmpError = gmpErr.message;
       logger.warn('OPENVAS:GMP', `GMP dispatch failed: ${gmpErr.message}; continuing with vulnerability evaluator`);
     }
   } else {
+    gmpError = 'OpenVAS cluster pods not ready; no GMP task was created or started';
     if (onLog) onLog(`[openvas] Cluster pods offline or standby. Running standalone vulnerability evaluator.`);
   }
   await new Promise(r => setTimeout(r, 500));
@@ -459,6 +495,11 @@ export async function runHostVulnerabilityScan({
     // registered — say so on the result that gets saved as a report.
     synthetic: true,
     findingsSource: 'heuristic-port-evaluation',
+    // CDE-5: never COMPLETED — the findings are heuristic even when a
+    // GMP task was started; gmpError/gmpTaskStatus say what GMP did.
+    status: 'HEURISTIC_ONLY',
+    gmpError,
+    gmpTaskStatus,
     timestamp: new Date().toISOString(),
     durationMs,
     clusterStatus: status,
@@ -478,9 +519,9 @@ export async function runHostVulnerabilityScan({
 
   if (onProgress) {
     onProgress({
-      phase: 'COMPLETED',
+      phase: 'HEURISTIC_ONLY',
       percent: 100,
-      message: `Scan complete: ${findings.length} findings (${highCount} High, ${mediumCount} Medium, Max CVSS: ${maxCvss})`
+      message: `Heuristic evaluation complete (not a GMP scan report): ${findings.length} findings (${highCount} High, ${mediumCount} Medium, Max CVSS: ${maxCvss})`
     });
   }
 

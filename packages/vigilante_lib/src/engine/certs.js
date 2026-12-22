@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getInstanceCertsDir, ensureVigilanteConfig } from './config.js';
 import { ensureInstanceDirs } from './instances.js';
-import { ensureNamespace, safeKubectlApply } from './k8s.js';
+import { ensureNamespace, safeKubectlApply, resolveKubeContextOptions, getKubeExecutionEnv } from './k8s.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -233,10 +233,18 @@ export async function applyK8sTlsSecret({
   context = null,
   ctxArgs = null,
   contextArgs = null,
-  requireContext = false
+  // AB-17: requireContext is the default — a TLS private-key Secret
+  // must never land on the ambient cluster. allowAmbient:true is the
+  // explicit legacy opt-out.
+  requireContext = true,
+  allowAmbient = false,
+  kubeEnv = null
 }) {
-  const resolvedCtxArgs = ctxArgs || contextArgs || null;
-  const namedCluster = Boolean(clusterName || provider || context || (resolvedCtxArgs && resolvedCtxArgs.length));
+  const resolved = await resolveKubeContextOptions(
+    { clusterName, provider, context, ctxArgs: ctxArgs || contextArgs, requireContext, allowAmbient, kubeEnv: kubeEnv || getKubeExecutionEnv() },
+    'applyK8sTlsSecret'
+  );
+  const resolvedCtxArgs = resolved.ctxArgs;
   // secretName/namespace are positional kubectl args (flag injection if
   // they start with '-'), and cert/key paths are read into a cluster
   // Secret: validate all of them before touching the cluster (V44).
@@ -252,8 +260,9 @@ export async function applyK8sTlsSecret({
 
   // 1. Ensure namespace exists safely
   await ensureNamespace(namespace, {
-    onLog, clusterName, provider, context,
-    ctxArgs: resolvedCtxArgs, requireContext: requireContext || namedCluster
+    onLog, clusterName, provider,
+    ctxArgs: resolvedCtxArgs, kubeEnv: resolved.kubeEnv,
+    allowAmbient: resolvedCtxArgs.length === 0
   });
 
   // 2. Create or update secret
@@ -263,11 +272,12 @@ export async function applyK8sTlsSecret({
     `--key=${keyPath}`,
     '-n', namespace,
     '--dry-run=client', '-o', 'yaml'
-  ]);
+  ], { env: resolved.kubeEnv });
 
   await safeKubectlApply(secretYaml, {
-    onLog, clusterName, provider, context,
-    ctxArgs: resolvedCtxArgs, requireContext: requireContext || namedCluster
+    onLog, clusterName, provider,
+    ctxArgs: resolvedCtxArgs, kubeEnv: resolved.kubeEnv,
+    allowAmbient: resolvedCtxArgs.length === 0
   });
 
   return {

@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   getVigilanteKubeAuditDir,
   ensureVigilanteConfig,
+  writePrivateFile,
   getHostEvidenceDir
 } from './config.js';
 import { autoSignIfConfigured } from './gpg.js';
@@ -87,10 +88,16 @@ export async function checkKubeAuditToolsInstalled() {
 export function parseKubeBenchOutput(rawJson) {
   const parsed = {
     tests: [],
-    totals: { pass: 0, fail: 0, warn: 0, info: 0 }
+    totals: { pass: 0, fail: 0, warn: 0, info: 0 },
+    // CDE-4: malformed/empty output is reported, not swallowed into a
+    // clean-looking empty result.
+    parseError: null
   };
 
-  if (!rawJson || typeof rawJson !== 'string') return parsed;
+  if (!rawJson || typeof rawJson !== 'string' || !rawJson.trim()) {
+    parsed.parseError = 'empty kube-bench output';
+    return parsed;
+  }
 
   try {
     const data = JSON.parse(rawJson);
@@ -117,8 +124,8 @@ export function parseKubeBenchOutput(rawJson) {
         }
       }
     }
-  } catch {
-    // Malformed JSON
+  } catch (err) {
+    parsed.parseError = `malformed kube-bench JSON: ${err.message}`;
   }
 
   return parsed;
@@ -132,10 +139,14 @@ export function parseKubeBenchOutput(rawJson) {
 export function parseKubeHunterOutput(rawJson) {
   const parsed = {
     vulnerabilities: [],
-    services: []
+    services: [],
+    parseError: null
   };
 
-  if (!rawJson || typeof rawJson !== 'string') return parsed;
+  if (!rawJson || typeof rawJson !== 'string' || !rawJson.trim()) {
+    parsed.parseError = 'empty kube-hunter output';
+    return parsed;
+  }
 
   try {
     const data = JSON.parse(rawJson);
@@ -155,8 +166,8 @@ export function parseKubeHunterOutput(rawJson) {
         location: s.location || ''
       });
     }
-  } catch {
-    // Malformed JSON
+  } catch (err) {
+    parsed.parseError = `malformed kube-hunter JSON: ${err.message}`;
   }
 
   return parsed;
@@ -179,6 +190,7 @@ export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench',
   const scanId = `kubeaudit_${profile.tool}_${Date.now()}`;
   let rawOutput = '';
   let auditData = {};
+  let execError = null;
 
   if (profile.tool === 'kube-bench') {
     if (tools.kubeBench.runner === 'host') {
@@ -189,6 +201,7 @@ export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench',
       } catch (err) {
         rawOutput = err.stdout || '';
         auditData = parseKubeBenchOutput(rawOutput);
+        execError = err.message;
       }
     } else {
       // Baseline synthetic report. The audit did NOT run (runner is
@@ -226,11 +239,14 @@ export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench',
       } catch (err) {
         rawOutput = err.stdout || '';
         auditData = parseKubeHunterOutput(rawOutput);
+        execError = err.message;
       }
     } else {
+      // CDE-4: no fabricated Kubelet service — the probe never ran, so
+      // services/vulnerabilities are empty and the record is synthetic.
       auditData = {
         vulnerabilities: [],
-        services: [{ service: 'Kubelet API', location: `${target}:10250` }]
+        services: []
       };
       rawOutput = JSON.stringify(auditData);
     }
@@ -244,20 +260,32 @@ export async function runKubeAudit(target = 'cluster', profileId = 'kube-bench',
   const detectedRunner = profile.tool === 'kube-bench' ? tools.kubeBench.runner : tools.kubeHunter.runner;
   const ranForReal = detectedRunner === 'host';
 
+  const parseError = auditData.parseError || null;
+  const hasData = (auditData.tests?.length || 0) > 0
+    || (auditData.vulnerabilities?.length || 0) > 0
+    || (auditData.services?.length || 0) > 0;
   const record = {
     id: scanId,
     target,
     tool: profile.tool,
     profile: profile.id,
     timestamp,
+    ...auditData,
+    // Provenance after the spread so audit data cannot override it.
     synthetic: !ranForReal,
     runner: ranForReal ? 'host' : 'none',
-    ...auditData,
+    // CDE-4 (trivy pattern): host exec/parse failure with no data is
+    // ERROR, partial data is UNKNOWN, synthetic baseline is UNKNOWN.
+    status: !ranForReal
+      ? 'UNKNOWN'
+      : ((execError || parseError) ? (hasData ? 'UNKNOWN' : 'ERROR') : 'COMPLETED'),
+    error: execError || parseError,
     rawOutput
   };
 
   const filePath = path.join(kubeauditDir, `${scanId}.json`);
-  await fs.writeFile(filePath, JSON.stringify(record, null, 2), 'utf8');
+  // CDE-22 integrator: shared private writer (0600 + chmod tightening).
+  await writePrivateFile(filePath, JSON.stringify(record, null, 2), 'utf8');
 
   // GPG sign if configured
   await autoSignIfConfigured(filePath);
@@ -296,6 +324,10 @@ export async function listSavedKubeAudits() {
             target: parsed.target || 'cluster',
             tool: parsed.tool || 'kube-bench',
             timestamp: parsed.timestamp || '',
+            synthetic: parsed.synthetic === true,
+            runner: parsed.runner || 'unknown',
+            status: parsed.status || 'UNKNOWN',
+            error: parsed.error || null,
             filePath: fullPath
           });
         } catch {

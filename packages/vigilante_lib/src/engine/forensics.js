@@ -19,7 +19,9 @@ import { autoSignIfConfigured } from './gpg.js';
  */
 export async function carveFilesFromPayload(payloadData, options = {}) {
   const carveDir = options.outputDir || getVigilanteCarveDir();
-  await fs.mkdir(carveDir, { recursive: true });
+  // CDE-22: carved payloads are private — 0700 dir, 0600 files.
+  await fs.mkdir(carveDir, { recursive: true, mode: 0o700 });
+  await fs.chmod(carveDir, 0o700).catch(() => {});
 
   const rawStr = Buffer.isBuffer(payloadData) ? payloadData.toString('binary') : String(payloadData);
   const carvedFiles = [];
@@ -80,7 +82,8 @@ export async function carveFilesFromPayload(payloadData, options = {}) {
         break;
       }
     }
-    await fs.writeFile(carvedPath, fileBuf);
+    await fs.writeFile(carvedPath, fileBuf, { mode: 0o600 });
+    await fs.chmod(carvedPath, 0o600).catch(() => {});
 
     carvedFiles.push({
       fileId: `carve-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
@@ -110,7 +113,8 @@ export async function carveFilesFromPayload(payloadData, options = {}) {
         const sha256 = crypto.createHash('sha256').update(fileBuf).digest('hex');
         const md5 = crypto.createHash('md5').update(fileBuf).digest('hex');
         const carvedPath = path.join(carveDir, filename);
-        await fs.writeFile(carvedPath, fileBuf);
+        await fs.writeFile(carvedPath, fileBuf, { mode: 0o600 });
+        await fs.chmod(carvedPath, 0o600).catch(() => {});
 
         carvedFiles.push({
           fileId: `carve-smb-${Date.now().toString(36)}-${i}`,

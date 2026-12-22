@@ -414,10 +414,13 @@ export async function saveKspmReport(scorecard) {
 
   const evidenceDir = getVigilanteEvidenceDir();
   const kspmDir = path.join(evidenceDir, 'kspm');
-  await fs.mkdir(kspmDir, { recursive: true });
+  await fs.mkdir(kspmDir, { recursive: true, mode: 0o700 });
+  await fs.chmod(kspmDir, 0o700).catch(() => {});
 
   const reportPath = path.join(kspmDir, `${reportId}.md`);
-  await fs.writeFile(reportPath, md, 'utf8');
+  // CDE-22: posture reports are private (0600).
+  await fs.writeFile(reportPath, md, { mode: 0o600, encoding: 'utf8' });
+  await fs.chmod(reportPath, 0o600).catch(() => {});
 
   // Sign if GPG is configured
   try {

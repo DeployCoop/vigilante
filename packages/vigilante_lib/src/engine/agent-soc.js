@@ -8,7 +8,7 @@ import { listBloodhoundIngests } from './bloodhound.js';
 import { generateMitreCoverageMatrix } from './mitre.js';
 import { generateNistIncidentRecord, calculateNistIncidentScore } from './nist.js';
 import { isolatePod, blockIp } from './soar.js';
-import { ensureVigilanteConfig, getVigilanteEvidenceDir, getHostEvidenceDir } from './config.js';
+import { ensureVigilanteConfig, getVigilanteEvidenceDir, getHostEvidenceDir, loadConfig } from './config.js';
 import { saveEvidenceFile } from './evidence.js';
 import { autoSignIfConfigured } from './gpg.js';
 import { logger } from '../utils/logger.js';
@@ -28,6 +28,8 @@ export async function runAgentSocInvestigation(targetOrOptions, options = {}) {
   let triggerAlert;
   let automatedContainment = false;
   let namespace = 'default';
+  let clusterName = options.clusterName;
+  let provider = options.provider;
 
   if (typeof targetOrOptions === 'object' && targetOrOptions !== null) {
     target = targetOrOptions.target || targetOrOptions.podName || 'unknown-target';
@@ -35,6 +37,8 @@ export async function runAgentSocInvestigation(targetOrOptions, options = {}) {
     triggerAlert = targetOrOptions.triggerAlert || { title: 'Unknown Alert', source: 'Manual' };
     automatedContainment = targetOrOptions.automatedContainment ?? targetOrOptions.autoContain ?? true;
     namespace = targetOrOptions.namespace || 'default';
+    clusterName = targetOrOptions.clusterName || clusterName;
+    provider = targetOrOptions.provider || provider;
   } else {
     target = targetOrOptions || 'unknown-target';
     incidentId = options.incidentId || `IR-${Date.now().toString(36).toUpperCase()}`;
@@ -149,10 +153,16 @@ export async function runAgentSocInvestigation(targetOrOptions, options = {}) {
       thought: `Threat level is ${verdict.threatLevel}. Executing automated SOAR containment.`
     });
     try {
+      // AB-1 integrator: isolatePod requires clusterName+provider —
+      // caller options win, else operator config defaults; with neither
+      // it throws and the blockIp staged fallback below applies.
+      const cfgDefaults = loadConfig().defaults || {};
       containment = await isolatePod({
         podName: target,
         namespace,
-        reason: `Autonomous SOAR Containment: High risk score (${verdict.score}/100) - ${triggerAlert.title || 'Compromise'}`
+        reason: `Autonomous SOAR Containment: High risk score (${verdict.score}/100) - ${triggerAlert.title || 'Compromise'}`,
+        clusterName: clusterName || cfgDefaults.clusterName,
+        provider: provider || cfgDefaults.clusterProvider
       });
       reasoningTrace[4].observation = containment.appliedToCluster
         ? `Applied isolation NetworkPolicy: ${containment.policyName} (ID: ${containment.containmentId})`

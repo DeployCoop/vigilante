@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   getVigilanteNucleiDir,
   ensureVigilanteConfig,
+  writePrivateFile,
   getHostEvidenceDir
 } from './config.js';
 import { autoSignIfConfigured } from './gpg.js';
@@ -107,8 +108,18 @@ export async function checkNucleiInstalled() {
  * @returns {Array<object>}
  */
 export function parseNucleiOutput(rawOutput) {
-  if (!rawOutput || typeof rawOutput !== 'string') return [];
+  return parseNucleiOutputWithStats(rawOutput).findings;
+}
+
+/**
+ * CDE-4: parse with malformed-line accounting, so unparseable scanner
+ * output is distinguishable from a clean scan with zero findings.
+ * @returns {{ findings: Array<object>, malformedLines: number }}
+ */
+export function parseNucleiOutputWithStats(rawOutput) {
+  if (!rawOutput || typeof rawOutput !== 'string') return { findings: [], malformedLines: 0 };
   const findings = [];
+  let malformedLines = 0;
   const lines = rawOutput.split('\n');
 
   for (const line of lines) {
@@ -134,11 +145,11 @@ export function parseNucleiOutput(rawOutput) {
         timestamp: item.timestamp || new Date().toISOString()
       });
     } catch {
-      // Ignore malformed lines
+      malformedLines++;
     }
   }
 
-  return findings;
+  return { findings, malformedLines };
 }
 
 /**
@@ -158,27 +169,27 @@ export async function runNucleiScan(target, profileId = 'cves', opts = {}) {
   const scanId = `nuclei_${target.replace(/[^a-zA-Z0-9_.-]/g, '_')}_${Date.now()}`;
   let rawOutput = '';
   let findings = [];
+  // CDE-4 (trivy pattern): exec failure / malformed output must not
+  // persist as a clean synthetic:false scan.
+  let execError = null;
+  let malformedLines = 0;
+  const execTimeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 300000;
 
-  if (tool.runner === 'host') {
-    const args = profile.buildArgs(target, opts);
+  if (tool.runner === 'host' || tool.runner === 'docker') {
+    const cmd = tool.runner === 'host' ? 'nuclei' : 'docker';
+    const args = tool.runner === 'host'
+      ? profile.buildArgs(target, opts)
+      : ['run', '--rm', NUCLEI_IMAGE, ...profile.buildArgs(target, opts)];
     try {
-      const res = await execa('nuclei', args);
+      const res = await execa(cmd, args, { timeout: execTimeoutMs });
       rawOutput = res.stdout;
-      findings = parseNucleiOutput(rawOutput);
+      ({ findings, malformedLines } = parseNucleiOutputWithStats(rawOutput));
     } catch (err) {
-      // Nuclei may return non-zero exit code if findings are found or partial errors occur
-      rawOutput = (err.stdout || '') + '\n' + (err.stderr || '');
-      findings = parseNucleiOutput(rawOutput);
-    }
-  } else if (tool.runner === 'docker') {
-    const args = ['run', '--rm', NUCLEI_IMAGE, ...profile.buildArgs(target, opts)];
-    try {
-      const res = await execa('docker', args);
-      rawOutput = res.stdout;
-      findings = parseNucleiOutput(rawOutput);
-    } catch (err) {
+      // Nuclei may exit non-zero with findings; parse stdout, but record
+      // the failure so zero findings here reads ERROR, not clean.
       rawOutput = err.stdout || '';
-      findings = parseNucleiOutput(rawOutput);
+      ({ findings, malformedLines } = parseNucleiOutputWithStats(rawOutput));
+      execError = err.message;
     }
   } else {
     // Synthetic emulation when Nuclei is not installed locally
@@ -218,13 +229,22 @@ export async function runNucleiScan(target, profileId = 'cves', opts = {}) {
     timestamp,
     synthetic: tool.runner === 'none',
     runner: tool.runner,
+    // ERROR: runner failed and produced no findings. UNKNOWN: synthetic
+    // fallback, or partial results from a failed/malformed run.
+    status: tool.runner === 'none'
+      ? 'UNKNOWN'
+      : (execError && findings.length === 0 ? 'ERROR'
+        : (execError || malformedLines > 0 ? 'UNKNOWN' : 'COMPLETED')),
+    error: execError,
+    malformedLines,
     stats,
     findings,
     rawOutput
   };
 
   const filePath = path.join(nucleiDir, `${scanId}.json`);
-  await fs.writeFile(filePath, JSON.stringify(record, null, 2), 'utf8');
+  // CDE-22 integrator: shared private writer (0600 + chmod tightening).
+  await writePrivateFile(filePath, JSON.stringify(record, null, 2), 'utf8');
 
   // GPG sign if configured
   await autoSignIfConfigured(filePath);
@@ -291,6 +311,10 @@ export async function listSavedNucleiScans() {
             profile: parsed.profile || 'unknown',
             timestamp: parsed.timestamp || '',
             stats: parsed.stats || { total: (parsed.findings || []).length },
+            synthetic: parsed.synthetic === true,
+            runner: parsed.runner || 'unknown',
+            status: parsed.status || 'UNKNOWN',
+            error: parsed.error || null,
             filePath: fullPath
           });
         } catch {

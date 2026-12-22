@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
@@ -97,7 +99,13 @@ export function assertScimBaseUrl(rawUrl) {
  * deactivate more than half of the active managed users. Operators
  * doing a legitimate large removal pass force explicitly.
  */
-export function assertNotMassDeactivation({ desiredCount, existingActiveManaged, toDeactivateCount, force = false }) {
+export function assertNotMassDeactivation({
+  desiredCount,
+  existingActiveManaged,
+  toDeactivateCount,
+  previousDesiredCount = null,
+  force = false
+}) {
   if (force) return;
   if (desiredCount === 0 && existingActiveManaged > 0) {
     throw new Error(
@@ -106,15 +114,82 @@ export function assertNotMassDeactivation({ desiredCount, existingActiveManaged,
       'Fix the directory/config, or pass forceMassDeactivation to proceed deliberately.'
     );
   }
+  // FG-11: no >=4 floor (a 3-user org could lose 2), and exactly-50%
+  // is refused too (successive half-removals ratcheted the org down
+  // a half at a time under the old >50% rule).
   if (
-    existingActiveManaged >= 4 &&
-    toDeactivateCount > existingActiveManaged / 2
+    existingActiveManaged > 0 &&
+    toDeactivateCount * 2 >= existingActiveManaged &&
+    toDeactivateCount > 0
   ) {
     throw new Error(
-      `Refusing sync: run would deactivate ${toDeactivateCount} of ${existingActiveManaged} active managed users (>50%). ` +
+      `Refusing sync: run would deactivate ${toDeactivateCount} of ${existingActiveManaged} active managed users (>=50%). ` +
       'This usually means a partial LDAP result. Fix the directory/config, or pass forceMassDeactivation to proceed deliberately.'
     );
   }
+  // FG-11 ratchet: when the caller knows the last successful desired
+  // count, a desired set that shrank by half or more is refused even
+  // if this run's deactivation fraction looks small.
+  if (
+    Number.isFinite(previousDesiredCount) && previousDesiredCount > 0 &&
+    desiredCount * 2 <= previousDesiredCount
+  ) {
+    throw new Error(
+      `Refusing sync: LDAP desired set shrank from ${previousDesiredCount} (last successful run) to ${desiredCount} (>=50% shrink). ` +
+      'This usually means a partial LDAP result. Fix the directory/config, or pass forceMassDeactivation to proceed deliberately.'
+    );
+  }
+}
+
+/**
+ * FG-11: group-membership fraction guard. The old guard only refused
+ * emptying a role group; stripping 99% of members PATCHed through.
+ */
+export function assertNotGroupStrip({ groupCn, currentCount, desiredCount, force = false }) {
+  if (force || !currentCount || currentCount <= 0) return;
+  const removed = currentCount - desiredCount;
+  if (desiredCount === 0 || removed * 2 >= currentCount) {
+    throw new Error(
+      `Refusing sync: tracked group '${groupCn}' would drop from ${currentCount} to ${desiredCount} member(s) (>=50% strip). ` +
+      'Renamed group or partial LDAP result? Pass forceMassDeactivation to proceed deliberately.'
+    );
+  }
+}
+
+/**
+ * AB-18: narrow LDAP egress to the resolved server address(es).
+ * IP hosts become /32 (or /128); hostnames are resolved when
+ * possible. Returns null when the target cannot be narrowed (the
+ * caller then keeps port-only egress and must warn).
+ */
+export async function resolveLdapEgressCidrs(podLdapTarget) {
+  const host = String(podLdapTarget?.host || '').replace(/^\[|\]$/g, '');
+  if (!host) return null;
+  if (net.isIPv4(host)) return [`${host}/32`];
+  if (net.isIPv6(host)) return [`${host}/128`];
+  try {
+    const records = await dns.lookup(host, { all: true });
+    const cidrs = records.map((r) => (r.family === 6 ? `${r.address}/128` : `${r.address}/32`));
+    return cidrs.length ? cidrs : null;
+  } catch {
+    return null;
+  }
+}
+
+function ldapEgressRule(podLdapTarget, ldapEgressCidrs) {
+  const port = Number(podLdapTarget?.port) || 389;
+  const host = String(podLdapTarget?.host || '').replace(/^\[|\]$/g, '');
+  const cidrs = ldapEgressCidrs ||
+    (net.isIPv4(host) ? [`${host}/32`] : net.isIPv6(host) ? [`${host}/128`] : null);
+  return {
+    // AB-18: /32 to the LDAP server when resolvable; hostname
+    // targets that cannot be resolved here keep 0.0.0.0/0 on the
+    // LDAP port only (documented residual — set ldapEgressCidrs).
+    to: cidrs
+      ? cidrs.map((cidr) => ({ ipBlock: { cidr } }))
+      : [{ ipBlock: { cidr: '0.0.0.0/0' } }],
+    ports: [{ protocol: 'TCP', port }]
+  };
 }
 
 const BOOTSTRAP_PYTHON_SCRIPT = String.raw`
@@ -567,7 +642,10 @@ export function buildDexManifests({
   clientId = DEFAULT_DEX_CLIENT_ID,
   connectorId = DEFAULT_DEX_CONNECTOR_ID,
   caBundleConfigMapName = 'vigil-ca-bundle',
-  dexImage = DEFAULT_DEX_IMAGE
+  dexImage = DEFAULT_DEX_IMAGE,
+  ingressNamespace = 'kube-system',
+  ingressPodLabels = { 'app.kubernetes.io/name': 'traefik' },
+  ldapEgressCidrs = null
 }) {
   assertDnsHostname(ingressHost, 'ingressHost');
   if (!String(clientSecret || '').trim()) {
@@ -812,7 +890,17 @@ export function buildDexManifests({
       podSelector: { matchLabels: { app: 'vigil-dex' } },
       policyTypes: ['Ingress', 'Egress'],
       ingress: [
-        { ports: [{ protocol: 'TCP', port: 5556 }] }
+        {
+          // AB-18: Dex (holds the LDAP bind) only from the ingress
+          // controller pods, not any pod in the cluster.
+          from: [{
+            namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': ingressNamespace } },
+            ...(ingressPodLabels && Object.keys(ingressPodLabels).length
+              ? { podSelector: { matchLabels: ingressPodLabels } }
+              : {})
+          }],
+          ports: [{ protocol: 'TCP', port: 5556 }]
+        }
       ],
       egress: [
         {
@@ -822,10 +910,7 @@ export function buildDexManifests({
             { protocol: 'TCP', port: 53 }
           ]
         },
-        {
-          to: [{ ipBlock: { cidr: '0.0.0.0/0' } }],
-          ports: [{ protocol: 'TCP', port: Number(podLdapTarget?.port) || 389 }]
-        }
+        ldapEgressRule(podLdapTarget, ldapEgressCidrs)
       ]
     }
   };
@@ -1210,8 +1295,8 @@ const existingGroupsEarly = await listAll('/Groups');
     console.error('[vigil-ldap-sync] Desired set empty but ' + managed.length + ' managed users exist; refusing mass deactivation');
     process.exit(1);
   }
-  if (!ALLOW_MASS && managed.length >= 4 && toDeactivate > managed.length / 2) {
-    console.error('[vigil-ldap-sync] Would deactivate ' + toDeactivate + '/' + managed.length + ' managed users (>50%); refusing');
+  if (!ALLOW_MASS && managed.length > 0 && toDeactivate > 0 && toDeactivate * 2 >= managed.length) {
+    console.error('[vigil-ldap-sync] Would deactivate ' + toDeactivate + '/' + managed.length + ' managed users (>=50%); refusing');
     process.exit(1);
   }
   if (!ALLOW_MASS) {
@@ -1220,8 +1305,9 @@ const existingGroupsEarly = await listAll('/Groups');
       const cur = byExt.get(gCn.toLowerCase());
       const group = groupMap.get(gCn.toLowerCase());
       const desiredMembers = group ? [...group.members].filter(k => desiredByUid.has(k)).length : 0;
-      if (cur && (cur.members || []).length > 0 && desiredMembers === 0) {
-        console.error('[vigil-ldap-sync] Group ' + gCn + ' would be emptied; refusing (renamed group or partial LDAP?)');
+      const currentMembers = (cur?.members || []).length;
+      if (cur && currentMembers > 0 && (desiredMembers === 0 || (currentMembers - desiredMembers) * 2 >= currentMembers)) {
+        console.error('[vigil-ldap-sync] Group ' + gCn + ' would drop ' + currentMembers + ' -> ' + desiredMembers + ' members (>=50% strip); refusing (renamed group or partial LDAP?)');
         process.exit(1);
       }
     }
@@ -1325,7 +1411,9 @@ export function buildVigilSyncCronJobManifests({
   caBundleConfigMapName = 'vigil-ca-bundle',
   schedule = '*/2 * * * *',
   image = DEFAULT_SYNC_CRON_IMAGE,
-  allowMassDeactivation = false
+  allowMassDeactivation = false,
+  backendPodLabels = { 'app.kubernetes.io/component': 'backend' },
+  ldapEgressCidrs = null
 }) {
   if (!String(scimToken || '').trim()) {
     throw new Error('buildVigilSyncCronJobManifests: scimToken must be non-empty.');
@@ -1493,13 +1581,14 @@ export function buildVigilSyncCronJobManifests({
           ]
         },
         {
-          to: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': namespace } } }],
+          // AB-18: backend pods only, not the whole namespace.
+          to: [{
+            namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': namespace } },
+            podSelector: { matchLabels: backendPodLabels }
+          }],
           ports: [{ protocol: 'TCP', port: Number(backendPort) || 6987 }]
         },
-        {
-          to: [{ ipBlock: { cidr: '0.0.0.0/0' } }],
-          ports: [{ protocol: 'TCP', port: Number(podLdapTarget?.port) || 389 }]
-        }
+        ldapEgressRule(podLdapTarget, ldapEgressCidrs)
       ]
     }
   };
@@ -1807,6 +1896,7 @@ export async function reconcileLdapUsersToVigilScim({
   connectorId = DEFAULT_DEX_CONNECTOR_ID,
   dryRun = false,
   forceMassDeactivation = false,
+  previousDesiredCount = null,
   fetchImpl = globalThis.fetch
 }) {
   if (!scimBaseUrl) throw new Error('scimBaseUrl is required');
@@ -1916,18 +2006,18 @@ export async function reconcileLdapUsersToVigilScim({
       desiredCount: desiredByExternal.size,
       existingActiveManaged: managedActive.length,
       toDeactivateCount: toDeactivate,
+      previousDesiredCount,
       force: forceMassDeactivation
     });
     if (!forceMassDeactivation) {
       for (const groupCn of trackedGroups) {
         const cur = scimGroupByExternal.get(groupCn.toLowerCase());
         const desiredMembers = desiredGroupMembers.get(groupCn.toLowerCase());
-        if (cur && (cur.members || []).length > 0 && (!desiredMembers || desiredMembers.size === 0)) {
-          throw new Error(
-            `Refusing sync: tracked group '${groupCn}' would be emptied (renamed group or partial LDAP result?). ` +
-            'Pass forceMassDeactivation to proceed deliberately.'
-          );
-        }
+        assertNotGroupStrip({
+          groupCn,
+          currentCount: (cur?.members || []).length,
+          desiredCount: desiredMembers ? desiredMembers.size : 0
+        });
       }
     }
   } catch (err) {
@@ -2550,6 +2640,8 @@ export async function syncLdapGroupToVigilSoc({
       connectorId: DEFAULT_DEX_CONNECTOR_ID,
       dryRun,
       forceMassDeactivation,
+      // FG-11 ratchet baseline from the last successful local sync.
+      previousDesiredCount: savedLocal?.lastSummary?.desiredUsers ?? null,
       fetchImpl
     });
     let summary;
@@ -2750,13 +2842,18 @@ export async function prepareVigilSocLdapPreHelm({
   });
   const clientSecret = existingClientSecret || generateSecretToken(24);
 
+  const ldapEgressCidrs = await resolveLdapEgressCidrs(podLdapTarget);
+  if (!ldapEgressCidrs && onLog) {
+    onLog('[vigil-sync] WARNING: LDAP target host could not be resolved to an IP; Dex NetworkPolicy egress stays 0.0.0.0/0 on the LDAP port. Set a podUri with an IP or narrow manually.');
+  }
   const dexManifests = buildDexManifests({
     namespace,
     ingressHost,
     tlsSecretName,
     ldapCfg,
     podLdapTarget,
-    clientSecret
+    clientSecret,
+    ldapEgressCidrs
   });
   await safeKubectlApply(dexManifests, { clusterName, provider, requireContext: true });
 
@@ -2830,7 +2927,8 @@ export async function finalizeVigilSocLdapPostHelm({
     ldapCfg: effectiveLdapCfg,
     podLdapTarget: effectivePodTarget,
     scimToken: bootstrapRes.scimToken,
-    vigilGroup: effectiveLdapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP
+    vigilGroup: effectiveLdapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP,
+    ldapEgressCidrs: await resolveLdapEgressCidrs(effectivePodTarget)
   });
   await safeKubectlApply(cronManifests, { clusterName, provider, requireContext: true });
 

@@ -308,7 +308,9 @@ export async function runNetexecAudit(target, profileId = 'smb-signing', opts = 
   };
 
   const filePath = path.join(netexecDir, `${scanId}.json`);
-  await fs.writeFile(filePath, JSON.stringify(record, null, 2), 'utf8');
+  // CDE-22: scan records are private (0600), incl. pre-existing files.
+  await fs.writeFile(filePath, JSON.stringify(record, null, 2), { mode: 0o600, encoding: 'utf8' });
+  await fs.chmod(filePath, 0o600).catch(() => {});
 
   // GPG sign if configured
   await autoSignIfConfigured(filePath);

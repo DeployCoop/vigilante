@@ -183,10 +183,17 @@ import {
  * runs on bare stdio with no authentication, so any attached LLM —
  * including a prompt-injected one — can call any tool. These tools
  * therefore require an explicit `confirm: true` argument (see
- * requireDestructiveConfirmation): the confirmation is the authorization
- * step for a transport that has no identity to check against. This is
- * deliberately NOT token authn — there is no principal on a stdio channel
- * to authenticate, and inventing one would be theater.
+ * requireToolConfirmation). IMPORTANT, honestly: `confirm: true` is
+ * self-asserted by the same LLM being gated against — it is a speed
+ * bump / intent signal, NOT authorization, and must never be described
+ * as an approval. There is no principal on a stdio channel to
+ * authenticate, and inventing token authn would be theater. The real
+ * operator control is the launch environment, which the LLM cannot
+ * set: VIGILANTE_MCP_GATED_TOOL_ALLOWLIST (comma-separated gated-tool
+ * names, or '*') — when set, any gated tool not listed is refused even
+ * with confirm: true. Operators who attach an untrusted LLM should set
+ * it (possibly to a single harmless name, or empty-ish) rather than
+ * relying on confirm.
  *
  * Criteria: mutates cluster/modules/workloads, triggers SOAR containment
  * or canary/honeynet deployment, takes a forensic snapshot of a live
@@ -194,9 +201,15 @@ import {
  * touches the cluster, replays traffic, or writes to / ingests data into
  * an external system. Pure reads, pure computation, and local
  * report/diff generation are excluded — e.g. submit_ctf_flag only attests
- * verification (no score change), auto_remediate_finding only returns a
- * diff (the MCP path never applies it), and append_audit_ledger is
- * append-only audit traffic.
+ * verification (no score change) and auto_remediate_finding only returns
+ * a diff (the MCP path never applies it).
+ *
+ * AB-12/AB-13 (2026-12-21 hunt): two sibling tiers close the ungated
+ * secret-read and active/mutating holes the destructive set missed, and
+ * a conditional tier gates only the writing mode of otherwise-read
+ * tools. Resources cannot take confirm at all, so they are handled by
+ * redaction / metadata-only responses instead (see redactMcpSecrets and
+ * the ReadResource handler) — same treatment, different mechanism.
  */
 const DESTRUCTIVE_TOOLS = new Set([
   // Cluster / module / challenge mutation
@@ -217,23 +230,94 @@ const DESTRUCTIVE_TOOLS = new Set([
   'broadcast_mesh_threat', 'opencti_create_indicator', 'opencti_push_stix',
   'ingest_bloodhound_data', 'artex_start_campaign',
   // LDAP -> Vigil user sync: creates/deactivates accounts (V19).
-  // dryRun:true is exempted in requireDestructiveConfirmation.
+  // dryRun:true is exempted in requireToolConfirmation.
   'vigil_sync_ldap_users'
 ]);
 
-const CONFIRM_ARG_DESCRIPTION = 'Required for this destructive action: set to true to confirm you intend to run it.';
+/**
+ * Sensitive-read tools (AB-12): no mutation, but the response itself is
+ * secret-bearing or operationally sensitive (password hashes, canary
+ * inventory, pod logs/describe, arbitrary datalake SELECT, verbatim OOB
+ * scan detail incl. default-credential findings, ARTEX status/project/
+ * campaign enumeration). A prompt-injected LLM must not be able to pull
+ * these without even the confirm speed bump; get_openvas_credentials
+ * was already gated on exactly this logic, its siblings were not.
+ */
+export const SENSITIVE_READ_TOOLS = new Set([
+  'export_rakp_hashes', 'list_canary_tokens',
+  'get_pod_logs', 'describe_pod',
+  'query_security_datalake', 'get_oob_scan_details',
+  'artex_status', 'artex_list_projects', 'artex_list_campaigns'
+]);
 
 /**
- * Mark destructive tools in the ListTools response: each gains a `confirm`
- * boolean in its inputSchema and a note in its description, so clients
- * learn the requirement from the tool listing itself.
+ * Active/mutating tools (AB-13): active probing/benchmarking against an
+ * arbitrary host, external sync, audit-ledger append (forgeable entries
+ * — see the handler, where the caller-asserted signerRole is dropped),
+ * evidence-pack export, local process/kernel inspection, and auditing
+ * an arbitrary local path.
  */
-function annotateDestructiveTools(tools) {
+export const ACTIVE_MUTATING_TOOLS = new Set([
+  'run_diagnostic', 'run_ad_sla_check', 'opencti_sync_indicators',
+  'append_audit_ledger', 'export_rfc3161_evidence_pack',
+  'inspect_process_memory', 'scan_process_yara', 'scan_kernel_rootkits',
+  'run_pipeline_audit'
+]);
+
+/**
+ * Conditionally gated tools: the plain read/compute mode stays ungated,
+ * the writing mode requires confirm (same pattern as the pre-existing
+ * artex_get_findings sync/includeEvidence check). Report saves are
+ * opt-in (default off) as of AB-13; requesting a save is the gated act.
+ */
+export const CONDITIONALLY_GATED_TOOLS = new Set([
+  'get_host_dossier',        // refresh:true rebuilds (writes) the dossier
+  'generate_mitre_report',   // saveEvidence:true writes evidence records
+  'generate_kspm_scorecard', // saveEvidence:true writes evidence records
+  'run_purple_simulation'    // saveReport:true writes the report file
+]);
+
+export const GATED_TOOLS = new Set([
+  ...DESTRUCTIVE_TOOLS, ...SENSITIVE_READ_TOOLS,
+  ...ACTIVE_MUTATING_TOOLS, ...CONDITIONALLY_GATED_TOOLS
+]);
+
+function gateTierOf(name) {
+  if (DESTRUCTIVE_TOOLS.has(name)) return 'destructive';
+  if (SENSITIVE_READ_TOOLS.has(name)) return 'sensitive-read';
+  if (ACTIVE_MUTATING_TOOLS.has(name)) return 'active/mutating';
+  if (CONDITIONALLY_GATED_TOOLS.has(name)) return 'conditionally gated';
+  return null;
+}
+
+/** True when this specific call of a conditionally gated tool writes. */
+function conditionalGateTriggered(name, args) {
+  if (!args) return false;
+  if (name === 'get_host_dossier') return args.refresh === true;
+  if (name === 'generate_mitre_report' || name === 'generate_kspm_scorecard') {
+    return args.saveEvidence === true;
+  }
+  if (name === 'run_purple_simulation') return args.saveReport === true;
+  return false;
+}
+
+const CONFIRM_ARG_DESCRIPTION = 'Required for this gated action: set to true to confirm you intend to run it. Note: confirm is an intent signal, not authorization.';
+
+/**
+ * Mark gated tools in the ListTools response: each gains a `confirm`
+ * boolean in its inputSchema and a tier note in its description, so
+ * clients learn the requirement from the tool listing itself.
+ */
+function annotateGatedTools(tools) {
   return tools.map((tool) => {
-    if (!DESTRUCTIVE_TOOLS.has(tool.name)) return tool;
+    const tier = gateTierOf(tool.name);
+    if (!tier) return tool;
+    const note = tier === 'conditionally gated'
+      ? '[Requires confirm: true for its writing mode (refresh/save).]'
+      : `[${tier[0].toUpperCase()}${tier.slice(1)} action — requires confirm: true.]`;
     return {
       ...tool,
-      description: `${tool.description} [Destructive action — requires confirm: true.]`,
+      description: `${tool.description} ${note}`,
       inputSchema: {
         ...tool.inputSchema,
         properties: {
@@ -245,27 +329,137 @@ function annotateDestructiveTools(tools) {
   });
 }
 
-/**
- * Enforce the confirmation gate at the top of the tool dispatcher. Returns
- * an MCP error result when a destructive tool is called without
- * `confirm: true`, or null when the call may proceed.
- */
-function requireDestructiveConfirmation(name, args) {
-  if (!DESTRUCTIVE_TOOLS.has(name)) return null;
-  if (args && args.confirm === true) return null;
-  // V19: a dry-run LDAP sync writes nothing, so it needs no confirmation;
-  // any real sync (dryRun not exactly true) stays confirm-gated.
-  if (name === 'vigil_sync_ldap_users' && args && args.dryRun === true) return null;
+function gateError(name, message) {
   return {
     content: [{
       type: 'text',
-      text: JSON.stringify({
-        success: false,
-        tool: name,
-        error: `Tool '${name}' is a destructive action and requires explicit confirmation: call it again with confirm: true.`
-      }, null, 2)
+      text: JSON.stringify({ success: false, tool: name, error: message }, null, 2)
     }],
     isError: true
+  };
+}
+
+/**
+ * Enforce the confirmation gate at the top of the tool dispatcher.
+ * Returns an MCP error result when a gated tool is called without
+ * `confirm: true` (or is refused by the operator allowlist), or null
+ * when the call may proceed. See the DESTRUCTIVE_TOOLS docblock:
+ * confirm is self-asserted and is NOT authorization; the operator
+ * allowlist env var is the control the LLM cannot reach.
+ */
+function requireToolConfirmation(name, args) {
+  const tier = gateTierOf(name);
+  if (!tier) return null;
+  if (tier === 'conditionally gated' && !conditionalGateTriggered(name, args)) return null;
+  // V19: a dry-run LDAP sync writes nothing, so it needs no confirmation;
+  // any real sync (dryRun not exactly true) stays confirm-gated.
+  if (name === 'vigil_sync_ldap_users' && args && args.dryRun === true) return null;
+  const allowlist = process.env.VIGILANTE_MCP_GATED_TOOL_ALLOWLIST;
+  if (allowlist != null && allowlist.trim() !== '' && allowlist.trim() !== '*') {
+    const allowed = new Set(allowlist.split(',').map((t) => t.trim()).filter(Boolean));
+    if (!allowed.has(name)) {
+      return gateError(name,
+        `Tool '${name}' is refused by the operator allowlist (VIGILANTE_MCP_GATED_TOOL_ALLOWLIST); confirm: true does not override it.`);
+    }
+  }
+  if (args && args.confirm === true) return null;
+  return gateError(name,
+    `Tool '${name}' is a ${tier} action and requires explicit confirmation: call it again with confirm: true.`);
+}
+
+// -------------------------------------------------------------------
+// Secret redaction for MCP resources / ungated reads (AB-12).
+// Resources have no confirm channel, so secret-bearing resources are
+// redacted or metadata-only by default. Raw evidence/scan/OOB content
+// is returned verbatim only when the operator launches the server with
+// VIGILANTE_MCP_ALLOW_RAW_RESOURCES=1 — an env the LLM cannot set.
+// -------------------------------------------------------------------
+const SECRET_KEY_RE = /(api[-_]?key|access[-_]?key|secret|token|password|passwd|credential|private[-_]?key|signing[-_]?key|bearer|session[-_]?id|cookie|^flag$|custom[-_]?flag|flag[-_]?value|rakp[-_]?hash|^hash$|hash[-_]?value|default[-_]?cred)/i;
+const SECRET_SHAPE_RES = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/,
+  /\b[0-9a-fA-F]{64,}\b/
+];
+
+export function redactSecretShapesInText(text) {
+  if (typeof text !== 'string') return text;
+  let out = text.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)([^\s@]+)(@)/gi, '$1[REDACTED]$3');
+  for (const re of SECRET_SHAPE_RES) out = out.replace(new RegExp(re.source, re.ignoreCase ? 'gi' : 'g'), '[REDACTED]');
+  return out;
+}
+
+/**
+ * Deep-redact a value for MCP exposure: secret-named keys (apiKeys,
+ * flagSecret, signingSecret, tokens, passwords, flags, hashes, ...)
+ * lose their values, and secret-shaped strings are scrubbed wherever
+ * they appear. Booleans/numbers/null are kept even under secret-named
+ * keys, so presence flags and counts (hashPresent, totalRakpHashes)
+ * survive. Empty strings stay empty (an unset apiKey is not a secret).
+ */
+export function redactMcpSecrets(value, keyHint = '') {
+  if (value == null || typeof value === 'boolean' || typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    if (value !== '' && SECRET_KEY_RE.test(keyHint)) return '[REDACTED]';
+    return redactSecretShapesInText(value);
+  }
+  if (Array.isArray(value)) {
+    if (SECRET_KEY_RE.test(keyHint) && value.some((v) => typeof v === 'string' && v !== '')) {
+      return '[REDACTED]';
+    }
+    return value.map((v) => redactMcpSecrets(v, keyHint));
+  }
+  if (typeof value === 'object') {
+    if (SECRET_KEY_RE.test(keyHint)) {
+      const hasSecretLeaf = Object.values(value).some(
+        (v) => (typeof v === 'string' && v !== '') || (v && typeof v === 'object'));
+      if (hasSecretLeaf) return '[REDACTED]';
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactMcpSecrets(v, k);
+    return out;
+  }
+  return value;
+}
+
+function rawResourcesAllowed() {
+  const v = process.env.VIGILANTE_MCP_ALLOW_RAW_RESOURCES;
+  return v === '1' || v === 'true';
+}
+
+/** Metadata-only stand-in for a raw resource body (AB-12). */
+function rawResourceMetadata(uri, content, extra = {}) {
+  const text = typeof content === 'string' ? content : JSON.stringify(content ?? '');
+  return {
+    contents: [{
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify({
+        ...extra,
+        redacted: true,
+        bytes: Buffer.byteLength(text, 'utf8'),
+        lines: text ? text.split('\n').length : 0,
+        sha256: crypto.createHash('sha256').update(text).digest('hex'),
+        note: 'Raw content is not returned over MCP by default. The operator can opt in by launching the server with VIGILANTE_MCP_ALLOW_RAW_RESOURCES=1.'
+      }, null, 2)
+    }]
+  };
+}
+
+/**
+ * Resolve cluster targeting for MCP handlers (AB-15): explicit args win,
+ * then the operator config defaults — never a hardcoded cluster name
+ * with a null provider, which silently retargeted k3s deployments.
+ */
+function resolveClusterTarget(args = {}) {
+  const cfg = loadConfig();
+  return {
+    clusterName: args.clusterName || cfg.defaults?.clusterName || 'vigilante-dev',
+    provider: args.provider || cfg.defaults?.clusterProvider || null,
+    domain: args.domain || cfg.defaults?.domain || 'vigilante.local'
   };
 }
 
@@ -484,7 +678,7 @@ export function createVigilanteMcpServer() {
         {
           uri: 'vigilante://config',
           name: 'Vigilante Configuration & Settings',
-          description: 'Current configuration settings, default domain, cluster name, hostr sync, and GPG signing identity.',
+          description: 'Current configuration settings (secrets redacted: apiKeys, flag/signing secrets, tokens, passwords), default domain, cluster name, hostr sync, and GPG signing identity.',
           mimeType: 'application/json'
         },
         {
@@ -532,7 +726,7 @@ export function createVigilanteMcpServer() {
         {
           uri: 'vigilante://oob/hashes',
           name: 'IPMI RAKP-2 Hashes Vault',
-          description: 'Aggregated RAKP-2 password authentication hashes extracted from IPMI 2.0 services, formatted for Hashcat (-m 7300).',
+          description: 'Metadata about RAKP-2 hashes extracted from IPMI 2.0 services (counts/hosts only — hash values are never returned here; use the gated export_rakp_hashes tool).',
           mimeType: 'text/plain'
         },
         {
@@ -590,25 +784,25 @@ export function createVigilanteMcpServer() {
         {
           uriTemplate: 'vigilante://evidence/{network}/{hostIp}',
           name: 'Host Forensic Evidence Triage Bundle',
-          description: 'All forensic evidence artifacts captured for a specific host within a subnet (ping, mtr, dns, tls, http headers, arp).',
+          description: 'Forensic evidence artifact listing for a specific host within a subnet (metadata only, secrets redacted).',
           mimeType: 'application/json'
         },
         {
           uriTemplate: 'vigilante://evidence/{network}/{hostIp}/{filename}',
           name: 'Raw Forensic Evidence File',
-          description: 'Raw content of a specific forensic artifact file in the evidence vault.',
+          description: 'Metadata (size/line count/SHA-256) for a specific forensic artifact file; raw content only if the operator launched the server with VIGILANTE_MCP_ALLOW_RAW_RESOURCES=1.',
           mimeType: 'text/plain'
         },
         {
           uriTemplate: 'vigilante://scans/{filename}',
           name: 'Raw Nmap Scan Report',
-          description: 'Raw text or XML content of a saved Nmap scan report.',
+          description: 'Metadata (size/line count/SHA-256) for a saved Nmap scan report; raw content only if the operator launched the server with VIGILANTE_MCP_ALLOW_RAW_RESOURCES=1.',
           mimeType: 'text/plain'
         },
         {
           uriTemplate: 'vigilante://oob/scan/{filename}',
           name: 'Out-of-Band Scan Report Details',
-          description: 'Parsed BMC hardware inventory, discovered management protocols, CVEs, default credentials, and raw NDJSON events for a specific OOB scan report.',
+          description: 'Parsed BMC hardware inventory, discovered management protocols, and CVEs for a specific OOB scan report, with hashes/credentials/secrets redacted (verbatim only under the operator raw-resources opt-in, or via the gated get_oob_scan_details tool).',
           mimeType: 'application/json'
         }
       ]
@@ -649,7 +843,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({ totalHosts: hosts.length, hosts }, null, 2)
+            text: JSON.stringify(redactMcpSecrets({ totalHosts: hosts.length, hosts }), null, 2)
           }
         ]
       };
@@ -684,7 +878,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({ subnetsCount: Object.keys(subnets).length, subnets }, null, 2)
+            text: JSON.stringify(redactMcpSecrets({ subnetsCount: Object.keys(subnets).length, subnets }), null, 2)
           }
         ]
       };
@@ -698,7 +892,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify(vault, null, 2)
+            text: JSON.stringify(redactMcpSecrets(vault), null, 2)
           }
         ]
       };
@@ -712,7 +906,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({ count: pods.length, pods }, null, 2)
+            text: JSON.stringify(redactMcpSecrets({ count: pods.length, pods }), null, 2)
           }
         ]
       };
@@ -727,7 +921,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({ instances, activeK3dClusters: k3dClusters }, null, 2)
+            text: JSON.stringify(redactMcpSecrets({ instances, activeK3dClusters: k3dClusters }), null, 2)
           }
         ]
       };
@@ -755,7 +949,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({ domain, modules }, null, 2)
+            text: JSON.stringify(redactMcpSecrets({ domain, modules }), null, 2)
           }
         ]
       };
@@ -770,13 +964,16 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({ xmlScans, textScans }, null, 2)
+            text: JSON.stringify(redactMcpSecrets({ xmlScans, textScans }), null, 2)
           }
         ]
       };
     }
 
-    // H. Config Settings
+    // H. Config Settings (AB-12: resources have no confirm channel, so
+    // the config is deep-redacted — provider apiKeys, ctf.flagSecret,
+    // ledger signingSecret, tokens/passwords by key and by shape —
+    // instead of returning loadConfig() verbatim.)
     if (uri === 'vigilante://config') {
       const cfg = loadConfig();
       const gpgKeys = await listSecretKeys();
@@ -785,7 +982,12 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({ config: cfg, availableGpgKeys: gpgKeys }, null, 2)
+            text: JSON.stringify({
+              config: redactMcpSecrets(cfg),
+              availableGpgKeys: redactMcpSecrets(gpgKeys),
+              redacted: true,
+              note: 'Secret values are redacted on this resource and are never returned over MCP.'
+            }, null, 2)
           }
         ]
       };
@@ -832,10 +1034,10 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({
+            text: JSON.stringify(redactMcpSecrets({
               count: incidents.length,
               incidents
-            }, null, 2)
+            }), null, 2)
           }
         ]
       };
@@ -855,7 +1057,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'image/svg+xml',
-            text: svg
+            text: redactSecretShapesInText(svg)
           }
         ]
       };
@@ -875,7 +1077,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'text/html',
-            text: html
+            text: redactSecretShapesInText(html)
           }
         ]
       };
@@ -889,11 +1091,11 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({
+            text: JSON.stringify(redactMcpSecrets({
               count: active.length,
               activeChallenges: active,
               templates: publicChallengeTemplates()
-            }, null, 2)
+            }), null, 2)
           }
         ]
       };
@@ -905,14 +1107,15 @@ export function createVigilanteMcpServer() {
       const cfg = loadConfig();
       const cluster = cfg.defaults?.clusterName || 'vigilante-dev';
       const domain = cfg.defaults?.domain || 'vigilante.local';
-      const status = await falcoMod.status({ domain, clusterName: cluster });
+      const provider = cfg.defaults?.clusterProvider || null;
+      const status = await falcoMod.status({ domain, clusterName: cluster, provider });
       const driver = falcoMod.getDriverInfo();
       return {
         contents: [
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({ ...status, driver }, null, 2)
+            text: JSON.stringify(redactMcpSecrets({ ...status, driver }), null, 2)
           }
         ]
       };
@@ -946,12 +1149,12 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({
+            text: JSON.stringify(redactMcpSecrets({
               ...status,
               runtime,
               scenariosCount: REDAIRANGE_SCENARIOS.length,
               bridgedCount: bridged.length
-            }, null, 2)
+            }), null, 2)
           }
         ]
       };
@@ -987,11 +1190,11 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({
+            text: JSON.stringify(redactMcpSecrets({
               ...status,
               runtime: mod.getRuntimeInfo(),
               connection
-            }, null, 2)
+            }), null, 2)
           }
         ]
       };
@@ -1049,7 +1252,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify(matchedHost, null, 2)
+            text: JSON.stringify(redactMcpSecrets(matchedHost), null, 2)
           }
         ]
       };
@@ -1067,7 +1270,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify(hostEvidence, null, 2)
+            text: JSON.stringify(redactMcpSecrets(hostEvidence), null, 2)
           }
         ]
       };
@@ -1081,6 +1284,11 @@ export function createVigilanteMcpServer() {
       const filename = decodeURIComponent(evidenceFileMatch[3]);
       const content = await readEvidenceFile(network, hostIp, filename);
 
+      // AB-12: raw evidence is metadata-only over MCP unless the
+      // operator opted in at launch (VIGILANTE_MCP_ALLOW_RAW_RESOURCES=1).
+      if (!rawResourcesAllowed()) {
+        return rawResourceMetadata(uri, content, { network, hostIp, filename });
+      }
       return {
         contents: [
           {
@@ -1105,6 +1313,9 @@ export function createVigilanteMcpServer() {
       }
 
       const content = await readSavedScan(found.filePath);
+      if (!rawResourcesAllowed()) {
+        return rawResourceMetadata(uri, content, { filename });
+      }
       return {
         contents: [
           {
@@ -1124,7 +1335,7 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify({ total: scans.length, scans }, null, 2)
+            text: JSON.stringify(redactMcpSecrets({ total: scans.length, scans }), null, 2)
           }
         ]
       };
@@ -1173,7 +1384,11 @@ export function createVigilanteMcpServer() {
           {
             uri,
             mimeType: 'application/json',
-            text: JSON.stringify(scan, null, 2)
+            // AB-12: was verbatim (hashes/default credentials/raw events)
+            // while oob/hashes was carefully metadata-only. Redact here;
+            // verbatim requires the operator raw opt-in or the gated
+            // get_oob_scan_details tool.
+            text: JSON.stringify(rawResourcesAllowed() ? scan : redactMcpSecrets(scan), null, 2)
           }
         ]
       };
@@ -1187,7 +1402,7 @@ export function createVigilanteMcpServer() {
   // -------------------------------------------------------------
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
-      tools: annotateDestructiveTools([
+      tools: annotateGatedTools([
         {
           name: 'list_hosts',
           description: 'Query discovered network hosts across Nmap XML scans with optional filtering by IP, CIDR subnet, open port, service name, or state (up/down).',
@@ -1471,8 +1686,12 @@ export function createVigilanteMcpServer() {
               },
               clusterName: {
                 type: 'string',
-                description: 'Target k3d cluster instance name (default: vigilante-dev)'
-              }
+                description: 'Target cluster instance name (default: defaults.clusterName from config)'
+              },
+              provider: {
+                type: 'string',
+                description: 'Cluster provider (k3d/k3s); defaults to defaults.clusterProvider from config'
+              },
             },
             required: ['scenario']
           }
@@ -1670,8 +1889,12 @@ export function createVigilanteMcpServer() {
               },
               clusterName: {
                 type: 'string',
-                description: 'Cluster name (default: vigilante-dev)'
-              }
+                description: 'Cluster name (default: defaults.clusterName from config)'
+              },
+              provider: {
+                type: 'string',
+                description: 'Cluster provider (k3d/k3s); defaults to defaults.clusterProvider from config'
+              },
             }
           }
         },
@@ -1687,8 +1910,12 @@ export function createVigilanteMcpServer() {
               },
               clusterName: {
                 type: 'string',
-                description: 'Cluster name (default: vigilante-dev)'
-              }
+                description: 'Cluster name (default: defaults.clusterName from config)'
+              },
+              provider: {
+                type: 'string',
+                description: 'Cluster provider (k3d/k3s); defaults to defaults.clusterProvider from config'
+              },
             }
           }
         },
@@ -1726,7 +1953,15 @@ export function createVigilanteMcpServer() {
               namespace: {
                 type: 'string',
                 description: 'Kubernetes namespace (default: kctf)'
-              }
+              },
+              clusterName: {
+                type: 'string',
+                description: 'Cluster name (default: defaults.clusterName from config)'
+              },
+              provider: {
+                type: 'string',
+                description: 'Cluster provider (k3d/k3s); defaults to defaults.clusterProvider from config'
+              },
             }
           }
         },
@@ -1743,7 +1978,15 @@ export function createVigilanteMcpServer() {
               namespace: {
                 type: 'string',
                 description: 'Kubernetes namespace (default: kctf)'
-              }
+              },
+              clusterName: {
+                type: 'string',
+                description: 'Cluster name (default: defaults.clusterName from config)'
+              },
+              provider: {
+                type: 'string',
+                description: 'Cluster provider (k3d/k3s); defaults to defaults.clusterProvider from config'
+              },
             },
             required: ['challengeName']
           }
@@ -1757,7 +2000,15 @@ export function createVigilanteMcpServer() {
               namespace: {
                 type: 'string',
                 description: 'Kubernetes namespace (default: kctf)'
-              }
+              },
+              clusterName: {
+                type: 'string',
+                description: 'Cluster name (default: defaults.clusterName from config)'
+              },
+              provider: {
+                type: 'string',
+                description: 'Cluster provider (k3d/k3s); defaults to defaults.clusterProvider from config'
+              },
             }
           }
         },
@@ -2026,7 +2277,11 @@ export function createVigilanteMcpServer() {
               },
               clusterName: {
                 type: 'string',
-                description: 'Target cluster name (default: vigilante-dev)'
+                description: 'Target cluster name (default: defaults.clusterName from config)'
+              },
+              provider: {
+                type: 'string',
+                description: 'Cluster provider (k3d/k3s); defaults to defaults.clusterProvider from config'
               },
               deleteNamespace: {
                 type: 'boolean',
@@ -2052,7 +2307,11 @@ export function createVigilanteMcpServer() {
               },
               clusterName: {
                 type: 'string',
-                description: 'Target cluster name (default: vigilante-dev)'
+                description: 'Target cluster name (default: defaults.clusterName from config)'
+              },
+              provider: {
+                type: 'string',
+                description: 'Cluster provider (k3d/k3s); defaults to defaults.clusterProvider from config'
               },
               domain: {
                 type: 'string',
@@ -2265,7 +2524,7 @@ export function createVigilanteMcpServer() {
               },
               refresh: {
                 type: 'boolean',
-                description: 'Force re-compilation of dossier across local evidence sources'
+                description: 'Force re-compilation of dossier across local evidence sources (writes; requires confirm: true)'
               }
             },
             required: ['target']
@@ -2311,7 +2570,7 @@ export function createVigilanteMcpServer() {
             properties: {
               saveEvidence: {
                 type: 'boolean',
-                description: 'Save signed JSON and Markdown evidence records (default: true)'
+                description: 'Save signed JSON and Markdown evidence records (default: false; saving requires confirm: true)'
               }
             }
           }
@@ -2333,6 +2592,15 @@ export function createVigilanteMcpServer() {
               reason: {
                 type: 'string',
                 description: 'Operational justification for emergency containment'
+              },
+              clusterName: {
+                type: 'string',
+                description: 'Target cluster name (default: config defaults.clusterName; required with provider — no ambient-context containment)'
+              },
+              provider: {
+                type: 'string',
+                enum: ['k3s', 'k3d'],
+                description: 'Cluster provider (default: config defaults.clusterProvider)'
               }
             },
             required: ['podName']
@@ -2515,7 +2783,7 @@ export function createVigilanteMcpServer() {
               },
               saveEvidence: {
                 type: 'boolean',
-                description: 'Save signed JSON and Markdown evidence records (default: true)'
+                description: 'Save signed JSON and Markdown evidence records (default: false; saving requires confirm: true)'
               }
             }
           }
@@ -2580,6 +2848,10 @@ export function createVigilanteMcpServer() {
                 type: 'string',
                 enum: ['lateral-smb-exfil', 'container-escape-privileged'],
                 description: 'Adversary scenario to execute (default: lateral-smb-exfil)'
+              },
+              saveReport: {
+                type: 'boolean',
+                description: 'Save the simulation report to disk (default: false; saving requires confirm: true)'
               }
             }
           }
@@ -2965,8 +3237,9 @@ export function createVigilanteMcpServer() {
             type: 'object',
             properties: {
               entryType: { type: 'string', description: 'Type of audit record (e.g. INCIDENT_VERDICT, CONTAINMENT_ACTION)' },
-              payload: { type: 'object', description: 'Evidence or event payload' },
-              signerRole: { type: 'string', description: 'Signer role (default: IncidentCommander)' }
+              payload: { type: 'object', description: 'Evidence or event payload' }
+              // No signerRole: the signer identity is operator-bound
+              // (VIGILANTE_MCP_SIGNER_ROLE), never caller-asserted (AB-13).
             },
             required: ['entryType', 'payload']
           }
@@ -3311,10 +3584,12 @@ export function createVigilanteMcpServer() {
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args = {} } = request.params;
 
-    // R02: destructive tools require an explicit `confirm: true`
+    // R02/AB-12/AB-13: gated tools require an explicit `confirm: true`
     // argument. The MCP transport is bare stdio with no identity, so
-    // confirmation — not a token check — is the authorization step here.
-    const confirmationError = requireDestructiveConfirmation(name, args);
+    // confirm is only an intent signal, NOT authorization (it is
+    // self-asserted by the calling LLM); the operator allowlist env
+    // var in requireToolConfirmation is the unreachable-by-LLM control.
+    const confirmationError = requireToolConfirmation(name, args);
     if (confirmationError) return confirmationError;
 
     // Tool: list_hosts
@@ -3467,7 +3742,7 @@ export function createVigilanteMcpServer() {
           content: [
             {
               type: 'text',
-              text: JSON.stringify(hostEvidence, null, 2)
+              text: JSON.stringify(redactMcpSecrets(hostEvidence), null, 2)
             }
           ]
         };
@@ -3726,12 +4001,14 @@ export function createVigilanteMcpServer() {
 
     // Tool: run_threat_simulation
     if (name === 'run_threat_simulation') {
-      const { scenario, namespace = 'opensearch', clusterName = 'vigilante-dev' } = args;
+      const { scenario, namespace = 'opensearch' } = args;
+      const { clusterName, provider } = resolveClusterTarget(args);
       const logs = [];
       const result = await executeThreatPlaybook({
         playbook: scenario,
         namespace,
         clusterName,
+        provider,
         onLog: (msg) => logs.push(msg)
       });
 
@@ -3893,7 +4170,7 @@ export function createVigilanteMcpServer() {
           content: [
             {
               type: 'text',
-              text: html
+              text: redactSecretShapesInText(html)
             }
           ]
         };
@@ -3905,7 +4182,7 @@ export function createVigilanteMcpServer() {
         content: [
           {
             type: 'text',
-            text: svg
+            text: redactSecretShapesInText(svg)
           }
         ]
       };
@@ -3979,8 +4256,9 @@ export function createVigilanteMcpServer() {
 
     // Tool: kctf_status
     if (name === 'kctf_status') {
-      const { namespace = 'kctf', clusterName = 'vigilante-dev' } = args;
-      const challenges = await listActiveChallenges({ namespace, clusterName });
+      const { namespace = 'kctf' } = args;
+      const { clusterName, provider } = resolveClusterTarget(args);
+      const challenges = await listActiveChallenges({ namespace, clusterName, provider });
       return {
         content: [
           {
@@ -3998,8 +4276,9 @@ export function createVigilanteMcpServer() {
 
     // Tool: list_ctf_challenges
     if (name === 'list_ctf_challenges') {
-      const { namespace = 'kctf', clusterName = 'vigilante-dev' } = args;
-      const active = await listActiveChallenges({ namespace, clusterName });
+      const { namespace = 'kctf' } = args;
+      const { clusterName, provider } = resolveClusterTarget(args);
+      const active = await listActiveChallenges({ namespace, clusterName, provider });
       return {
         content: [
           {
@@ -4024,6 +4303,7 @@ export function createVigilanteMcpServer() {
         powDifficultySeconds = 0,
         namespace = 'kctf'
       } = args;
+      const { clusterName, provider } = resolveClusterTarget(args);
       const result = await spinUpChallenge({
         templateId,
         customName,
@@ -4031,7 +4311,9 @@ export function createVigilanteMcpServer() {
         customPort,
         customFlag,
         powDifficultySeconds,
-        namespace
+        namespace,
+        clusterName,
+        provider
       });
       return {
         content: [
@@ -4049,7 +4331,8 @@ export function createVigilanteMcpServer() {
       if (!challengeName) {
         throw new Error("Argument 'challengeName' is required.");
       }
-      const result = await deleteChallenge({ challengeName, namespace });
+      const { clusterName, provider } = resolveClusterTarget(args);
+      const result = await deleteChallenge({ challengeName, namespace, clusterName, provider });
       return {
         content: [
           {
@@ -4063,7 +4346,8 @@ export function createVigilanteMcpServer() {
     // Tool: get_ctf_tournament_status
     if (name === 'get_ctf_tournament_status') {
       const { namespace = 'kctf' } = args;
-      const activeChals = await listActiveChallenges({ namespace });
+      const { clusterName, provider } = resolveClusterTarget(args);
+      const activeChals = await listActiveChallenges({ namespace, clusterName, provider });
       // Live standings from the persisted tournament state the web portal
       // writes. When nothing has been persisted yet there is no tournament
       // to report — the tool says so instead of showing demo standings.
@@ -4387,15 +4671,22 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: uninstall_module
     if (name === 'uninstall_module') {
-      const { moduleId, namespace = 'default', clusterName = 'vigilante-dev', deleteNamespace = false } = args;
+      const { moduleId, namespace = 'default', deleteNamespace = false } = args;
       if (!moduleId) {
         throw new Error("Argument 'moduleId' is required.");
       }
+      // AB-15: thread provider (args > config defaults) — previously
+      // never supplied, so the resolver guessed the context. Passed
+      // top-level (registry uninstallModule) and as options.provider
+      // (the module install/uninstall interface) to match both.
+      const { clusterName, provider } = resolveClusterTarget(args);
       const result = await globalModuleRegistry.uninstallModule({
         moduleId,
         namespace,
         clusterName,
-        deleteNamespace
+        deleteNamespace,
+        provider,
+        options: { provider }
       });
       return {
         content: [
@@ -4409,15 +4700,20 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: reset_module
     if (name === 'reset_module') {
-      const { moduleId, namespace = 'default', clusterName = 'vigilante-dev', domain = 'vigilante.local' } = args;
+      const { moduleId, namespace = 'default' } = args;
       if (!moduleId) {
         throw new Error("Argument 'moduleId' is required.");
       }
+      // AB-15: provider threaded as options.provider (registry/module
+      // interface) and top-level; cluster/domain default from config.
+      const { clusterName, provider, domain } = resolveClusterTarget(args);
       const result = await globalModuleRegistry.resetModule({
         moduleId,
         domain,
         namespace,
-        clusterName
+        clusterName,
+        provider,
+        options: { provider }
       });
       return {
         content: [
@@ -4474,7 +4770,7 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ total: scans.length, scans }, null, 2)
+            text: JSON.stringify(redactMcpSecrets({ total: scans.length, scans }), null, 2)
           }
         ]
       };
@@ -4697,7 +4993,9 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: generate_mitre_report
     if (name === 'generate_mitre_report') {
-      const { saveEvidence = true } = args;
+      // AB-13: save is opt-in (was save-by-default); saveEvidence:true
+      // is confirm-gated in requireToolConfirmation.
+      const { saveEvidence = false } = args;
       const result = saveEvidence
         ? await saveMitreReport()
         : { matrix: generateMitreCoverageMatrix(), markdown: generateMitreMarkdownReport(generateMitreCoverageMatrix()) };
@@ -4714,7 +5012,11 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: isolate_workload
     if (name === 'isolate_workload') {
       const { podName, namespace = 'default', reason = 'Emergency containment via MCP' } = args;
-      const result = await isolatePod({ podName, namespace, reason });
+      // AB-1/AB-2 integrator: isolatePod requires clusterName+provider;
+      // resolve from args/config defaults, never ambient context. A null
+      // provider surfaces as isolatePod's named refusal.
+      const { clusterName, provider } = resolveClusterTarget(args);
+      const result = await isolatePod({ podName, namespace, reason, clusterName, provider });
       return {
         content: [
           {
@@ -4742,11 +5044,14 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: investigate_incident
     if (name === 'investigate_incident') {
       const { target, incidentId, triggerAlert, automatedContainment = true } = args;
+      const { clusterName, provider } = resolveClusterTarget(args);
       const result = await runAgentSocInvestigation({
         target,
         incidentId,
         triggerAlert,
-        automatedContainment
+        automatedContainment,
+        clusterName,
+        provider
       });
       return {
         content: [
@@ -4891,7 +5196,7 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: generate_kspm_scorecard
     if (name === 'generate_kspm_scorecard') {
-      const { namespace, saveEvidence = true } = args;
+      const { namespace, saveEvidence = false } = args;
       const scorecard = await generateKspmScorecard({ namespace });
       const report = saveEvidence ? await saveKspmReport(scorecard) : null;
       return {
@@ -4953,10 +5258,12 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: run_purple_simulation
     if (name === 'run_purple_simulation') {
-      const { scenario = 'lateral-smb-exfil' } = args;
+      // AB-13: report save is opt-in (was unconditional); saveReport:true
+      // is confirm-gated in requireToolConfirmation.
+      const { scenario = 'lateral-smb-exfil', saveReport = false } = args;
       const sim = await runPurpleTeamSimulation(scenario);
       const scorecard = calculatePurpleScorecard(sim);
-      const reportPath = await savePurpleReport(sim, scorecard);
+      const reportPath = saveReport ? await savePurpleReport(sim, scorecard) : null;
       return {
         content: [
           {
@@ -5244,11 +5551,21 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: append_audit_ledger
     if (name === 'append_audit_ledger') {
+      // AB-13: gated (ACTIVE_MUTATING_TOOLS) and the signer role is
+      // operator-bound via launch env, never caller-asserted — a
+      // supplied signerRole is ignored, and raw caller args are no
+      // longer forwarded as ledger options. Entries are attributed to
+      // the MCP surface so they cannot masquerade as a human signer.
+      const signerRole = process.env.VIGILANTE_MCP_SIGNER_ROLE || 'IncidentCommander';
       const entry = await appendLedgerEntry(
         args.entryType,
-        args.payload,
-        { role: args.signerRole || 'IncidentCommander' },
-        args
+        {
+          ...(args.payload && typeof args.payload === 'object' ? args.payload : { value: args.payload }),
+          assertedBy: 'mcp',
+          signerRoleSource: process.env.VIGILANTE_MCP_SIGNER_ROLE ? 'operator-env' : 'operator-default'
+        },
+        { role: signerRole },
+        { source: 'mcp' }
       );
       return {
         content: [{ type: 'text', text: JSON.stringify(entry, null, 2) }]

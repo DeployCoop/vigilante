@@ -8,6 +8,7 @@ import { logger } from '../utils/logger.js';
 import { execStream, exec } from '../utils/exec.js';
 import { getVigilantePlaybooksDir, loadConfig, sanitizePathComponent, shQuote, assertDnsLabel } from './config.js';
 import { NIST_ATTACK_VECTORS } from './nist.js';
+import { resolveClusterContext } from './k8s.js';
 
 /**
  * Built-in standard threat simulation playbooks representing major MITRE ATT&CK & NIST SP 800-61 categories
@@ -601,17 +602,28 @@ ${curlCommands}
  * @param {Object} options
  * @param {string|Object} options.playbook - Playbook ID, file path, or playbook object
  * @param {string} [options.namespace='opensearch']
- * @param {string} [options.clusterName='vigilante-dev']
+ * @param {string} [options.clusterName] - required with provider (no ambient apply)
+ * @param {string} [options.provider] - 'k3s' | 'k3d'
  * @param {Function} [options.onLog]
  * @returns {Promise<{ success: boolean, playbook: Object, eventsCount: number, namespace: string }>}
  */
 export async function executeThreatPlaybook({
   playbook,
   namespace = 'opensearch',
-  clusterName = 'vigilante-dev',
+  clusterName = null,
+  provider = null,
   onLog = null,
   customDir = null
 }) {
+  // AB-15 integrator: clusterName was accepted but unused and kubectl
+  // ran on the ambient context. Resolve fail-closed from the named
+  // cluster+provider (config defaults supplied by callers) and thread
+  // ctxArgs/kubeEnv through every kubectl call.
+  const cfgDefaults = loadConfig().defaults || {};
+  const { ctxArgs, kubeEnv } = await resolveClusterContext(
+    clusterName || cfgDefaults.clusterName,
+    provider || cfgDefaults.clusterProvider || null
+  );
   const targetPlaybook = typeof playbook === 'object' ? playbook : await loadPlaybook(playbook, { customDir });
   const targetNamespace = namespace || 'opensearch';
 
@@ -635,13 +647,13 @@ export async function executeThreatPlaybook({
     // Delete existing job if already present
     const jobName = `threat-sim-${targetPlaybook.id.toLowerCase().replace(/[^a-z0-9-]/g, '-')}`.slice(0, 50);
     try {
-      await execa('kubectl', ['delete', 'job', jobName, '-n', targetNamespace, '--ignore-not-found=true']);
+      await execa('kubectl', [...ctxArgs, 'delete', 'job', jobName, '-n', targetNamespace, '--ignore-not-found=true'], { env: kubeEnv });
     } catch {
       // Ignore
     }
 
     if (onLog) onLog(`[threat-sim] Applying simulation Job '${jobName}' to namespace '${targetNamespace}'...`);
-    await execa('kubectl', ['apply', '-f', tempManifestPath, '-n', targetNamespace]);
+    await execa('kubectl', [...ctxArgs, 'apply', '-f', tempManifestPath, '-n', targetNamespace], { env: kubeEnv });
 
     if (onLog) {
       onLog(`✔ [threat-sim] Simulation Job launched successfully in namespace '${targetNamespace}'!`);

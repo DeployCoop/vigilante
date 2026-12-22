@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   getVigilanteZapDir,
   ensureVigilanteConfig,
+  writePrivateFile,
   getHostEvidenceDir
 } from './config.js';
 import { autoSignIfConfigured } from './gpg.js';
@@ -151,6 +152,14 @@ export async function runZapScan(targetUrl, profileId = 'spider', opts = {}) {
   const scanId = `zap_${targetUrl.replace(/[^a-zA-Z0-9_.-]/g, '_')}_${Date.now()}`;
   let alerts = [];
   let urls = [];
+  // CDE-4 (trivy pattern): a reachable-but-erroring ZAP, or a spider
+  // that never finished, must not persist as a clean synthetic:false
+  // scan. status is COMPLETED only when the spider finished and alerts
+  // were fetched; ERROR on API failure; UNKNOWN when synthetic/incomplete.
+  let status = 'UNKNOWN';
+  let error = null;
+  let spiderComplete = false;
+  let spiderStatusPercent = null;
 
   const zapStatus = await checkZapAvailable(zapBaseUrl, apiKey);
 
@@ -163,22 +172,37 @@ export async function runZapScan(targetUrl, profileId = 'spider', opts = {}) {
       const spiderRes = await zapFetch(`${zapBaseUrl}/JSON/spider/action/scan/?url=${encodeURIComponent(targetUrl)}`, {
         headers
       });
+      if (!spiderRes.ok) throw new Error(`ZAP spider start failed (${spiderRes.status})`);
       const spiderData = await spiderRes.json();
       const scanNum = spiderData.scan;
+      if (scanNum === undefined || scanNum === null) {
+        throw new Error('ZAP spider start returned no scan id');
+      }
 
-      // Poll spider briefly (up to 5s)
+      // Poll spider briefly (up to 5s); completion is surfaced on the
+      // record instead of alerts being fetched regardless (CDE-4).
       for (let i = 0; i < 5; i++) {
         await new Promise((r) => setTimeout(r, 1000));
         const st = await zapFetch(`${zapBaseUrl}/JSON/spider/view/status/?scanId=${scanNum}`, { headers });
+        if (!st.ok) throw new Error(`ZAP spider status failed (${st.status})`);
         const sdata = await st.json();
-        if (sdata.status === '100') break;
+        spiderStatusPercent = Number.isFinite(Number(sdata.status)) ? Number(sdata.status) : null;
+        if (sdata.status === '100') { spiderComplete = true; break; }
       }
 
       // Fetch alerts
       const alertRes = await zapFetch(`${zapBaseUrl}/JSON/core/view/alerts/?baseurl=${encodeURIComponent(targetUrl)}`, { headers });
+      if (!alertRes.ok) throw new Error(`ZAP alerts fetch failed (${alertRes.status})`);
       const alertData = await alertRes.json();
       alerts = alertData.alerts || [];
+      status = spiderComplete ? 'COMPLETED' : 'UNKNOWN';
+      if (!spiderComplete) {
+        error = `ZAP spider did not complete within the poll window (last status: ${spiderStatusPercent ?? 'unknown'}%); alerts may be incomplete`;
+      }
     } catch (err) {
+      status = 'ERROR';
+      error = err.message;
+      alerts = [];
       logger.warn('ZAP', `Error calling ZAP API: ${err.message}`);
     }
   } else {
@@ -214,6 +238,14 @@ export async function runZapScan(targetUrl, profileId = 'spider', opts = {}) {
     timestamp,
     synthetic: !zapStatus.reachable,
     runner: zapStatus.reachable ? 'api' : 'none',
+    status: zapStatus.reachable ? status : 'UNKNOWN',
+    error: zapStatus.reachable ? error : null,
+    spiderComplete,
+    spiderStatusPercent,
+    // This engine only ever spiders; the 'active' profile does not start
+    // an active scan, and the record must not imply it did.
+    scanMode: 'spider-only',
+    activeScanStarted: false,
     zapReachable: zapStatus.reachable,
     zapVersion: zapStatus.version,
     alerts,
@@ -221,7 +253,8 @@ export async function runZapScan(targetUrl, profileId = 'spider', opts = {}) {
   };
 
   const filePath = path.join(zapDir, `${scanId}.json`);
-  await fs.writeFile(filePath, JSON.stringify(record, null, 2), 'utf8');
+  // CDE-22 integrator: shared private writer (0600 + chmod tightening).
+  await writePrivateFile(filePath, JSON.stringify(record, null, 2), 'utf8');
 
   // GPG sign if configured
   await autoSignIfConfigured(filePath);
@@ -261,6 +294,12 @@ export async function listSavedZapScans() {
             profile: parsed.profile || 'spider',
             timestamp: parsed.timestamp || '',
             alertCount: (parsed.alerts || []).length,
+            // CDE-4: provenance survives listing (trivy pattern).
+            synthetic: parsed.synthetic === true,
+            runner: parsed.runner || 'unknown',
+            status: parsed.status || 'UNKNOWN',
+            error: parsed.error || null,
+            spiderComplete: parsed.spiderComplete === true,
             filePath: fullPath
           });
         } catch {

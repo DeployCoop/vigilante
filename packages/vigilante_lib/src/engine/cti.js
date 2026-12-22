@@ -6,7 +6,11 @@ import { logger } from '../utils/logger.js';
 import crypto from 'node:crypto';
 import net from 'node:net';
 
-// Sample fallback CTI indicators for offline testing / baseline detection
+// Sample fallback CTI indicators for offline testing ONLY (FG-14).
+// They are never merged into a fetched/cached feed set and never
+// written to cache; when no real data is available they are returned
+// as an explicitly synthetic sample set (dataSource:'sample'), and
+// matches against them are flagged synthetic with a sample source.
 export const SAMPLE_C2_IPS = [
   '198.51.100.45',
   '203.0.113.195',
@@ -90,18 +94,38 @@ export function sanitizeCachedUrls(value) {
  * @param {number} [options.ttlMs]
  * @returns {Promise<unknown|null>}
  */
-export async function readBoundedJsonCache(cacheFile, { maxBytes = MAX_URLHAUS_CACHE_BYTES, ttlMs = CTI_CACHE_TTL_MS } = {}) {
+export async function readBoundedJsonCache(cacheFile, { maxBytes = MAX_URLHAUS_CACHE_BYTES, ttlMs = CTI_CACHE_TTL_MS, allowStale = false } = {}) {
   try {
     const stats = await fs.stat(cacheFile);
     if (stats.size > maxBytes) {
       logger.warn('CTI', `Ignoring oversized cache ${cacheFile}: ${stats.size} bytes over the ${maxBytes}-byte cap`);
       return null;
     }
-    if (Date.now() - stats.mtimeMs >= ttlMs) return null;
+    // FG-14: a future mtime previously made the cache immortal
+    // (negative age never reaches the TTL). Clamp: mtime beyond a small
+    // clock-skew allowance is treated as stale.
+    const ageMs = Date.now() - stats.mtimeMs;
+    if (ageMs < -5 * 60 * 1000) return null;
+    if (!allowStale && ageMs >= ttlMs) return null;
     return JSON.parse(await fs.readFile(cacheFile, 'utf8'));
   } catch {
     return null;
   }
+}
+
+/** Atomic 0600 write (FG-14): tmp file in the same dir + rename, so a
+ * crash never leaves a torn cache/rules file and permissions are 0600
+ * even when replacing a pre-existing looser file. */
+export async function writeFileAtomic0600(file, content) {
+  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  await fs.writeFile(tmp, content, { mode: 0o600, encoding: 'utf8', flag: 'wx' });
+  try {
+    await fs.rename(tmp, file);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
+  }
+  await fs.chmod(file, 0o600).catch(() => {});
 }
 
 /**
@@ -113,37 +137,62 @@ export async function syncFeodoTrackerC2(options = {}) {
   await ensureVigilanteConfig();
   const ctiDir = getVigilanteCtiDir();
   const cacheFile = path.join(ctiDir, 'feodo_ips.json');
+  const feed = 'abuse.ch Feodo Tracker';
 
-  let ips = [...SAMPLE_C2_IPS];
-
+  // FG-14: samples are NOT merged into fetched/cached sets and never
+  // cached. Order: fresh cache -> remote -> stale cache (labelled) ->
+  // synthetic sample set (labelled, uncached).
+  let ips = [];
+  let dataSource = null;
   const cached = options.forceRefresh
     ? []
-    : sanitizeCachedIps(await readBoundedJsonCache(cacheFile, { maxBytes: MAX_FEODO_CACHE_BYTES }));
+    : sanitizeCachedIps(await readBoundedJsonCache(cacheFile, { maxBytes: MAX_FEODO_CACHE_BYTES }))
+      .filter(ip => !SAMPLE_C2_IPS.includes(ip));
   if (cached.length > 0) {
     ips = cached;
+    dataSource = 'cache';
   } else {
     try {
-      // R34: capped read (resp.json() buffered unbounded, timeout was
-      // cleared before the body arrived).
       const text = await fetchTextCapped('https://feodotracker.abuse.ch/downloads/ipblocklist.json', 10000, 10 * 1024 * 1024);
       if (text) {
         const data = JSON.parse(text);
         const fetchedIps = sanitizeCachedIps((Array.isArray(data) ? data : []).map(item => item?.ip_address));
         if (fetchedIps.length > 0) {
-          ips = sanitizeCachedIps([...ips, ...fetchedIps]);
+          ips = fetchedIps;
+          dataSource = 'remote';
           logger.info('CTI', `Synchronized ${ips.length} C2 IPs from abuse.ch Feodo Tracker`);
+          await writeFileAtomic0600(cacheFile, JSON.stringify(ips, null, 2));
         }
       }
     } catch (err) {
-      logger.warn('CTI', `Feodo Tracker remote sync offline, using local/cached dataset: ${err.message}`);
+      logger.warn('CTI', `Feodo Tracker remote sync offline: ${err.message}`);
     }
-    await fs.writeFile(cacheFile, JSON.stringify(ips, null, 2), { mode: 0o600, encoding: 'utf8' });
+    if (!dataSource) {
+      const stale = sanitizeCachedIps(await readBoundedJsonCache(
+        cacheFile, { maxBytes: MAX_FEODO_CACHE_BYTES, allowStale: true }))
+        .filter(ip => !SAMPLE_C2_IPS.includes(ip));
+      if (stale.length > 0) {
+        ips = stale;
+        dataSource = 'stale-cache';
+      } else {
+        ips = [...SAMPLE_C2_IPS];
+        dataSource = 'sample';
+      }
+    }
   }
 
-  const indicatorObjects = ips.map(ip => ({ ip, indicator: ip, type: 'C2_IP', source: 'abuse.ch Feodo Tracker' }));
+  const synthetic = dataSource === 'sample';
+  const source = synthetic ? 'sample indicators (offline fallback, not abuse.ch Feodo Tracker)' : feed;
+  const indicatorObjects = ips.map(ip => ({
+    ip, indicator: ip, type: 'C2_IP', source, synthetic, sample: synthetic
+  }));
 
   return {
-    source: 'abuse.ch Feodo Tracker',
+    source,
+    feed,
+    dataSource,
+    synthetic,
+    sampleCount: synthetic ? ips.length : 0,
     count: indicatorObjects.length,
     indicators: indicatorObjects,
     ips,
@@ -158,41 +207,69 @@ export const syncFeodoTracker = syncFeodoTrackerC2;
  * @param {Object} [options]
  * @returns {Promise<Object>}
  */
+export const SAMPLE_MALICIOUS_URLS = [
+  'http://198.51.100.45/malware.exe',
+  'http://c2.malicious.io/beacon',
+  'http://update-system-secure.biz/payload.sh'
+];
+
 export async function syncUrlhausThreats(options = {}) {
   await ensureVigilanteConfig();
   const ctiDir = getVigilanteCtiDir();
   const cacheFile = path.join(ctiDir, 'urlhaus_urls.json');
+  const feed = 'abuse.ch URLhaus';
 
-  let urls = [
-    'http://198.51.100.45/malware.exe',
-    'http://c2.malicious.io/beacon',
-    'http://update-system-secure.biz/payload.sh'
-  ];
-
+  let urls = [];
+  let dataSource = null;
   const cached = options.forceRefresh
     ? []
-    : sanitizeCachedUrls(await readBoundedJsonCache(cacheFile, { maxBytes: MAX_URLHAUS_CACHE_BYTES }));
+    : sanitizeCachedUrls(await readBoundedJsonCache(cacheFile, { maxBytes: MAX_URLHAUS_CACHE_BYTES }))
+      .filter(u => !SAMPLE_MALICIOUS_URLS.includes(u));
   if (cached.length > 0) {
     urls = cached;
+    dataSource = 'cache';
   } else {
     try {
       const text = await fetchTextCapped('https://urlhaus.abuse.ch/downloads/json_recent/', 10000, 32 * 1024 * 1024);
       if (text) {
         const data = JSON.parse(text);
         const fetched = sanitizeCachedUrls(Object.values(data).flatMap(item => Array.isArray(item) ? item.map(u => u?.url) : []));
-        if (fetched.length > 0) urls = sanitizeCachedUrls([...urls, ...fetched]);
-        logger.info('CTI', `Synchronized ${urls.length} malicious URLs from abuse.ch URLhaus`);
+        if (fetched.length > 0) {
+          urls = fetched;
+          dataSource = 'remote';
+          logger.info('CTI', `Synchronized ${urls.length} malicious URLs from abuse.ch URLhaus`);
+          await writeFileAtomic0600(cacheFile, JSON.stringify(urls, null, 2));
+        }
       }
     } catch (err) {
-      logger.warn('CTI', `URLhaus remote sync offline, using local dataset: ${err.message}`);
+      logger.warn('CTI', `URLhaus remote sync offline: ${err.message}`);
     }
-    await fs.writeFile(cacheFile, JSON.stringify(urls, null, 2), { mode: 0o600, encoding: 'utf8' });
+    if (!dataSource) {
+      const stale = sanitizeCachedUrls(await readBoundedJsonCache(
+        cacheFile, { maxBytes: MAX_URLHAUS_CACHE_BYTES, allowStale: true }))
+        .filter(u => !SAMPLE_MALICIOUS_URLS.includes(u));
+      if (stale.length > 0) {
+        urls = stale;
+        dataSource = 'stale-cache';
+      } else {
+        urls = [...SAMPLE_MALICIOUS_URLS];
+        dataSource = 'sample';
+      }
+    }
   }
 
-  const indicatorObjects = urls.map(u => ({ url: u, indicator: u, type: 'MALICIOUS_URL', source: 'abuse.ch URLhaus' }));
+  const synthetic = dataSource === 'sample';
+  const source = synthetic ? 'sample indicators (offline fallback, not abuse.ch URLhaus)' : feed;
+  const indicatorObjects = urls.map(u => ({
+    url: u, indicator: u, type: 'MALICIOUS_URL', source, synthetic, sample: synthetic
+  }));
 
   return {
-    source: 'abuse.ch URLhaus',
+    source,
+    feed,
+    dataSource,
+    synthetic,
+    sampleCount: synthetic ? urls.length : 0,
     count: indicatorObjects.length,
     indicators: indicatorObjects,
     urls,
@@ -208,6 +285,56 @@ export const syncUrlhaus = syncUrlhausThreats;
  * @param {Object} [options]
  * @returns {Promise<Array<Object>>}
  */
+export const MAX_CTI_MATCH_INPUTS = 10000;
+const MAX_CTI_MATCH_INPUT_CHARS = 2048;
+
+function normalizeUrlForMatch(value) {
+  try {
+    const u = new URL(value);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    u.hash = '';
+    return { href: u.href, host: u.hostname.toLowerCase() };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * FG-14 URL matching: exact normalized URL, or exact host equality
+ * with a listed URL's host. The previous substring test either way
+ * (u.includes(str) || str.includes(u)) matched fragments and
+ * superstrings — false positives over up to 100k URLs.
+ * @returns {{url: string, matchType: 'exact-url'|'host'}|null}
+ */
+export function buildUrlMatchIndex(urlList) {
+  const byHref = new Map();
+  const byHost = new Map();
+  for (const u of urlList || []) {
+    const listed = normalizeUrlForMatch(u);
+    if (!listed) continue;
+    if (!byHref.has(listed.href)) byHref.set(listed.href, u);
+    if (!byHost.has(listed.host)) byHost.set(listed.host, u);
+  }
+  return { byHref, byHost };
+}
+
+export function matchUrlIndicator(input, urlListOrIndex) {
+  const str = String(input || '').trim();
+  if (!str || str.length > MAX_CTI_MATCH_INPUT_CHARS) return null;
+  const index = Array.isArray(urlListOrIndex)
+    ? buildUrlMatchIndex(urlListOrIndex) : urlListOrIndex;
+  if (!index) return null;
+  const parsed = normalizeUrlForMatch(str);
+  const inputHost = parsed ? parsed.host : (/^[a-z0-9.-]+$/i.test(str) ? str.toLowerCase() : null);
+  if (parsed && index.byHref.has(parsed.href)) {
+    return { url: index.byHref.get(parsed.href), matchType: 'exact-url' };
+  }
+  if (inputHost && index.byHost.has(inputHost)) {
+    return { url: index.byHost.get(inputHost), matchType: 'host' };
+  }
+  return null;
+}
+
 export async function matchCtiIndicators(indicatorsInput = [], options = {}) {
   const feodoResult = await syncFeodoTrackerC2(options);
   const urlhausResult = await syncUrlhausThreats(options);
@@ -215,6 +342,7 @@ export async function matchCtiIndicators(indicatorsInput = [], options = {}) {
   const feodoIps = new Set(feodoResult.ips || feodoResult.indicators.map(i => i.ip));
   const domainSet = new Set(SAMPLE_MALICIOUS_DOMAINS.map(d => d.toLowerCase()));
   const urlList = urlhausResult.urls || urlhausResult.indicators.map(i => i.url);
+  const urlIndex = buildUrlMatchIndex(urlList);
 
   let targetList = [];
   if (Array.isArray(indicatorsInput)) {
@@ -226,47 +354,56 @@ export async function matchCtiIndicators(indicatorsInput = [], options = {}) {
       ...(indicatorsInput.urls || [])
     ];
   }
+  // FG-14 input caps: unbounded lists were O(n*m) against the URL set.
+  const truncated = targetList.length > MAX_CTI_MATCH_INPUTS;
+  if (truncated) targetList = targetList.slice(0, MAX_CTI_MATCH_INPUTS);
 
   const matches = [];
 
   for (const item of targetList) {
     const str = String(item).trim();
-    if (!str) continue;
+    if (!str || str.length > MAX_CTI_MATCH_INPUT_CHARS) continue;
 
-    // Check IP match
     if (feodoIps.has(str)) {
       matches.push({
         indicator: str,
         value: str,
         type: 'C2_IP',
-        source: 'abuse.ch Feodo Tracker',
+        source: feodoResult.source,
+        synthetic: feodoResult.synthetic === true,
+        sample: feodoResult.synthetic === true,
         threat: 'Active Botnet Command & Control (C2) Node',
         severity: 'CRITICAL'
       });
       continue;
     }
 
-    // Check Domain match
+    // Sample domains are permanent fixtures, not a synced feed: exact
+    // match only, always flagged synthetic/sample (FG-14).
     if (domainSet.has(str.toLowerCase())) {
       matches.push({
         indicator: str,
         value: str,
         type: 'MALICIOUS_DOMAIN',
-        source: 'Vigilante CTI Feed',
+        source: 'sample indicators (built-in fixture, not a synced feed)',
+        synthetic: true,
+        sample: true,
         threat: 'Known Malicious Infrastructure / Exfiltration Endpoint',
         severity: 'HIGH'
       });
       continue;
     }
 
-    // Check URL match
-    const urlHit = urlList.find(u => u.includes(str) || str.includes(u));
+    const urlHit = matchUrlIndicator(str, urlIndex);
     if (urlHit) {
       matches.push({
         indicator: str,
-        value: urlHit,
+        value: urlHit.url,
+        matchType: urlHit.matchType,
         type: 'MALICIOUS_URL',
-        source: 'abuse.ch URLhaus',
+        source: urlhausResult.source,
+        synthetic: urlhausResult.synthetic === true,
+        sample: urlhausResult.synthetic === true,
         threat: 'Malware Distribution Payload URL',
         severity: 'CRITICAL'
       });
@@ -285,11 +422,15 @@ export async function matchCtiIndicators(indicatorsInput = [], options = {}) {
     logger.warn('CTI', `OpenCTI cache match skipped: ${err?.message || err}`);
   }
 
-  // Attach metadata properties so both array usage and object usage work seamlessly
   matches.hasMatches = matches.length > 0;
   matches.matchesCount = matches.length;
   matches.matches = matches;
   matches.checkedAt = new Date().toISOString();
+  matches.truncated = truncated;
+  matches.dataSources = {
+    feodo: feodoResult.dataSource,
+    urlhaus: urlhausResult.dataSource
+  };
 
   return matches;
 }
@@ -343,6 +484,14 @@ export async function fetchTextCapped(url, timeoutMs = 10000, maxBytes = MAX_SUR
 // '\' and join with the next line. 'var' definitions and comments are
 // allowed; anything else is not a rule.
 const RULE_LINE_RE = /^(alert|drop|pass|reject|sdrop|log)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\([^)]*\bmsg\s*:[\s\S]*\bsid\s*:\s*\d+\s*;[^)]*\)/i;
+// FG-13 decision (documented): there is no default pin (ET publishes no
+// SHA-256 and the ruleset changes), so an UNPINNED remote ruleset is
+// restricted: `pass` rules (whitelist traffic) and `var` definitions
+// (redefine HOME_NET etc.) are rejected. alert/drop/reject/sdrop/log
+// cannot whitelist. An operator-pinned ruleset (hash vetted out of
+// band) may contain pass/var. Operators who need pass rules unpinned
+// must pin -- that is the honest trade, not a silent allowance.
+const PASS_RULE_RE = /^pass\s/i;
 const VAR_LINE_RE = /^\s*var\s+\S+\s+\S+\s*$/i;
 const MAX_SURICATA_RULE_CHARS = 100000;
 
@@ -354,7 +503,7 @@ const MAX_SURICATA_RULE_CHARS = 100000;
  * @param {string} content
  * @returns {number[]} 1-based line numbers that do not parse
  */
-export function validateSuricataRulesContent(content) {
+export function validateSuricataRulesContent(content, { allowPassAndVar = false } = {}) {
   const badLines = [];
   if (typeof content !== 'string' || content.length === 0) return [1];
   const lines = content.split('\n');
@@ -383,7 +532,14 @@ export function validateSuricataRulesContent(content) {
       badLines.push(startLine);
       continue;
     }
-    if (VAR_LINE_RE.test(trimmed)) continue;
+    if (VAR_LINE_RE.test(trimmed)) {
+      if (!allowPassAndVar) badLines.push(startLine);
+      continue;
+    }
+    if (PASS_RULE_RE.test(trimmed) && !allowPassAndVar) {
+      badLines.push(startLine);
+      continue;
+    }
     if (RULE_LINE_RE.test(trimmed)) continue;
     badLines.push(startLine);
   }
@@ -487,7 +643,9 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
         const verification = verifyRulesSha256(text, pin);
         remoteSha256 = verification.sha256;
         pinMatched = verification.matched;
-        const badLines = validateSuricataRulesContent(text);
+        const badLines = validateSuricataRulesContent(text, {
+          allowPassAndVar: pinConfigured && verification.matched === true
+        });
         if (pinConfigured && !verification.matched) {
           error = verification.error;
           logger.warn('CTI', `${error} (remote sha256 ${remoteSha256}); using baseline rule set`);
@@ -511,14 +669,46 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
     }
   }
 
-  await fs.writeFile(rulesFile, ruleContent, { mode: 0o600, encoding: 'utf8' });
+  // FG-13 keep-last-good: a failed/rejected download previously
+  // overwrote the last good full ruleset with the 4-rule baseline. If
+  // the existing file is a previously validated remote ruleset (its
+  // provenance says source:'remote' and the hash still matches), keep
+  // it and report source:'last-good' instead of downgrading.
+  let keptLastGood = false;
+  if (source === 'baseline') {
+    try {
+      const prevProvenance = JSON.parse(await fs.readFile(`${rulesFile}.provenance.json`, 'utf8'));
+      const prevContent = await fs.readFile(rulesFile, 'utf8');
+      const prevSha = crypto.createHash('sha256').update(prevContent).digest('hex');
+      if ((prevProvenance?.source === 'remote' || prevProvenance?.source === 'last-good') && prevProvenance?.validated === true
+          && prevProvenance?.sha256 === prevSha && prevContent.length > 1000) {
+        ruleContent = prevContent;
+        source = 'last-good';
+        validated = true;
+        keptLastGood = true;
+        logger.warn('CTI', 'Keeping last-good ET ruleset instead of downgrading to baseline');
+      }
+    } catch {
+      // No usable last-good ruleset; baseline it is.
+    }
+  }
+
+  await writeFileAtomic0600(rulesFile, ruleContent);
   // R34 integrity record: pin the SHA-256 of what was validated/written
   // in a sidecar for later audit, plus a provenance JSON recording where
   // the written ruleset came from and how the pin check went. On a
   // rejected remote payload, remoteSha256 records what was refused.
+  // FG-13: sidecar write errors are surfaced on the result, not
+  // swallowed while claiming provenance.
   const rulesSha256 = crypto.createHash('sha256').update(ruleContent).digest('hex');
   const sizeBytes = Buffer.byteLength(ruleContent, 'utf8');
-  await fs.writeFile(`${rulesFile}.sha256`, `${rulesSha256}  suricata-et-open.rules\n`, { mode: 0o600, encoding: 'utf8' }).catch(() => {});
+  let sha256SidecarError = null;
+  try {
+    await writeFileAtomic0600(`${rulesFile}.sha256`, `${rulesSha256}  suricata-et-open.rules\n`);
+  } catch (err) {
+    sha256SidecarError = err.message;
+    logger.warn('CTI', `Could not write ET rules sha256 sidecar: ${err.message}`);
+  }
   const provenance = {
     source,
     sourceUrl: source === 'remote' ? ET_OPEN_RULES_URL : null,
@@ -535,11 +725,19 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
     expectedSha256: pinCheck.expectedSha256,
     error
   };
+  provenance.keptLastGood = keptLastGood;
+  provenance.sha256SidecarError = sha256SidecarError;
   const provenanceFile = `${rulesFile}.provenance.json`;
-  await fs.writeFile(provenanceFile, `${JSON.stringify(provenance, null, 2)}\n`, { mode: 0o600, encoding: 'utf8' }).catch(() => {});
+  let provenanceError = null;
+  try {
+    await writeFileAtomic0600(provenanceFile, `${JSON.stringify(provenance, null, 2)}\n`);
+  } catch (err) {
+    provenanceError = err.message;
+    logger.warn('CTI', `Could not write ET rules provenance sidecar: ${err.message}`);
+  }
 
   // Count rules
-  const ruleLines = ruleContent.split('\n').filter(l => l.trim().startsWith('alert ') || l.trim().startsWith('drop '));
+  const ruleLines = ruleContent.split('\n').filter(l => /^(alert|drop|pass|reject|sdrop|log)\s/.test(l.trim()));
 
   return {
     filePath: rulesFile,
@@ -555,6 +753,9 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
     sha256: rulesSha256,
     pinConfigured,
     pinMatched,
+    keptLastGood,
+    sha256SidecarError,
+    provenanceError,
     error,
     provenanceFile
   };
