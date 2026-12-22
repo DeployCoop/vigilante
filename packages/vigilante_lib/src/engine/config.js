@@ -804,6 +804,32 @@ behavior:
 `;
 
 /**
+ * CDE-22 (R21 residual): scan/evidence records hold targets, findings,
+ * secret matches, and carved payloads, but subdirs were created 0755 and
+ * records 0644 under a typical umask. All vigilante state dirs are 0700
+ * and record files 0600, tightening pre-existing ones on ensure/write
+ * (mode on mkdir/writeFile only applies at creation). Other engines
+ * (zap/nuclei/kubeaudit writers) should use these helpers too.
+ */
+export async function ensurePrivateDir(dir) {
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  await fs.chmod(dir, 0o700).catch(() => {});
+  return dir;
+}
+
+export function ensurePrivateDirSync(dir) {
+  fsSync.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { fsSync.chmodSync(dir, 0o700); } catch { /* best effort */ }
+  return dir;
+}
+
+export async function writePrivateFile(filePath, data, encoding) {
+  const opts = encoding ? { mode: 0o600, encoding } : { mode: 0o600 };
+  await fs.writeFile(filePath, data, opts);
+  await fs.chmod(filePath, 0o600).catch(() => {});
+}
+
+/**
  * Ensure the XDG config directories and default config.yaml exist
  * @returns {Promise<{ configDir: string, valuesDir: string, nmapsDir: string, configFile: string, created: boolean }>}
  */
@@ -837,29 +863,16 @@ export async function ensureVigilanteConfig() {
   let created = false;
 
   try {
-    await fs.mkdir(valuesDir, { recursive: true });
-    await fs.mkdir(nmapsDir, { recursive: true });
-    await fs.mkdir(oobscansDir, { recursive: true });
-    await fs.mkdir(reconDir, { recursive: true });
-    await fs.mkdir(nucleiDir, { recursive: true });
-    await fs.mkdir(trivyDir, { recursive: true });
-    await fs.mkdir(kubeauditDir, { recursive: true });
-    await fs.mkdir(netexecDir, { recursive: true });
-    await fs.mkdir(zapDir, { recursive: true });
-    await fs.mkdir(pcapDir, { recursive: true });
-    await fs.mkdir(dossiersDir, { recursive: true });
-    await fs.mkdir(bloodhoundDir, { recursive: true });
-    await fs.mkdir(containmentsDir, { recursive: true });
-    await fs.mkdir(ctiDir, { recursive: true });
-    await fs.mkdir(canaryDir, { recursive: true });
-    await fs.mkdir(carveDir, { recursive: true });
-    await fs.mkdir(datalakeDir, { recursive: true });
-    await fs.mkdir(wasmDir, { recursive: true });
-    await fs.mkdir(purpleDir, { recursive: true });
-    await fs.mkdir(evidenceDir, { recursive: true });
-    await fs.mkdir(playbooksDir, { recursive: true });
-    await fs.mkdir(scenariosDir, { recursive: true });
-    await fs.mkdir(instancesDir, { recursive: true });
+    // CDE-22: 0700 dirs (tightens pre-existing 0755 dirs too).
+    for (const dir of [
+      configDir, valuesDir, nmapsDir, oobscansDir, reconDir, nucleiDir,
+      trivyDir, kubeauditDir, netexecDir, zapDir, pcapDir, dossiersDir,
+      bloodhoundDir, containmentsDir, ctiDir, canaryDir, carveDir,
+      datalakeDir, wasmDir, purpleDir, evidenceDir, playbooksDir,
+      scenariosDir, instancesDir
+    ]) {
+      await ensurePrivateDir(dir);
+    }
     try {
       await fs.access(configFile);
       await fs.chmod(configFile, 0o600).catch(() => {}); // R21 tighten existing
@@ -933,75 +946,30 @@ export function ensureVigilanteConfigSync() {
   const configFile = getVigilanteConfigFile();
 
   try {
-    if (!fsSync.existsSync(valuesDir)) {
-      fsSync.mkdirSync(valuesDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(nmapsDir)) {
-      fsSync.mkdirSync(nmapsDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(oobscansDir)) {
-      fsSync.mkdirSync(oobscansDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(reconDir)) {
-      fsSync.mkdirSync(reconDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(nucleiDir)) {
-      fsSync.mkdirSync(nucleiDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(trivyDir)) {
-      fsSync.mkdirSync(trivyDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(kubeauditDir)) {
-      fsSync.mkdirSync(kubeauditDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(netexecDir)) {
-      fsSync.mkdirSync(netexecDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(zapDir)) {
-      fsSync.mkdirSync(zapDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(pcapDir)) {
-      fsSync.mkdirSync(pcapDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(dossiersDir)) {
-      fsSync.mkdirSync(dossiersDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(bloodhoundDir)) {
-      fsSync.mkdirSync(bloodhoundDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(containmentsDir)) {
-      fsSync.mkdirSync(containmentsDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(ctiDir)) {
-      fsSync.mkdirSync(ctiDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(canaryDir)) {
-      fsSync.mkdirSync(canaryDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(carveDir)) {
-      fsSync.mkdirSync(carveDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(datalakeDir)) {
-      fsSync.mkdirSync(datalakeDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(wasmDir)) {
-      fsSync.mkdirSync(wasmDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(purpleDir)) {
-      fsSync.mkdirSync(purpleDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(evidenceDir)) {
-      fsSync.mkdirSync(evidenceDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(playbooksDir)) {
-      fsSync.mkdirSync(playbooksDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(scenariosDir)) {
-      fsSync.mkdirSync(scenariosDir, { recursive: true });
-    }
-    if (!fsSync.existsSync(instancesDir)) {
-      fsSync.mkdirSync(instancesDir, { recursive: true });
-    }
+    ensurePrivateDirSync(configDir);
+    ensurePrivateDirSync(valuesDir);
+    ensurePrivateDirSync(nmapsDir);
+    ensurePrivateDirSync(oobscansDir);
+    ensurePrivateDirSync(reconDir);
+    ensurePrivateDirSync(nucleiDir);
+    ensurePrivateDirSync(trivyDir);
+    ensurePrivateDirSync(kubeauditDir);
+    ensurePrivateDirSync(netexecDir);
+    ensurePrivateDirSync(zapDir);
+    ensurePrivateDirSync(pcapDir);
+    ensurePrivateDirSync(dossiersDir);
+    ensurePrivateDirSync(bloodhoundDir);
+    ensurePrivateDirSync(containmentsDir);
+    ensurePrivateDirSync(ctiDir);
+    ensurePrivateDirSync(canaryDir);
+    ensurePrivateDirSync(carveDir);
+    ensurePrivateDirSync(datalakeDir);
+    ensurePrivateDirSync(wasmDir);
+    ensurePrivateDirSync(purpleDir);
+    ensurePrivateDirSync(evidenceDir);
+    ensurePrivateDirSync(playbooksDir);
+    ensurePrivateDirSync(scenariosDir);
+    ensurePrivateDirSync(instancesDir);
     if (!fsSync.existsSync(configFile)) {
       fsSync.writeFileSync(configFile, DEFAULT_CONFIG_YAML, { mode: 0o600, encoding: 'utf8' }); // R21
     } else {

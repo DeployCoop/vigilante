@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 import { BaseModule } from '../base.js';
 import { execStream } from '../../utils/exec.js';
 import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
+import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv, getModuleHelmStatus } from '../../engine/k8s.js';
 import { resolveChartValuesArgs } from '../../engine/helm.js';
 import {
   prepareVigilSocLdapPreHelm,
@@ -61,8 +61,8 @@ function assertVigilNamespace(ns) {
   if (!DNS_LABEL_RE.test(ns) || ns.length > 63) throw new Error(`Invalid namespace '${ns}': expected a DNS label`);
   return ns;
 }
-async function resolveVigilKubeContext(clusterName, provider) {
-  const ctxArgs = await getClusterContextArgs(clusterName, provider || null);
+async function resolveVigilKubeContext(clusterName, provider, kubeEnv = getKubeExecutionEnv()) {
+  const ctxArgs = await getClusterContextArgs(clusterName, provider || null, kubeEnv);
   const kubeContext = ctxArgs[ctxArgs.indexOf('--context') + 1];
   if (!kubeContext) throw new Error(`Could not resolve kube context for cluster '${clusterName}'; refusing ambient context`);
   return { ctxArgs, kubeContext };
@@ -70,6 +70,19 @@ async function resolveVigilKubeContext(clusterName, provider) {
 
 export async function resolveVigilSocPostgresPassword() {
   return resolveVigilPostgresPassword(getVigilPostgresPasswordFile());
+}
+
+// FG-9: JWT secret + agent internal token are generated once,
+// persisted 0600, and reused — the chart ships empty defaults and
+// DEV_MODE=false, so a default install never signs JWTs or
+// authenticates /internal calls with repo-public secrets.
+export function getVigilSecretFile(name) {
+  return path.join(getVigilanteConfigDir(), 'vigil-soc', name);
+}
+
+export async function resolveVigilSocSecret(name, provided = null) {
+  if (provided) return provided;
+  return resolveVigilPostgresPassword(getVigilSecretFile(name));
 }
 
 export class VigilSOCModule extends BaseModule {
@@ -97,6 +110,7 @@ export class VigilSOCModule extends BaseModule {
     clusterName = 'vigilante-dev',
     namespace = null,
     onLog = null,
+    provider: providerArg = null,
     options = {}
   }) {
     const targetNamespace = assertVigilNamespace(namespace || options?.namespace || this.namespace);
@@ -104,15 +118,15 @@ export class VigilSOCModule extends BaseModule {
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-soc';
     const releaseName = isStandardNs ? 'vigil' : `${targetNamespace}-vigil`;
     const ingressHost = isStandardNs ? `vigil.${domain}` : `${targetNamespace}-vigil.${domain}`;
-    const provider = options?.provider || null;
-    // V17/V23: resolve the named cluster first; never ambient.
-    const { ctxArgs, kubeContext } = await resolveVigilKubeContext(clusterName, provider);
+    const provider = providerArg || options?.provider || null;
     const kubeEnv = getKubeExecutionEnv();
+    // V17/V23: resolve the named cluster first; never ambient.
+    const { ctxArgs, kubeContext } = await resolveVigilKubeContext(clusterName, provider, kubeEnv);
 
     if (onLog) onLog(`[vigil-soc] Preparing namespace '${targetNamespace}' on cluster '${clusterName}' (context '${kubeContext}')...`);
 
     // 1. Ensure namespace exists safely
-    await ensureNamespace(targetNamespace, { onLog, clusterName, provider, ctxArgs, requireContext: true });
+    await ensureNamespace(targetNamespace, { onLog, clusterName, provider, ctxArgs, kubeEnv, requireContext: true });
 
     // 2. Inject mkcert TLS secret for Ingress into target namespace
     if (certPath && keyPath) {
@@ -126,6 +140,7 @@ export class VigilSOCModule extends BaseModule {
         clusterName,
         provider,
         ctxArgs,
+        kubeEnv,
         requireContext: true
       });
     }
@@ -167,6 +182,8 @@ export class VigilSOCModule extends BaseModule {
     // is removed after install; the password itself lives in the
     // persisted 0600 file.
     const postgresPassword = await resolveVigilSocPostgresPassword();
+    const jwtSecretKey = await resolveVigilSocSecret('jwt-secret-key', options?.jwtSecretKey || null);
+    const agentInternalToken = await resolveVigilSocSecret('agent-internal-token', options?.agentInternalToken || null);
     const passwordsOverrideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-vigil-soc-passwords-'));
     const passwordsOverridePath = path.join(passwordsOverrideDir, 'passwords.yaml');
     await fs.writeFile(passwordsOverridePath, [
@@ -174,6 +191,11 @@ export class VigilSOCModule extends BaseModule {
       '# Postgres password — do not commit, do not print. Removed after install.',
       'secrets:',
       `  postgresPassword: ${JSON.stringify(postgresPassword)}`,
+      `  jwtSecretKey: ${JSON.stringify(jwtSecretKey)}`,
+      `  agentInternalToken: ${JSON.stringify(agentInternalToken)}`,
+      'config:',
+      // FG-9: DEV_MODE off unless the operator explicitly opts in.
+      `  DEV_MODE: ${JSON.stringify(options?.devMode === true ? 'true' : 'false')}`,
       ''
     ].join('\n'), { mode: 0o600 });
 
@@ -241,8 +263,8 @@ export class VigilSOCModule extends BaseModule {
     const releaseName = isStandardNs ? 'vigil' : `${targetNamespace}-vigil`;
     const ingressHost = isStandardNs ? `vigil.${domain}` : `${targetNamespace}-vigil.${domain}`;
     const provider = providerArg || options?.provider || null;
-    const { ctxArgs, kubeContext } = await resolveVigilKubeContext(clusterName, provider);
     const kubeEnv = getKubeExecutionEnv();
+    const { ctxArgs, kubeContext } = await resolveVigilKubeContext(clusterName, provider, kubeEnv);
     const errors = [];
     const steps = { ldapCleanup: 'pending', helm: 'pending', namespace: 'skipped' };
 
@@ -307,53 +329,14 @@ export class VigilSOCModule extends BaseModule {
    */
   async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
-
-    try {
-      const kubeEnv = getKubeExecutionEnv();
-      const ctxArgs = await getClusterContextArgs(clusterName, provider || options?.provider || null);
-      const { stdout: podsJson } = await execa('kubectl', [
-        'get', 'pods',
-        '-n', targetNamespace,
-        ...ctxArgs,
-        '--request-timeout=3s',
-        '-o', 'json'
-      ], { env: kubeEnv });
-      const parsed = JSON.parse(podsJson);
-      const pods = (parsed.items || []).map(p => ({
-        name: p.metadata.name,
-        namespace: p.metadata.namespace || targetNamespace,
-        phase: p.status.phase,
-        ready: Array.isArray(p.status.containerStatuses) && p.status.containerStatuses.length > 0 && p.status.containerStatuses.every(c => c.ready),
-        restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
-      }));
-
-      const isInstalled = pods.length > 0;
-      const allReady = isInstalled && pods.every(p => p.ready || p.phase === 'Succeeded');
-
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: isInstalled,
-        reachable: true,
-        status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
-        pods,
-        endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
-      };
-    } catch (err) {
-      // Unreachable/unresolved cluster is NOT "Not Installed".
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: false,
-        reachable: false,
-        status: 'Unknown (cluster unreachable or context unresolved)',
-        error: err.message,
-        pods: [],
-        endpoints: []
-      };
-    }
+    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-soc';
+    const releaseName = isStandardNs ? 'vigil' : `${targetNamespace}-vigil`;
+    const result = await getModuleHelmStatus({
+      id: this.id, name: this.name, namespace: targetNamespace, releaseName,
+      clusterName, provider: provider || options?.provider || null,
+      endpoints: await this.getEndpoints({ domain, namespace: targetNamespace }).catch(() => [])
+    });
+    return { ...result, endpoints: result.installed ? result.endpoints : [] };
   }
 
   /**

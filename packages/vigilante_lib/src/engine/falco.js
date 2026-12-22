@@ -216,23 +216,26 @@ export function parseFalcoEvent(raw) {
     try {
       ev = JSON.parse(raw);
     } catch {
-      // Plain text output fallback
+      // Plain text fallback. CDE-8: nothing is known here — no invented
+      // rule, timestamp, priority, or attribution (was user:'root',
+      // namespace:'default', severity LOW).
       return {
         id: `falco-txt-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
         source: 'falco',
-        time: new Date().toISOString(),
-        rule: 'Raw Syscall Event',
-        priority: 'Notice',
-        severity: 'LOW',
+        time: null,
+        rule: null,
+        priority: null,
+        severity: 'UNKNOWN',
         message: raw,
         output: raw,
         output_fields: {},
-        container: 'unknown',
-        pod: 'unknown',
-        namespace: 'default',
-        process: 'unknown',
-        cmdline: '',
-        user: 'root',
+        container: null,
+        pod: null,
+        namespace: null,
+        process: null,
+        cmdline: null,
+        user: null,
+        parseError: 'unparseable plain-text Falco output; fields unknown',
         tags: [],
         mitreTactics: [],
         mitreTechniques: []
@@ -241,8 +244,10 @@ export function parseFalcoEvent(raw) {
   }
 
   const fields = ev.output_fields || {};
-  const rawPriority = (ev.priority || 'Notice').toUpperCase();
-  const severity = PRIORITY_TO_SEVERITY_MAP[rawPriority] || 'LOW';
+  // CDE-8: missing/unknown priority => UNKNOWN severity, never LOW.
+  const rawPriority = typeof ev.priority === 'string' && ev.priority
+    ? ev.priority.toUpperCase() : null;
+  const severity = (rawPriority && PRIORITY_TO_SEVERITY_MAP[rawPriority]) || 'UNKNOWN';
 
   const tags = Array.isArray(ev.tags) ? ev.tags : [];
   const mitreTactics = [];
@@ -257,22 +262,23 @@ export function parseFalcoEvent(raw) {
     }
   }
 
-  const podName = fields['k8s.pod.name'] || ev.pod || 'unknown';
-  const containerName = fields['container.name'] || fields['container.id'] || podName;
-  const namespace = fields['k8s.ns.name'] || ev.namespace || 'default';
-  const processName = fields['proc.name'] || 'unknown';
-  const cmdline = fields['proc.cmdline'] || '';
-  const userName = fields['user.name'] || 'root';
+  // CDE-8: absent attribution stays null (was root/default/unknown).
+  const podName = fields['k8s.pod.name'] || ev.pod || null;
+  const containerName = fields['container.name'] || fields['container.id'] || null;
+  const namespace = fields['k8s.ns.name'] || ev.namespace || null;
+  const processName = fields['proc.name'] || null;
+  const cmdline = fields['proc.cmdline'] || null;
+  const userName = fields['user.name'] || null;
 
   return {
     id: ev.uuid || `falco-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     uuid: ev.uuid,
     source: 'falco',
-    time: ev.time || new Date().toISOString(),
-    rule: ev.rule || 'Unknown Rule',
-    priority: ev.priority || 'Notice',
+    time: ev.time || null,
+    rule: ev.rule || null,
+    priority: ev.priority || null,
     severity,
-    message: ev.output || `${ev.rule || 'Falco alert'} on pod ${podName}`,
+    message: ev.output || `${ev.rule || 'Falco alert'} on pod ${podName || 'unknown'}`,
     output: ev.output || '',
     output_fields: fields,
     container: containerName,
@@ -302,6 +308,7 @@ export function filterFalcoEvents(events = [], {
   search = null
 } = {}) {
   const severityRank = {
+    UNKNOWN: 0,
     INFO: 1,
     LOW: 2,
     MEDIUM: 3,
@@ -353,7 +360,8 @@ export function aggregateFalcoMetrics(events = []) {
       HIGH: 0,
       MEDIUM: 0,
       LOW: 0,
-      INFO: 0
+      INFO: 0,
+      UNKNOWN: 0
     },
     topRules: {},
     topPods: {},
@@ -365,9 +373,14 @@ export function aggregateFalcoMetrics(events = []) {
     if (stats.bySeverity[e.severity] !== undefined) {
       stats.bySeverity[e.severity]++;
     }
-    stats.topRules[e.rule] = (stats.topRules[e.rule] || 0) + 1;
-    stats.topPods[e.pod] = (stats.topPods[e.pod] || 0) + 1;
-    stats.topNamespaces[e.namespace] = (stats.topNamespaces[e.namespace] || 0) + 1;
+    // Aggregation labels only: null attribution buckets as 'unknown'
+    // here without rewriting the event's own fields.
+    const ruleKey = e.rule || 'unknown';
+    const podKey = e.pod || 'unknown';
+    const nsKey = e.namespace || 'unknown';
+    stats.topRules[ruleKey] = (stats.topRules[ruleKey] || 0) + 1;
+    stats.topPods[podKey] = (stats.topPods[podKey] || 0) + 1;
+    stats.topNamespaces[nsKey] = (stats.topNamespaces[nsKey] || 0) + 1;
 
     for (const t of (e.mitreTactics || [])) {
       stats.mitreTactics[t.name] = (stats.mitreTactics[t.name] || 0) + 1;

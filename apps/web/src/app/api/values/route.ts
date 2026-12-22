@@ -4,32 +4,71 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { listChartValues, exportStarterValues } from 'vigilante_lib/engine/helm.js';
 import { ensureVigilanteConfig } from 'vigilante_lib/engine/config.js';
-import { authorizeRequest } from '@/lib/authz';
+import { authorizeRequest, checkPermission } from '@/lib/authz';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
 
-// R30/V40: chart values files hold real secrets and GET requires only
-// cluster:read, which viewer holds. Secret-looking values are redacted
-// before serving, including the bypasses the old line regex missed:
-// credential/dsn/jwt/cookie/session/signingKey/encryptionKey/salt/hash/
-// auth keys, bare `key:` entries, URL userinfo passwords, env-list
-// `value:` lines under a secret `name:`, and block scalars (value on
-// following indented lines). This is still a heuristic over YAML text —
-// it errs toward redacting.
+// R30/V40 + CDE-13: chart values files hold real secrets and GET requires
+// only cluster:read, which viewer holds. Decision (CDE-13): content is
+// gated behind cluster:write — cluster:read-only callers (viewers) get a
+// keys-only skeleton (key paths, no values, no comments), so no redactor
+// bypass can leak a value to them. cluster:write holders get content run
+// through the redactor below (defense in depth; they could read the file
+// on disk anyway, but the page round-trips GET content into POST save and
+// must not overwrite real secrets with placeholders — POST refuses the
+// marker). The redactor covers the CDE-13 bypasses: flow mappings on one
+// line, URL query credentials, PEM/JWT value shapes under any key, plain
+// scalar continuations, k8s data:/stringData: entries with innocuous key
+// names, and cert/ca/tlsKey keys. It is still a heuristic over YAML text
+// and errs toward redacting; the keys-only gate is the actual boundary.
 export const VALUES_REDACTION_MARKER = '[REDACTED]';
 export const VALUES_MAX_CONTENT_BYTES = 512 * 1024;
 
 const SECRET_KEY_PATTERN =
-  /(password|passwd|pwd|secret|token|api[-_]?key|private[-_]?key|public[-_]?key|access[-_]?key|signing[-_]?key|encryption[-_]?key|client[-_]?secret|credential|dsn|connection[-_]?string|jwt|cookie|session|salt|hash|auth|bearer|certificate|keystore|truststore)/i;
+  /(password|passwd|pwd|secret|token|api[-_]?key|private[-_]?key|public[-_]?key|access[-_]?key|signing[-_]?key|encryption[-_]?key|tls[-_]?key|tls[-_]?cert|client[-_]?secret|credential|dsn|connection[-_]?string|jwt|cookie|session|salt|hash|auth|bearer|certificate|keystore|truststore)/i;
+// Exact key names the substring pattern cannot safely cover ('ca' would
+// match half the dictionary as a substring).
+const SECRET_KEY_EXACT = new Set(['key', 'cert', 'ca', 'tlskey', 'tlscert', 'keyfile', 'certfile', 'cafile', 'cacert']);
 
-function redactUrlUserinfo(line: string): { line: string; redacted: boolean } {
+function isSecretKey(key: string): boolean {
+  return SECRET_KEY_PATTERN.test(key) || SECRET_KEY_EXACT.has(key.toLowerCase());
+}
+
+const PEM_BEGIN = /-----BEGIN [A-Z0-9 ]*(PRIVATE KEY|CERTIFICATE)-----/;
+const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/;
+
+/** Redact credential shapes anywhere in a line: URL userinfo, URL query
+ *  credentials, JWTs, and secret key/value pairs inside flow mappings. */
+function redactValueShapes(line: string): { line: string; redacted: boolean } {
   let redacted = false;
-  const out = line.replace(
+  let out = line.replace(
     /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s/:@'"]+):[^\s/@'"]+@/g,
     (_m, prefix: string) => {
       redacted = true;
       return `${prefix}:${VALUES_REDACTION_MARKER}@`;
+    }
+  );
+  // URL query credentials: ?token=...&password=... (userinfo handled above)
+  out = out.replace(
+    /([?&](?:token|password|passwd|secret|api[-_]?key|access[-_]?key|auth|signature|sig)=)[^&\s'"]+/gi,
+    (_m, prefix: string) => {
+      redacted = true;
+      return `${prefix}${VALUES_REDACTION_MARKER}`;
+    }
+  );
+  if (JWT_SHAPE.test(out)) {
+    redacted = true;
+    out = out.replace(new RegExp(JWT_SHAPE.source, 'g'), VALUES_REDACTION_MARKER);
+  }
+  // Flow mapping pairs on one line: config: {password: x, user: y}
+  out = out.replace(
+    /([{,]\s*)([A-Za-z0-9_.-]+)(\s*:\s*)([^,}\s][^,}]*)/g,
+    (m, pre: string, key: string, sep: string) => {
+      if (!isSecretKey(key)) return m;
+      redacted = true;
+      return `${pre}${key}${sep}${VALUES_REDACTION_MARKER}`;
     }
   );
   return { line: out, redacted };
@@ -40,34 +79,73 @@ export function redactValuesContent(content: string): { content: string; redacte
   const lines = content.split('\n');
   const out: string[] = [];
   let blockScalarIndent: number | null = null;
+  let secretScalarIndent: number | null = null;
+  let dataSectionIndent: number | null = null;
+  let inPemBlock = false;
   let pendingEnvSecret = false;
   for (const rawLine of lines) {
     const indent = rawLine.length - rawLine.trimStart().length;
+    const trimmed = rawLine.trim();
+    // PEM material under any key: redact from BEGIN to END inclusive.
+    if (inPemBlock) {
+      redacted = true;
+      out.push(`${' '.repeat(indent)}${VALUES_REDACTION_MARKER}`);
+      if (/-----END [A-Z0-9 ]*(PRIVATE KEY|CERTIFICATE)-----/.test(rawLine)) inPemBlock = false;
+      continue;
+    }
+    if (PEM_BEGIN.test(rawLine)) {
+      redacted = true;
+      inPemBlock = !/-----END /.test(rawLine);
+      const m = rawLine.match(/^(\s*-?\s*[^:#]+:)/);
+      out.push(m ? `${m[1]} ${VALUES_REDACTION_MARKER}` : `${' '.repeat(indent)}${VALUES_REDACTION_MARKER}`);
+      continue;
+    }
     // Continuation of a secret block scalar: redact until dedent.
     if (blockScalarIndent !== null) {
-      if (rawLine.trim() === '' || indent > blockScalarIndent) {
-        if (rawLine.trim() !== '') redacted = true;
-        out.push(rawLine.trim() === '' ? rawLine : `${' '.repeat(indent)}${VALUES_REDACTION_MARKER}`);
+      if (trimmed === '' || indent > blockScalarIndent) {
+        if (trimmed !== '') redacted = true;
+        out.push(trimmed === '' ? rawLine : `${' '.repeat(indent)}${VALUES_REDACTION_MARKER}`);
         continue;
       }
       blockScalarIndent = null;
     }
+    // Plain-scalar continuation of a secret value (more-indented lines
+    // with no key of their own belong to the previous secret scalar).
+    if (secretScalarIndent !== null) {
+      if (trimmed !== '' && indent > secretScalarIndent && !/^[^:#]+:/.test(trimmed)) {
+        redacted = true;
+        out.push(`${' '.repeat(indent)}${VALUES_REDACTION_MARKER}`);
+        continue;
+      }
+      if (indent <= secretScalarIndent) secretScalarIndent = null;
+    }
+    if (dataSectionIndent !== null && trimmed !== '' && indent <= dataSectionIndent) {
+      dataSectionIndent = null;
+    }
     const match = rawLine.match(/^(\s*-?\s*)([^:#]+):(\s*)(.*)$/);
     if (!match) {
-      const u = redactUrlUserinfo(rawLine);
+      const u = redactValueShapes(rawLine);
       if (u.redacted) redacted = true;
       out.push(u.line);
       continue;
     }
     const [, prefix, rawKey, , value] = match;
     const key = rawKey.trim().replace(/^["']|["']$/g, '');
+    // k8s Secret data:/stringData: every entry is secret material,
+    // whatever the key is called.
+    if ((key === 'data' || key === 'stringData') && value.trim() === '') {
+      dataSectionIndent = indent;
+      out.push(rawLine);
+      continue;
+    }
+    const inDataSection = dataSectionIndent !== null && indent > dataSectionIndent;
     // Env list: `- name: SOME_SECRET` then `value: ...` on a later line.
     if (key === 'name' && SECRET_KEY_PATTERN.test(value)) pendingEnvSecret = true;
-    const isSecretKey =
-      SECRET_KEY_PATTERN.test(key) || key === 'key' || (key === 'value' && pendingEnvSecret);
+    const secretKey =
+      inDataSection || isSecretKey(key) || (key === 'value' && pendingEnvSecret);
     if (key === 'value') pendingEnvSecret = false;
-    if (!isSecretKey) {
-      const u = redactUrlUserinfo(rawLine);
+    if (!secretKey) {
+      const u = redactValueShapes(rawLine);
       if (u.redacted) redacted = true;
       out.push(u.line);
       continue;
@@ -78,10 +156,30 @@ export function redactValuesContent(content: string): { content: string; redacte
       out.push(`${prefix}${rawKey}: ${VALUES_REDACTION_MARKER}`);
       continue;
     }
+    if (value.trim() !== '') secretScalarIndent = indent;
     const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : '';
     out.push(`${prefix}${rawKey}: ${quote}${VALUES_REDACTION_MARKER}${quote}`);
   }
   return { content: out.join('\n'), redacted };
+}
+
+/**
+ * Keys-only skeleton for cluster:read-only callers (CDE-13): every mapping
+ * key path with values, scalar content, and comments stripped. Nothing a
+ * value could hide in survives — flow mappings collapse to their outer
+ * key, block scalars to their key.
+ */
+export function valuesKeysOnly(content: string): string {
+  const out: string[] = [];
+  for (const rawLine of content.split('\n')) {
+    const match = rawLine.match(/^(\s*-?\s*)([^:#{}[\],]+):(\s*)(.*)$/);
+    if (!match) continue;
+    const [, prefix, rawKey] = match;
+    const key = rawKey.trim();
+    if (!key || key.startsWith('#')) continue;
+    out.push(`${prefix}${key}:`);
+  }
+  return out.join('\n');
 }
 
 export async function GET(request: Request) {
@@ -97,12 +195,13 @@ export async function GET(request: Request) {
 
     const charts = await listChartValues();
 
-    // Map chart items with their content/status. Secret-looking values
-    // are redacted (see redactValuesContent): viewers get the shape of
-    // the file, never the credentials in it. The page round-trips GET
-    // content into POST save, so POST refuses content carrying the
-    // redaction marker rather than letting a save overwrite real
-    // secrets with placeholders.
+    // CDE-13: values content requires cluster:write. cluster:read-only
+    // callers (viewers) get the keys-only skeleton; write holders get
+    // redacted content. The page round-trips GET content into POST save,
+    // so POST refuses content carrying the redaction marker rather than
+    // letting a save overwrite real secrets with placeholders.
+    const writeCheck = await checkPermission(request, 'cluster:write');
+    const canSeeContent = writeCheck.allowed;
     const chartItems = await Promise.all(
       charts.map(async (c) => {
         let content = '';
@@ -115,7 +214,9 @@ export async function GET(request: Request) {
           content = await fs.readFile(c.defaultPath, 'utf8').catch(() => '');
         }
 
-        const redactedContent = redactValuesContent(content);
+        const redactedContent = canSeeContent
+          ? redactValuesContent(content)
+          : { content: valuesKeysOnly(content), redacted: true };
 
         // V40: no absolute filesystem paths to cluster:read holders.
         // `id` is the opaque handle POST save accepts instead of a path.
@@ -125,7 +226,8 @@ export async function GET(request: Request) {
           chartName: c.chartName,
           hasOverride,
           content: redactedContent.content,
-          redacted: redactedContent.redacted
+          redacted: redactedContent.redacted,
+          contentMode: canSeeContent ? 'redacted' : 'keys-only'
         };
       })
     );
@@ -151,13 +253,17 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
-    const declared = Number(request.headers.get('content-length') || 0);
-    if (declared > VALUES_MAX_CONTENT_BYTES + 65536) {
-      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
-    }
-    const body = await request.json();
+    // CDE-16: streaming byte cap (chunked bodies bypass declared length).
+    const parsed = await readJsonBodyWithLimit(request, VALUES_MAX_CONTENT_BYTES + 65536);
+    if (parsed.response) return parsed.response;
+    const body = parsed.body as Record<string, unknown>;
 
-    const { action = 'save', filePath, content, exportType = 'local' } = body;
+    const { action = 'save', filePath, content, exportType = 'local' } = body as {
+      action?: string;
+      filePath?: unknown;
+      content?: unknown;
+      exportType?: string;
+    };
 
     if (action === 'export') {
       const exported = await exportStarterValues({

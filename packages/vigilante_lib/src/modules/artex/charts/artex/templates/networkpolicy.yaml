@@ -1,11 +1,13 @@
-# V04: default-deny for ARTEX pods (chart selectorLabels, incl. Postgres),
-# with explicit allows: console ingress (ingress controller), same-namespace
-# ingress (proxy/postgres), DNS, same-namespace egress
-# (Postgres), and internet egress for approved pentest targets EXCLUDING
-# private/link-local/metadata ranges. NOTE: an in-cluster/private target or
-# a host LLM endpoint (e.g. host.k3d.internal:11434) is intentionally NOT
-# reachable under this policy -- add a narrow, reviewed egress rule for the
-# specific target/LLM address instead of widening this policy.
+# AB-18/FG-16: split policies. The old single policy selected both
+# ARTEX and Postgres (shared selectorLabels), giving Postgres
+# internet egress and ARTEX same-namespace all-port reach, and
+# allowed console ingress from every namespace. Now:
+# - ARTEX pods: console ingress only from the ingress-controller
+#   namespace; same-namespace ingress only on console/proxy ports;
+#   egress DNS + Postgres port to Postgres pods + internet targets
+#   excluding private/link-local/metadata/CGNAT ranges.
+# - Postgres pods: ingress only from ARTEX pods on the Postgres
+#   port; egress DNS only. No internet egress.
 # Requires a CNI that enforces NetworkPolicy; verify enforcement live.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -19,23 +21,34 @@ spec:
   podSelector:
     matchLabels:
       {{- include "artex.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: artex
   policyTypes:
     - Ingress
     - Egress
   ingress:
-    # Console only from other namespaces (ingress controller); proxy and
-    # Postgres stay same-namespace-only via the rule below.
     - from:
-        - namespaceSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressControllerNamespace }}
+          {{- with .Values.networkPolicy.ingressControllerPodLabels }}
+          podSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+          {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.service.consolePort }}
     - from:
-        - namespaceSelector:
+        - podSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+              {{- include "artex.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: artex
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.consolePort }}
+        - protocol: TCP
+          port: {{ .Values.service.proxyPort }}
   egress:
-    # DNS
     - to:
         - namespaceSelector:
             matchLabels:
@@ -45,12 +58,16 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # Same namespace (Postgres, console/proxy peers)
+    {{- if .Values.postgresql.enabled }}
     - to:
-        - namespaceSelector:
+        - podSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace }}
-    # Approved external targets only: no RFC1918, link-local/metadata, CGNAT.
+              {{- include "artex.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgresql.port }}
+    {{- end }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -61,3 +78,42 @@ spec:
               - 169.254.0.0/16
               - 100.64.0.0/10
               - 127.0.0.0/8
+{{- if .Values.postgresql.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "artex.fullname" . }}-postgres
+  namespace: {{ include "artex.namespace" . }}
+  labels:
+    app.kubernetes.io/name: artex
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: postgres
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "artex.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: postgres
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "artex.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: artex
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgresql.port }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}

@@ -7,9 +7,10 @@ import os from 'node:os';
 import { BaseModule } from '../base.js';
 import { execStream } from '../../utils/exec.js';
 import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
+import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv, resolveClusterContext, getModuleHelmStatus } from '../../engine/k8s.js';
 import { resolveChartValuesArgs } from '../../engine/helm.js';
-import { loadConfig, saveConfig } from '../../engine/config.js';
+import { loadConfig, saveConfig, getVigilanteConfigDir } from '../../engine/config.js';
+import crypto from 'node:crypto';
 import {
   prepareVigilSocLdapPreHelm,
   finalizeVigilSocLdapPostHelm,
@@ -20,6 +21,25 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const DEFAULT_VIGIL_LOCAL_CHART_PATH = '/opt/vigil/infra/helm/vigil';
+
+// FG-9: vigil-local secrets are generated once, persisted 0600, and
+// reused; shipped values carry empty defaults and DEV_MODE=false.
+async function resolveVigilLocalSecret(name, provided = null) {
+  if (provided) return provided;
+  const file = path.join(getVigilanteConfigDir(), 'vigil-local', name);
+  try {
+    const stat = await fs.lstat(file);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`Refusing secret file '${file}': not a regular file`);
+    const existing = (await fs.readFile(file, 'utf8')).trim();
+    if (existing) { await fs.chmod(file, 0o600).catch(() => {}); return existing; }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  const value = crypto.randomBytes(32).toString('base64url');
+  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  await fs.writeFile(file, `${value}\n`, { mode: 0o600, flag: 'wx' });
+  return value;
+}
 
 export class VigilLocalModule extends BaseModule {
   constructor() {
@@ -141,6 +161,7 @@ export class VigilLocalModule extends BaseModule {
     clusterName = 'vigilante-dev',
     namespace = null,
     onLog = null,
+    provider = null,
     options = {}
   }) {
     const targetNamespace = namespace || options?.namespace || this.namespace;
@@ -148,6 +169,12 @@ export class VigilLocalModule extends BaseModule {
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-local';
     const releaseName = isStandardNs ? 'vigil-local' : `${targetNamespace}-vigil-local`;
     const ingressHost = isStandardNs ? `vigil-local.${domain}` : `${targetNamespace}-vigil-local.${domain}`;
+    // AB-14/FG-1/NEW-3: resolve the named cluster ONCE, fail-closed;
+    // thread ctxArgs+kubeEnv through namespace/TLS/helm. Provider
+    // may arrive top-level or in options (AB-15).
+    const resolvedProvider = provider || options?.provider || null;
+    const kubeEnv = getKubeExecutionEnv();
+    const { ctxArgs, context: kubeContext } = await resolveClusterContext(clusterName, resolvedProvider, kubeEnv);
 
     // 1. Resolve local chart path
     const vigilChartPath = await this.resolveLocalChartPath(options);
@@ -173,7 +200,7 @@ export class VigilLocalModule extends BaseModule {
       const imageRef = `ghcr.io/vigil-soc/vigil-backend:${imageTag}`;
       if (onLog) onLog(`[vigil-local] Building local image '${imageRef}' from ${backendDockerfile}...`);
       await execStream('docker', ['build', '-f', backendDockerfile, '-t', imageRef, repoRoot], { onLog });
-      if (options?.provider !== 'k3s') {
+      if (kubeContext.startsWith('k3d-')) {
         try {
           if (onLog) onLog(`[vigil-local] Importing '${imageRef}' into k3d cluster '${clusterName}'...`);
           await execa('k3d', ['image', 'import', imageRef, '-c', clusterName]);
@@ -184,7 +211,7 @@ export class VigilLocalModule extends BaseModule {
     }
 
     // 2. Ensure namespace exists safely
-    await ensureNamespace(targetNamespace, { onLog });
+    await ensureNamespace(targetNamespace, { onLog, clusterName, provider: resolvedProvider, ctxArgs, kubeEnv, requireContext: true });
 
     // 3. Inject mkcert TLS secret for Ingress into target namespace
     if (certPath && keyPath) {
@@ -193,7 +220,12 @@ export class VigilLocalModule extends BaseModule {
         namespace: targetNamespace,
         secretName: targetTlsSecret,
         certPath,
-        keyPath
+        keyPath,
+        clusterName,
+        provider: resolvedProvider,
+        ctxArgs,
+        kubeEnv,
+        requireContext: true
       });
     }
 
@@ -222,7 +254,7 @@ export class VigilLocalModule extends BaseModule {
         tlsSecretName: targetTlsSecret,
         certPath,
         clusterName,
-        provider: options?.provider || null,
+        provider: resolvedProvider,
         onLog
       });
     }
@@ -232,11 +264,12 @@ export class VigilLocalModule extends BaseModule {
       const vigilArgs = [
         'upgrade', '--install', releaseName, vigilChartPath,
         '--namespace', targetNamespace,
+      '--kube-context', kubeContext,
         '--timeout', options?.timeout || '10m',
         ...vigilValuesArgs,
         ...(ldapPrep.enabled && ldapPrep.helmValuesFile ? ['-f', ldapPrep.helmValuesFile] : [])
       ];
-      await execStream('helm', vigilArgs, { onLog });
+      await execStream('helm', vigilArgs, { onLog, env: kubeEnv });
 
       if (onLog) onLog(`[vigil-local] Successfully deployed Vigil AI SOC (Local) in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
 
@@ -248,7 +281,7 @@ export class VigilLocalModule extends BaseModule {
             ingressHost,
             domain,
             clusterName,
-            provider: options?.provider || null,
+            provider: resolvedProvider,
             ldapCfg: ldapPrep.ldapCfg,
             podLdapTarget: ldapPrep.podLdapTarget,
             onLog
@@ -263,6 +296,7 @@ export class VigilLocalModule extends BaseModule {
         }
       }
     } finally {
+      await fs.rm(secretsOverrideDir, { recursive: true, force: true });
       await ldapPrep.cleanup();
     }
   }
@@ -270,86 +304,87 @@ export class VigilLocalModule extends BaseModule {
   /**
    * Uninstall vigil-local and optionally delete its namespace
    */
-  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false, options = {} } = {}) {
+  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-local';
     const releaseName = isStandardNs ? 'vigil-local' : `${targetNamespace}-vigil-local`;
+    // AB-14: resolve the named cluster first, fail-closed; uninstall
+    // failures propagate (never swallowed as success).
+    const resolvedProvider = provider || options?.provider || null;
+    const kubeEnv = getKubeExecutionEnv();
+    const { ctxArgs, context: kubeContext } = await resolveClusterContext(clusterName, resolvedProvider, kubeEnv);
+    const errors = [];
+    const steps = { helm: 'pending', namespace: 'skipped' };
+    if (onLog) onLog(`[vigil-local] Uninstalling from namespace '${targetNamespace}' on cluster '${clusterName}' (context '${kubeContext}')...`);
 
-    if (onLog) onLog(`[vigil-local] Uninstalling Vigil AI SOC (Local) from namespace '${targetNamespace}'...`);
     try {
-      await cleanupVigilSocLdapIntegration({
-        namespace: targetNamespace,
-        clusterName,
-        provider: options?.provider || null,
-        onLog
+      const cleanup = await cleanupVigilSocLdapIntegration({
+        namespace: targetNamespace, clusterName, provider: resolvedProvider, onLog
       });
-    } catch {
-      // Ignore LDAP integration cleanup errors during uninstall
+      steps.ldapCleanup = cleanup?.ok === false ? 'partial' : 'done';
+      if (cleanup?.ok === false) errors.push(`LDAP cleanup partial: ${(cleanup.failures || []).join('; ') || 'see log'}`);
+    } catch (err) {
+      steps.ldapCleanup = 'failed';
+      errors.push(`LDAP cleanup failed: ${err.message}`);
     }
     try {
-      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace]);
-    } catch {
-      // Ignore if not present
-    }
-
-    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
-      if (onLog) onLog(`[vigil-local] Deleting namespace '${targetNamespace}'...`);
-      try {
-        await execa('kubectl', ['delete', 'namespace', targetNamespace, '--timeout=60s']);
-      } catch {
-        // Ignore if already deleted
+      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace, '--kube-context', kubeContext], { env: kubeEnv });
+      steps.helm = 'done';
+    } catch (err) {
+      if (/release: not found|not found/i.test(`${err.stderr || ''} ${err.message || ''}`)) {
+        steps.helm = 'absent';
+      } else {
+        steps.helm = 'failed';
+        errors.push(`helm uninstall failed: ${err.message}`);
       }
     }
+    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
+      if (steps.helm === 'failed') {
+        steps.namespace = 'skipped-helm-failed';
+      } else {
+        if (onLog) onLog(`[vigil-local] Deleting namespace '${targetNamespace}'...`);
+        try {
+          await execa('kubectl', [...ctxArgs, 'delete', 'namespace', targetNamespace, '--timeout=60s'], { env: kubeEnv });
+          steps.namespace = 'done';
+        } catch (err) {
+          if (/notfound|not found/i.test(`${err.stderr || ''} ${err.message || ''}`)) {
+            steps.namespace = 'absent';
+          } else {
+            steps.namespace = 'failed';
+            errors.push(`namespace delete failed: ${err.message}`);
+          }
+        }
+      }
+    }
+    const result = { success: errors.length === 0, ok: errors.length === 0, namespace: targetNamespace, releaseName, clusterName, context: kubeContext, steps, errors };
+    if (errors.length) {
+      const err = new Error(`vigil-local uninstall incomplete: ${errors.join('; ')}`);
+      err.result = result;
+      throw err;
+    }
+    return result;
   }
 
   /**
    * Check status of vigil-local components in target namespace
    */
-  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, options = {} } = {}) {
+  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
-
-    try {
-      const kubeEnv = getKubeExecutionEnv();
-      const ctxArgs = await getClusterContextArgs(clusterName, options?.provider || null);
-      const { stdout: podsJson } = await execa('kubectl', [
-        'get', 'pods',
-        '-n', targetNamespace,
-        ...ctxArgs,
-        '--request-timeout=3s',
-        '-o', 'json'
-      ], { env: kubeEnv });
-      const parsed = JSON.parse(podsJson);
-      const pods = (parsed.items || []).map(p => ({
-        name: p.metadata.name,
-        namespace: p.metadata.namespace || targetNamespace,
-        phase: p.status.phase,
-        ready: p.status.containerStatuses?.every(c => c.ready) || false,
-        restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
-      }));
-
-      const isInstalled = pods.length > 0;
-      const allReady = isInstalled && pods.every(p => p.ready || p.phase === 'Succeeded');
-
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: isInstalled,
-        status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
-        pods,
-        endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
-      };
-    } catch {
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: false,
-        status: 'Not Installed',
-        pods: [],
-        endpoints: []
-      };
-    }
+    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'vigil-local';
+    const releaseName = isStandardNs ? 'vigil-local' : `${targetNamespace}-vigil-local`;
+    // CDE-9: resolver context + Helm-release installed-ness; Unknown
+    // stays Unknown (installed:null), never Not Installed.
+    const result = await getModuleHelmStatus({
+      id: this.id,
+      name: this.name,
+      namespace: targetNamespace,
+      releaseName,
+      clusterName,
+      provider: provider || options?.provider || null,
+      
+      endpoints: await this.getEndpoints({ domain, namespace: targetNamespace }).catch(() => [])
+    });
+    return { ...result,  endpoints: result.installed ? result.endpoints : [] };
   }
 
   /**

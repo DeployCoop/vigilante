@@ -4,9 +4,19 @@ import { loadConfig } from 'vigilante_lib/engine/config.js';
 import { ensureNamespace } from 'vigilante_lib/engine/k8s.js';
 import { setupCertificates } from 'vigilante_lib/engine/certs.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage, publicErrorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
 
 export const dynamic = 'force-dynamic';
+
+// NEW-3 defense-in-depth: module install logs are returned to the
+// caller, so credential-shaped log lines are redacted before they
+// leave the server (modules must also never log secrets).
+function redactLogLine(msg: string): string {
+  return msg.replace(
+    /((?:password|passwd|secret|token|credential)[^:=\n]*[:=]\s*)\S+/gi,
+    '$1[redacted]'
+  );
+}
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -18,14 +28,20 @@ export async function GET(request: Request) {
   try {
     const config = loadConfig();
     const clusterName = config.defaults?.clusterName || 'vigilante-dev';
+    // AB-15: provider from config threads to every status call.
+    const provider = config.defaults?.clusterProvider || null;
     const domain = config.defaults?.domain || 'vigilante.local';
 
     const allModules = globalModuleRegistry.getAll();
     const modulesStatus = await Promise.all(
       allModules.map(async (m) => {
         try {
-          const status = await m.status({ domain, clusterName, namespace });
-          const endpoints = await m.getEndpoints({ domain, namespace }).catch(() => []);
+          const status = await m.status({
+            domain, clusterName, namespace, provider, options: { provider }
+          });
+          const endpoints = status.installed
+            ? await m.getEndpoints({ domain, namespace }).catch(() => [])
+            : [];
           return {
             id: m.id,
             name: m.name,
@@ -35,13 +51,16 @@ export async function GET(request: Request) {
             endpoints
           };
         } catch (err: unknown) {
+          // CDE-9: a failed status is Unknown, never installed:false,
+          // and internals stay server-side (publicErrorMessage).
           return {
             id: m.id,
             name: m.name,
             description: m.description,
             dependencies: m.dependencies || [],
-            installed: false,
-            error: errorMessage(err),
+            installed: null,
+            status: 'Unknown',
+            error: publicErrorMessage(err),
             endpoints: []
           };
         }
@@ -51,6 +70,7 @@ export async function GET(request: Request) {
     return NextResponse.json({
       success: true,
       clusterName,
+      provider,
       domain,
       namespace,
       modules: modulesStatus
@@ -64,14 +84,22 @@ export async function POST(request: Request) {
   try {
     const body = await request.json();
     const { action = 'install', moduleId, namespace = 'default' } = body;
+    // Caller options may carry module flags (enableIngress,
+    // enableDind, ...); provider/cluster always come from config so
+    // a caller cannot retarget the operation to another cluster.
+    const callerOptions =
+      body.options && typeof body.options === 'object' && !Array.isArray(body.options)
+        ? body.options
+        : {};
 
     const denied = await authorizeRequest(request, 'modules:deploy', { moduleId, namespace });
     if (denied) return denied;
 
     const config = loadConfig();
-
     const clusterName = config.defaults?.clusterName || 'vigilante-dev';
+    const provider = config.defaults?.clusterProvider || null;
     const domain = config.defaults?.domain || 'vigilante.local';
+    const options = { ...callerOptions, provider };
 
     const mod = globalModuleRegistry.get(moduleId);
     if (!mod) {
@@ -79,29 +107,37 @@ export async function POST(request: Request) {
     }
 
     const logs: string[] = [];
-    const onLog = (msg: string) => logs.push(msg);
+    const onLog = (msg: string) => logs.push(redactLogLine(String(msg)));
 
     if (action === 'install') {
-      await ensureNamespace(namespace, { onLog });
+      await ensureNamespace(namespace, { onLog, clusterName, provider, requireContext: true });
       const certs = await setupCertificates(domain, { clusterName, instanceName: clusterName });
 
-      await mod.install({
+      const result = await mod.install({
         domain,
         certPath: certs.certPath,
         keyPath: certs.keyPath,
         clusterName,
         namespace,
-        onLog
+        provider,
+        onLog,
+        options
       });
-
+      if (result && result.success === false) {
+        return NextResponse.json(
+          { success: false, action: 'install-incomplete', moduleId, logs },
+          { status: 502 }
+        );
+      }
       return NextResponse.json({ success: true, action: 'installed', moduleId, logs });
     }
 
     if (action === 'uninstall') {
-      // Propagate per-step uninstall results; never unconditional success (V03).
       const result = await mod.uninstall({
         clusterName,
         namespace,
+        provider,
+        options,
         onLog
       });
       if (result && result.success === false) {
@@ -111,6 +147,19 @@ export async function POST(request: Request) {
         );
       }
       return NextResponse.json({ success: true, action: 'uninstalled', moduleId, logs, result: result || null });
+    }
+
+    if (action === 'reset') {
+      const result = await globalModuleRegistry.resetModule({
+        moduleId,
+        domain,
+        namespace,
+        clusterName,
+        provider,
+        options,
+        onLog
+      });
+      return NextResponse.json({ success: true, action: 'reset', moduleId, logs, result });
     }
 
     return NextResponse.json({ success: false, error: 'Unknown action' }, { status: 400 });

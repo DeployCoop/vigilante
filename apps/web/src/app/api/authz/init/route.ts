@@ -7,10 +7,14 @@ import {
   MIN_PASSWORD_LENGTH
 } from 'vigilante_lib/engine/authz.js';
 import { setupCertificates } from 'vigilante_lib/engine/certs.js';
-import { isLocalBoardRequest } from '@/lib/authz';
+import { createAttemptLimiter, isLocalBoardRequest } from '@/lib/authz';
 import { apiError, routeError } from '@/lib/route-error';
 
 export const dynamic = 'force-dynamic';
+
+// CDE-14: bootstrap-token guesses are throttled per client (peer-keyed,
+// bounded map), on top of the engine's attempt cap + lockout (AB-8).
+const initLimiter = createAttemptLimiter(10, 10 * 60 * 1000);
 
 export async function POST(req: Request) {
   try {
@@ -52,11 +56,18 @@ export async function POST(req: Request) {
         { reason: 'bootstrap_token_required' }
       );
     }
+    if (initLimiter.remaining(req) <= 0) {
+      return apiError(429, 'Too many failed bootstrap attempts. Try again later.', {
+        reason: 'rate_limited'
+      });
+    }
     if (!verifyBootstrapToken(bootstrapToken)) {
+      initLimiter.recordFailure(req);
       return apiError(403, 'Bootstrap token is invalid or expired.', {
         reason: 'bootstrap_token_invalid'
       });
     }
+    initLimiter.clear(req);
 
     const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'Owner';
     const customPassword =

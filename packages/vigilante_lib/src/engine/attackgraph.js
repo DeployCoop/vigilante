@@ -154,16 +154,21 @@ const DEFAULT_ATTACK_GRAPH = {
 export function buildCompositeAttackGraph(nmapHosts = [], k8sWorkloads = [], bloodhoundPaths = [], options = {}) {
   const nodesMap = new Map();
   const edges = [];
+  // CDE-7: the no-input default graph is invented (workloads, crown
+  // jewels, cluster-admin SA). Flag it at graph level and per node/edge
+  // so no consumer can present it as observed topology.
+  let synthetic = false;
 
   // If no external data passed, use default enterprise composite graph
   if ((!nmapHosts || nmapHosts.length === 0) &&
       (!k8sWorkloads || k8sWorkloads.length === 0) &&
       (!bloodhoundPaths || bloodhoundPaths.length === 0)) {
+    synthetic = true;
     for (const n of DEFAULT_ATTACK_GRAPH.nodes) {
-      nodesMap.set(n.id, { ...n });
+      nodesMap.set(n.id, { ...n, synthetic: true });
     }
     for (const e of DEFAULT_ATTACK_GRAPH.edges) {
-      edges.push({ ...e });
+      edges.push({ ...e, synthetic: true });
     }
   } else {
     // 1. Process Nmap Hosts
@@ -245,6 +250,8 @@ export function buildCompositeAttackGraph(nmapHosts = [], k8sWorkloads = [], blo
   };
 
   return {
+    synthetic,
+    dataSource: synthetic ? 'default-simulated-graph' : 'provided-telemetry',
     nodes,
     edges,
     adjacency,
@@ -264,8 +271,9 @@ export function buildCompositeAttackGraph(nmapHosts = [], k8sWorkloads = [], blo
  * @returns {Object} { pathFound, hops, nodePath, edgePath, totalCost }
  */
 export function findShortestAttackPath(fromNodeId, toNodeId, graph) {
+  const synthetic = graph?.synthetic === true;
   if (fromNodeId === toNodeId) {
-    return { pathFound: true, hops: 0, nodePath: [fromNodeId], edgePath: [], totalCost: 0 };
+    return { synthetic, pathFound: true, hops: 0, nodePath: [fromNodeId], edgePath: [], totalCost: 0 };
   }
 
   const dist = new Map([[fromNodeId, 0]]);
@@ -296,7 +304,7 @@ export function findShortestAttackPath(fromNodeId, toNodeId, graph) {
   }
 
   if (!dist.has(toNodeId)) {
-    return { pathFound: false, hops: -1, nodePath: [], edgePath: [], totalCost: null };
+    return { synthetic, pathFound: false, hops: -1, nodePath: [], edgePath: [], totalCost: null };
   }
 
   const nodePath = [toNodeId];
@@ -310,6 +318,7 @@ export function findShortestAttackPath(fromNodeId, toNodeId, graph) {
   }
 
   return {
+    synthetic,
     pathFound: true,
     hops: nodePath.length - 1,
     nodePath,
@@ -374,6 +383,8 @@ export function calculateBlastRadius(startNodeId, graph, options = {}) {
   });
 
   return {
+    synthetic: graph.synthetic === true,
+    dataSource: graph.dataSource || null,
     startNodeId,
     startNode,
     reachableCount: reachableNodes.length,
@@ -434,6 +445,9 @@ export function renderAsciiAttackGraph(graph, options = {}) {
 
   const lines = [];
   lines.push(`${ANSI.bold}${ANSI.cyan}═══ VIGILANTE INTERACTIVE COMPOSITE ATTACK GRAPH ═══${ANSI.reset}`);
+  if (graph.synthetic) {
+    lines.push(`${ANSI.yellow}SIMULATED default graph — invented nodes/edges, not observed topology.${ANSI.reset}`);
+  }
   lines.push(`${ANSI.dim}Nodes: ${graph.nodes.length} | Edges: ${graph.edges.length} | Crown Jewels: ${graph.stats?.crownJewels || 0}${ANSI.reset}\n`);
 
   for (const node of graph.nodes) {

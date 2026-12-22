@@ -27,8 +27,15 @@ async function runTests() {
   const scan = await runZapScan('http://target.local', 'spider');
   assert(scan.id && scan.filePath);
   assert(Array.isArray(scan.alerts) && scan.alerts.length >= 1);
+  // CDE-4: status/error/spider completion on the record; synthetic
+  // fallback is UNKNOWN, never a clean COMPLETED.
+  assert(['COMPLETED', 'ERROR', 'UNKNOWN'].includes(scan.status));
+  assert('error' in scan && 'spiderComplete' in scan);
+  if (scan.synthetic) assert.strictEqual(scan.status, 'UNKNOWN');
   const saved = await listSavedZapScans();
   assert(saved.length >= 1);
+  assert('synthetic' in saved[0] && 'status' in saved[0] && 'runner' in saved[0],
+    'Saved-scan list must keep provenance (CDE-4)');
   console.log('✔ Test 3 passed: runZapScan executed, recorded alerts, and saved signed evidence.');
 
   // Test 4: R39 — ZAP base URL allowlist (loopback / *.vigilante.local /

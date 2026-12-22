@@ -133,6 +133,10 @@ async function runTests() {
   });
 
   assert.strictEqual(scanResult.target, '10.0.1.50');
+  // CDE-5: heuristic findings are HEURISTIC_ONLY, never COMPLETED.
+  assert.strictEqual(scanResult.status, 'HEURISTIC_ONLY');
+  assert.strictEqual(scanResult.synthetic, true);
+  assert('gmpError' in scanResult);
   assert(scanResult.findings.length >= 3, 'Must discover vulnerability findings for HTTP and SSH');
   assert(scanResult.summary.high > 0, 'Must record high severity CVEs');
   assert(progressEvents.some(p => p.percent === 100), 'Must complete to 100%');

@@ -136,6 +136,9 @@ rule CobaltStrike_Beacon_Marker {
   assert.strictEqual(scanResult.c2Config.detected, true);
   assert.strictEqual(scanResult.status, 'SUSPICIOUS_THREAT_DETECTED');
 
+  assert.strictEqual(scanResult.memorySource, 'caller-supplied-buffer');
+  assert.strictEqual(scanResult.pidAttribution, 'unverified');
+  assert.ok(scanResult.rulesApplied >= 1);
   const report = generateYaraMemoryReport(scanResult);
   assert.strictEqual(report.summary.status, 'CRITICAL_MALWARE_ACTIVE');
   assert.strictEqual(report.summary.c2Extracted, true);

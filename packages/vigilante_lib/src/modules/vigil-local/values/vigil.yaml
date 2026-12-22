@@ -11,7 +11,7 @@ global:
   imagePullPolicy: IfNotPresent
 
 config:
-  DEV_MODE: "true"
+  DEV_MODE: "false"  # FG-9: explicit opt-in only
   ENVIRONMENT: "development"
   VIGIL_COOKIE_SECURE: "false"
   BIND_HOST: "0.0.0.0"
@@ -116,10 +116,10 @@ ingress:
 
 secrets:
   anthropicApiKey: "dummy-key-for-local-dev"
-  postgresPassword: "vigil_dev_password_123"
-  vigilAppPassword: "vigil_app_dev_password_123"
-  jwtSecretKey: "vigil-local-dev-jwt-secret-key-change-in-prod"
-  agentInternalToken: "vigil-local-dev-agent-internal-token"
+  postgresPassword: ""  # FG-9: generated at install — no shipped default
+  vigilAppPassword: ""  # FG-9: generated at install — no shipped default
+  jwtSecretKey: ""  # FG-9: generated at install — no shipped default
+  agentInternalToken: ""  # FG-9: generated at install — no shipped default
 
 upgrade:
   acknowledgeVersion: "1.1.2"

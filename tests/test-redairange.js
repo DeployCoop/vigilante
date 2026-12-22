@@ -84,7 +84,10 @@ async function runTests() {
 
     const valuesData = yamlLoad(await fs.readFile(path.join(chartDir, 'values.yaml'), 'utf8'));
     assert.strictEqual(valuesData.image.repository, 'erdemozgen/redairange');
-    assert.strictEqual(valuesData.dind.enabled, true);
+    // FG-17: privileged DinD is opt-in — the chart ships it disabled and
+    // the module only enables both flags with options.enableDind.
+    assert.strictEqual(valuesData.dind.enabled, false);
+    assert.strictEqual(valuesData.dind.acknowledgePrivileged, false);
     assert.strictEqual(valuesData.service.port, 5002);
     assert.strictEqual(valuesData.networkPolicy.enabled, true);
 

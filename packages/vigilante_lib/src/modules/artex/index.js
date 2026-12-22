@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { BaseModule } from '../base.js';
 import { execStream } from '../../utils/exec.js';
 import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv } from '../../engine/k8s.js';
+import { ensureNamespace, getClusterContextArgs, getKubeExecutionEnv, getModuleHelmStatus } from '../../engine/k8s.js';
 import { resolveChartValuesArgs } from '../../engine/helm.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -57,8 +57,8 @@ function assertValidTimeout(timeout) {
  * an empty/ambient context must never decide where a pentest platform is
  * installed or deleted. Returns { ctxArgs, kubeContext }.
  */
-async function resolveArtexKubeContext(clusterName, provider) {
-  const ctxArgs = await getClusterContextArgs(clusterName, provider);
+async function resolveArtexKubeContext(clusterName, provider, kubeEnv = getKubeExecutionEnv()) {
+  const ctxArgs = await getClusterContextArgs(clusterName, provider, kubeEnv);
   const idx = Array.isArray(ctxArgs) ? ctxArgs.indexOf('--context') : -1;
   const kubeContext = idx !== -1 ? ctxArgs[idx + 1] : null;
   if (!kubeContext) {
@@ -177,6 +177,7 @@ export class ArtexModule extends BaseModule {
     clusterName = 'vigilante-dev',
     namespace = null,
     onLog = null,
+    provider: providerArg = null,
     options = {}
   } = {}) {
     domain = assertValidArtexDomain(domain);
@@ -185,16 +186,16 @@ export class ArtexModule extends BaseModule {
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'artex';
     const releaseName = isStandardNs ? 'artex' : `${targetNamespace}-artex`;
     const ingressHost = isStandardNs ? `artex.${domain}` : `${targetNamespace}-artex.${domain}`;
-    const provider = options?.provider || null;
+    const provider = providerArg || options?.provider || null;
     const kubeEnv = getKubeExecutionEnv();
     const timeout = assertValidTimeout(options?.timeout);
     // Fail closed before touching anything if the target cluster context
     // cannot be resolved (V02). ctxArgs is threaded into the shared k8s
     // helpers so namespace/TLS-secret writes hit the same cluster.
-    const { ctxArgs, kubeContext } = await resolveArtexKubeContext(clusterName, provider);
+    const { ctxArgs, kubeContext } = await resolveArtexKubeContext(clusterName, provider, kubeEnv);
 
     if (onLog) onLog(`[artex] Preparing namespace '${targetNamespace}' on cluster '${clusterName}' (context '${kubeContext}')...`);
-    await ensureNamespace(targetNamespace, { clusterName, provider, onLog, ctxArgs, requireContext: true });
+    await ensureNamespace(targetNamespace, { clusterName, provider, onLog, ctxArgs, kubeEnv, requireContext: true });
 
     if (certPath && keyPath) {
       if (onLog) onLog(`[artex] Injecting mkcert TLS secret '${targetTlsSecret}' into namespace '${targetNamespace}'...`);
@@ -206,6 +207,7 @@ export class ArtexModule extends BaseModule {
         clusterName,
         provider,
         ctxArgs,
+        kubeEnv,
         requireContext: true
       });
     }
@@ -318,13 +320,15 @@ export class ArtexModule extends BaseModule {
     namespace = null,
     onLog = null,
     deleteNamespace = false,
-    provider = null
+    provider: providerArg = null,
+    options = {}
   } = {}) {
+    const provider = providerArg || options?.provider || null;
     const targetNamespace = assertValidArtexNamespace(namespace || this.namespace);
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'artex';
     const releaseName = isStandardNs ? 'artex' : `${targetNamespace}-artex`;
     const kubeEnv = getKubeExecutionEnv();
-    const { ctxArgs, kubeContext } = await resolveArtexKubeContext(clusterName, provider);
+    const { ctxArgs, kubeContext } = await resolveArtexKubeContext(clusterName, provider, kubeEnv);
     const steps = { helm: 'pending', pvcs: 'pending', namespace: 'skipped', verified: false };
     const errors = [];
 
@@ -391,68 +395,17 @@ export class ArtexModule extends BaseModule {
   /**
    * Check deployment status of ARTEX.
    */
-  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null } = {}) {
+  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
-    const kubeEnv = getKubeExecutionEnv();
-
-    try {
-      const { ctxArgs } = await resolveArtexKubeContext(clusterName, provider);
-      const { stdout: podsJson } = await execa(
-        'kubectl',
-        [
-          'get', 'pods',
-          '-n', targetNamespace,
-          '-l', 'app.kubernetes.io/name=artex',
-          '--request-timeout=3s',
-          '-o', 'json',
-          ...ctxArgs
-        ],
-        { env: kubeEnv }
-      );
-
-      const parsed = JSON.parse(podsJson);
-      const pods = (parsed.items || []).map((p) => ({
-        name: p.metadata.name,
-        namespace: p.metadata.namespace || targetNamespace,
-        phase: p.status.phase,
-        ready: Array.isArray(p.status.containerStatuses) && p.status.containerStatuses.length > 0 && p.status.containerStatuses.every((c) => c.ready),
-        containers: (p.status.containerStatuses || []).map((c) => ({
-          name: c.name,
-          ready: c.ready,
-          restarts: c.restartCount
-        })),
-        restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
-      }));
-
-      const isInstalled = pods.length > 0;
-      const allReady = isInstalled && pods.every((p) => p.ready);
-
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: isInstalled,
-        reachable: true,
-        status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
-        pods,
-        runtime: this.getRuntimeInfo(),
-        endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
-      };
-    } catch (err) {
-      // Unreachable/unresolved cluster is NOT "Not Installed" (V10).
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: false,
-        reachable: false,
-        status: 'Unknown (cluster unreachable or context unresolved)',
-        error: err.message,
-        pods: [],
-        runtime: this.getRuntimeInfo(),
-        endpoints: []
-      };
-    }
+    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'artex';
+    const releaseName = isStandardNs ? 'artex' : `${targetNamespace}-artex`;
+    const result = await getModuleHelmStatus({
+      id: this.id, name: this.name, namespace: targetNamespace, releaseName,
+      clusterName, provider: provider || options?.provider || null,
+      labelSelector: 'app.kubernetes.io/name=artex',
+      endpoints: await this.getEndpoints({ domain, namespace: targetNamespace }).catch(() => [])
+    });
+    return { ...result, runtime: this.getRuntimeInfo(), endpoints: result.installed ? result.endpoints : [] };
   }
 
   /**

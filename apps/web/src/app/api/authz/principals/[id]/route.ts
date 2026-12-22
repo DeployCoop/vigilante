@@ -30,6 +30,8 @@ export async function PATCH(req: Request, { params }: Ctx) {
       disabled: typeof body.disabled === 'boolean' ? body.disabled : undefined,
       oidcSubject: body.oidcSubject !== undefined ? body.oidcSubject : undefined,
       ldapUid: body.ldapUid !== undefined ? body.ldapUid : undefined,
+      // AB-7: explicit owner opt-in for LDAP group->role sync.
+      ldapManagedRole: typeof body.ldapManagedRole === 'boolean' ? body.ldapManagedRole : undefined,
       grants: Array.isArray(body.grants) ? body.grants : undefined,
       revocations: Array.isArray(body.revocations) ? body.revocations : undefined
     });

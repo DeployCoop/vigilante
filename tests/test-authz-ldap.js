@@ -325,18 +325,23 @@ async function runTests() {
 
     const syncedAnalyst = await syncLdapPrincipal(analystRes, { autoProvision: true }, authzPath);
     assert(syncedAnalyst && syncedAnalyst.ldapUid === 'soc-analyst');
-    assert.strictEqual(syncedAnalyst.role, 'operator');
+    // AB-7 (B1): auto-provisioned principals start as viewer; the LDAP
+    // group-mapped role (operator) applies only when an owner marks the
+    // principal ldapManagedRole. Group mapping alone never grants it.
+    assert.strictEqual(syncedAnalyst.role, 'viewer');
+    assert.strictEqual(syncedAnalyst.ldapManagedRole, false);
 
     const loaded = loadAuthzStore(authzPath, { forceReload: true });
     const found = findPrincipalByLdapUid(loaded.store, 'soc-analyst');
     assert(found && found.id === syncedAnalyst.id);
 
     const ability = buildAbilityFor(found);
-    assert.strictEqual(ability.can('deploy', 'Module'), true);
+    // Viewer: no deploy (AB-7 provisioned role).
+    assert.strictEqual(ability.can('deploy', 'Module'), false);
     assert.strictEqual(ability.can('manage_permissions', 'User'), false);
 
     const decision = decide(loaded, found, 'forensics:run', {}, { authMethod: 'ldap' });
-    assert.strictEqual(decision.allowed, true);
+    assert.strictEqual(decision.allowed, false);
     console.log('✔ Test 4 passed: JIT principal provisioning into authz.yaml and CASL permission checks verified.');
   } finally {
     server.close();

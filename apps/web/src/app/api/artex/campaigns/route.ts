@@ -7,6 +7,7 @@ import {
 } from 'vigilante_lib/engine/artex.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -59,24 +60,23 @@ export async function POST(req: Request) {
   if (denied) return denied;
 
   try {
-    const contentLength = Number(req.headers.get('content-length') || 0);
-    if (contentLength > 65536) {
-      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
-    }
-    const body = await req.json();
+    // CDE-16: streaming byte cap (chunked bodies bypass declared length).
+    const parsed = await readJsonBodyWithLimit(req, 65536);
+    if (parsed.response) return parsed.response;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
     if (body?.approvalMode === 'auto') {
       const autoDenied = await authorizeRequest(req, 'artex:auto', { moduleId: 'artex' });
       if (autoDenied) return autoDenied;
     }
-    const parsed = CreateCampaignSchema.safeParse(body);
-    if (!parsed.success) {
+    const campaignParsed = CreateCampaignSchema.safeParse(body);
+    if (!campaignParsed.success) {
       return NextResponse.json(
-        { success: false, error: 'Invalid campaign parameters', issues: parsed.error.issues },
+        { success: false, error: 'Invalid campaign parameters', issues: campaignParsed.error.issues },
         { status: 400 }
       );
     }
 
-    const campaign = await createArtexCampaign(parsed.data);
+    const campaign = await createArtexCampaign(campaignParsed.data);
     return NextResponse.json({ success: true, campaign }, { status: 201 });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : '';

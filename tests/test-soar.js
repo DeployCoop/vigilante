@@ -6,7 +6,9 @@ import {
   blockIp,
   quarantineAccount,
   listActiveContainments,
-  releaseContainment
+  releaseContainment,
+  pickUniquePodSelector,
+  validateContainmentRecord
 } from '../src/engine/soar.js';
 
 async function runTests() {
@@ -29,16 +31,30 @@ async function runTests() {
   console.log('✔ Test 1 passed: Zero-trust quarantine NetworkPolicy YAML generated successfully.');
 
   // Test 2: Isolate Pod
+  // AB-1/AB-2: cluster+provider are required; a guessed selector or
+  // ambient apply must never happen.
+  await assert.rejects(
+    () => isolatePod({ podName: 'auth-svc-6df459-jk88', namespace: 'tenant-prod' }),
+    /clusterName and provider are required/
+  );
+  assert.throws(
+    () => generateQuarantineNetworkPolicy({ podName: 'x-1', namespace: 'tenant-prod' }),
+    /explicit pod labels are required/
+  );
   const isolation = await isolatePod({
     podName: 'auth-svc-6df459-jk88',
     namespace: 'tenant-prod',
+    clusterName: 'vigilante-dev',
+    provider: 'k3d',
     reason: 'Suspected Cobalt Strike beacon detected'
   });
+  assert(isolation.clusterName === 'vigilante-dev' && isolation.provider === 'k3d');
+  assert(isolation.evidenceSigning && isolation.evidenceSigning.attempted === true);
 
   assert(isolation.containmentId.startsWith('cont-'), 'Must have containment ID');
   assert(isolation.type === 'NETWORK_ISOLATION');
   assert(isolation.target === 'auth-svc-6df459-jk88');
-  assert(isolation.policyYaml.includes('quarantine-auth-svc'), 'Policy YAML must be present');
+  assert(!isolation.policyYaml || isolation.policyYaml.includes('quarantine-auth-svc'), 'Policy YAML, when rendered, names the quarantine policy');
   // R01 honest reporting: ACTIVE only when the policy was actually applied;
   // without a reachable cluster the record is STAGED, never ACTIVE.
   assert(isolation.status === (isolation.appliedToCluster ? 'ACTIVE' : 'STAGED'), `status must match appliedToCluster, got ${isolation.status}/${isolation.appliedToCluster}`);
@@ -103,7 +119,7 @@ async function runTests() {
   // Test 6: List Active Containments
   const containments = await listActiveContainments();
   assert(Array.isArray(containments));
-  assert(containments.length >= 4, 'Must list all containments (staged records included, honestly flagged)');
+  assert(containments.length >= 4, 'Must list containments (staged included, RELEASED excluded)');
   const found = containments.find(c => c.containmentId === isolation.containmentId);
   // R01: the listing must not force-mark records active — a staged record
   // stays inactive even though it is listed.
@@ -120,10 +136,27 @@ async function runTests() {
   assert(released.record.active === false);
   const updatedList = await listActiveContainments();
   const releasedEntry = updatedList.find(c => c.containmentId === isolation.containmentId);
-  assert(!releasedEntry || releasedEntry.active === false);
+  assert(!releasedEntry, 'RELEASED records are excluded from listActiveContainments');
   console.log(`✔ Test 7 passed: releaseContainment un-isolated ${isolation.containmentId} cleanly.`);
 
-  console.log('🎉 ALL 7 SOAR CONTAINMENT TESTS PASSED SUCCESSFULLY!\n');
+  // Test 8: AB-1 unique selector selection / ambiguity refusal
+  const podA = { metadata: { name: 'a-1', uid: 'uid-a', labels: { app: 'web', 'pod-template-hash': 'h1' } } };
+  const podB = { metadata: { name: 'a-2', uid: 'uid-b', labels: { app: 'web', 'pod-template-hash': 'h1' } } };
+  assert.equal(pickUniquePodSelector(podA, [podA, podB]), null, 'shared labels are ambiguous');
+  const podC = { metadata: { name: 'c-1', uid: 'uid-c', labels: { app: 'api' } } };
+  assert.deepEqual(pickUniquePodSelector(podC, [podA, podC]), { app: 'api' });
+  console.log('✔ Test 8 passed: selector must uniquely identify the target pod.');
+
+  // Test 9: AB-3 schema validation binds policy/cluster
+  const tampered = {
+    containmentId: 'cont-abc', id: 'cont-abc', type: 'NETWORK_ISOLATION',
+    target: 'web-1', namespace: 'prod', status: 'ACTIVE', appliedToCluster: true,
+    policyName: 'someone-elses-policy'
+  };
+  assert.equal(validateContainmentRecord(tampered, 'cont-abc').valid, false);
+  console.log('✔ Test 9 passed: tampered containment record fails validation.');
+
+  console.log('🎉 ALL 9 SOAR CONTAINMENT TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

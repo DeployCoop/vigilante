@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import dns from 'node:dns/promises';
 import { getVigilanteArtexDir, loadConfig } from './config.js';
 import { logger } from '../utils/logger.js';
 
@@ -203,31 +204,55 @@ function parseScopeEntry(entry) {
   return { host, path: urlPath, cidr: null };
 }
 
-function assertScopeEntryAllowed(entry, label) {
-  const parsed = parseScopeEntry(entry);
-  const { host, cidr } = parsed;
-  if (!host || host === '*' || host.startsWith('*.') || host.includes('*')) {
-    throw new Error(`ARTEX ${label} must not be a wildcard: '${entry}'`);
-  }
-  if (BLOCKED_HOSTS.has(host)) {
-    throw new Error(`ARTEX ${label} must not target cloud metadata/link-local host '${host}'`);
-  }
-  const ip = parseIpv4(host);
+/** Metadata/link-local/unspecified check for a literal IP host (FG-10). */
+function isBlockedIpLiteral(host) {
+  const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (BLOCKED_HOSTS.has(h)) return true;
+  const ip = parseIpv4(h);
   if (ip !== null) {
     const a = Math.floor(ip / 16777216); const b = Math.floor(ip / 65536) % 256;
-    if (a === 169 && b === 254) throw new Error(`ARTEX ${label} must not target link-local range 169.254.0.0/16`);
-    if (cidr !== null) {
-      if (cidr > 32) throw new Error(`ARTEX ${label} has invalid CIDR prefix /${cidr}`);
-      if (cidr < 16) throw new Error(`ARTEX ${label} CIDR /${cidr} is too broad (minimum /16); enumerate narrower ranges`);
-    }
-  } else if (cidr !== null) {
+    return (a === 169 && b === 254) || h === '0.0.0.0' || h === '100.100.100.200';
+  }
+  if (h.includes(':')) {
+    if (h === '::' || /^fe[89ab]/i.test(h)) return true;
+    const mapped = h.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isBlockedIpLiteral(mapped[1]);
+  }
+  return false;
+}
+
+function assertScopeEntryAllowed(entry, label, { allowWildcard = false } = {}) {
+  const parsed = parseScopeEntry(entry);
+  const { host, cidr } = parsed;
+  // FG-10: wildcard subdomain scope is explicit opt-in only, and only
+  // ever via the operator allowlist (enforced by the caller); a bare
+  // '*' is never allowed.
+  const isWildcard = host.startsWith('*.');
+  if (!host || host === '*' || (host.includes('*') && !(allowWildcard && isWildcard
+      && !host.slice(2).includes('*')))) {
+    throw new Error(`ARTEX ${label} must not be a wildcard: '${entry}'`);
+  }
+  const bareHost = isWildcard ? host.slice(2) : host;
+  // Alternate IPv4 encodings (decimal/hex/octal forms of e.g.
+  // 169.254.169.254) must not slip past the literal checks.
+  if (/^\d+$/.test(bareHost) || /^0x[0-9a-f]+$/i.test(bareHost)
+      || bareHost.split('.').some((part) => /^0[xX]/.test(part) || /^0\d+$/.test(part))
+      || bareHost.includes('%')) {
+    throw new Error(`ARTEX ${label} host '${host}' uses a non-canonical address encoding`);
+  }
+  const ip = parseIpv4(bareHost);
+  // CIDR breadth is checked before the metadata-host rejection so an
+  // entry that violates both (e.g. 0.0.0.0/0) surfaces the breadth
+  // error; either way the entry is rejected.
+  if (ip !== null && cidr !== null) {
+    if (cidr > 32) throw new Error(`ARTEX ${label} has invalid CIDR prefix /${cidr}`);
+    if (cidr < 16) throw new Error(`ARTEX ${label} CIDR /${cidr} is too broad (minimum /16); enumerate narrower ranges`);
+  }
+  if (BLOCKED_HOSTS.has(bareHost) || isBlockedIpLiteral(bareHost)) {
+    throw new Error(`ARTEX ${label} must not target cloud metadata/link-local host '${host}'`);
+  }
+  if (ip === null && cidr !== null) {
     throw new Error(`ARTEX ${label} CIDR entries must be IPv4`);
-  }
-  if (host.includes(':') && /^fe[89ab]/i.test(host)) {
-    throw new Error(`ARTEX ${label} must not target IPv6 link-local addresses`);
-  }
-  if (host === '::' || host === '0.0.0.0') {
-    throw new Error(`ARTEX ${label} must not be the unspecified/wildcard address`);
   }
   return parsed;
 }
@@ -245,9 +270,95 @@ function targetWithinScope(target, scopeEntry) {
     return true;
   }
   if (t.cidr !== null) return false; // ranged target needs ranged scope
-  if (t.host !== s.host && !t.host.endsWith(`.${s.host}`)) return false;
+  // FG-10: exact-host by default. Subdomains are in scope only when the
+  // scope/allowlist entry is an explicit '*.host' wildcard (apex itself
+  // is not covered by its own wildcard).
+  if (s.host.startsWith('*.')) {
+    const suffix = s.host.slice(2);
+    if (t.host === suffix || !t.host.endsWith(`.${suffix}`)) return false;
+  } else if (t.host !== s.host) {
+    return false;
+  }
   if (s.path && s.path !== '/' && !(t.path || '/').startsWith(s.path)) return false;
   return true;
+}
+
+/**
+ * Operator-configured ARTEX target allowlist (FG-10). Scope used to be
+ * purely caller-declared, so any artex:run holder could declare any
+ * target in scope. Now non-loopback targets/scope entries must be
+ * covered by this allowlist, configured by the operator via
+ * $ARTEX_ALLOWED_TARGETS (comma-separated) or `artex.allowedTargets`
+ * in config.yaml (array or comma-separated). options.allowedTargets is
+ * a server-side override for tests/embedding — never pass caller input.
+ * Entries use scope syntax; '*.example.com' explicitly opts into
+ * subdomain coverage. Loopback targets need no allowlist (local lab).
+ */
+export function resolveArtexAllowedTargets(options = {}) {
+  let raw = options.allowedTargets;
+  if (raw === undefined) {
+    if (process.env.ARTEX_ALLOWED_TARGETS) {
+      raw = process.env.ARTEX_ALLOWED_TARGETS.split(',');
+    } else {
+      const cfg = loadConfig();
+      raw = cfg.artex?.allowedTargets;
+      if (typeof raw === 'string') raw = raw.split(',');
+    }
+  }
+  const entries = (Array.isArray(raw) ? raw : [])
+    .map((e) => String(e || '').trim()).filter(Boolean);
+  if (entries.length > ARTEX_MAX_SCOPE_ENTRIES) {
+    throw new Error(`ARTEX allowedTargets is limited to ${ARTEX_MAX_SCOPE_ENTRIES} entries`);
+  }
+  return entries.map((entry) => ({
+    entry: assertSafeTargetValue(entry, 'allowed target'),
+    parsed: assertScopeEntryAllowed(entry, 'allowed target', { allowWildcard: true })
+  }));
+}
+
+function isLoopbackParsed(parsed) {
+  if (parsed.cidr !== null) return false;
+  const host = parsed.host.replace(/^\*\./, '');
+  if (host === 'localhost' || host === '::1') return true;
+  const ip = parseIpv4(host);
+  return ip !== null && Math.floor(ip / 16777216) === 127;
+}
+
+/** Testable exact-host/wildcard scope predicate (FG-10). */
+export function isArtexTargetWithinScope(target, scopeEntry) {
+  const parsed = assertScopeEntryAllowed(
+    assertSafeTargetValue(scopeEntry, 'scope entry'), 'scope entry', { allowWildcard: true });
+  return targetWithinScope(assertSafeTargetValue(target, 'target'), parsed);
+}
+
+/**
+ * FG-10 resolve-and-check: a hostname target/scope entry must not
+ * resolve to a metadata/link-local address. Resolution failure fails
+ * closed (options.skipDnsResolution is a server-side escape hatch for
+ * names only resolvable inside the target network; options.dnsLookup
+ * is injectable for tests).
+ */
+async function assertHostResolvesSafely(host, options) {
+  const bare = host.replace(/^\*\./, '');
+  if (bare === 'localhost' || parseIpv4(bare) !== null || bare.includes(':')) return;
+  if (options.skipDnsResolution) return;
+  const lookup = options.dnsLookup || ((h) => dns.lookup(h, { all: true }));
+  let addresses;
+  try {
+    addresses = await lookup(bare);
+  } catch (err) {
+    throw new Error(`ARTEX target host '${bare}' could not be resolved (${err.code || err.message}); refusing to launch`);
+  }
+  const list = Array.isArray(addresses) ? addresses : [addresses];
+  if (list.length === 0) {
+    throw new Error(`ARTEX target host '${bare}' resolved to no addresses; refusing to launch`);
+  }
+  for (const addr of list) {
+    const ip = typeof addr === 'string' ? addr : addr?.address;
+    if (ip && isBlockedIpLiteral(ip)) {
+      throw new Error(`ARTEX target host '${bare}' resolves to blocked metadata/link-local address ${ip}`);
+    }
+  }
 }
 
 /**
@@ -267,7 +378,9 @@ export async function createArtexCampaign(params = {}, options = {}) {
     throw new Error(`ARTEX scope is limited to ${ARTEX_MAX_SCOPE_ENTRIES} entries`);
   }
   const scope = rawScope.map((e) => assertSafeTargetValue(e, 'scope entry'));
-  const parsedScope = scope.map((e) => assertScopeEntryAllowed(e, 'scope entry'));
+  // Wildcard scope parses here but is only honoured if the operator
+  // allowlist covers it (checked below, FG-10).
+  const parsedScope = scope.map((e) => assertScopeEntryAllowed(e, 'scope entry', { allowWildcard: true }));
   if (!parsedScope.some((s) => targetWithinScope(target, s))) {
     throw new Error('ARTEX target is not contained within the declared scope');
   }
@@ -294,6 +407,28 @@ export async function createArtexCampaign(params = {}, options = {}) {
   const parsedTurns = Number(params.maxTurns);
   const maxTurns = Number.isFinite(parsedTurns) && parsedTurns > 0
     ? Math.min(Math.max(Math.floor(parsedTurns), 1), 200) : 25;
+
+  // FG-10 operator allowlist: caller-declared scope is necessary but no
+  // longer sufficient. Non-loopback target/scope entries must be
+  // covered by the operator allowlist; wildcard scope likewise.
+  const allowlist = resolveArtexAllowedTargets(options);
+  const coveredByAllowlist = (entry) =>
+    allowlist.some(({ parsed }) => targetWithinScope(entry, parsed));
+  const parsedTarget = parseScopeEntry(target);
+  if (!isLoopbackParsed(parsedTarget) && !coveredByAllowlist(target)) {
+    throw new Error(
+      'ARTEX target is not in the operator allowlist: set ARTEX_ALLOWED_TARGETS or artex.allowedTargets in config (only loopback targets run without one)');
+  }
+  for (let i = 0; i < scope.length; i++) {
+    if (!isLoopbackParsed(parsedScope[i]) && !coveredByAllowlist(scope[i])) {
+      throw new Error(
+        `ARTEX scope entry '${scope[i]}' is not in the operator allowlist: set ARTEX_ALLOWED_TARGETS or artex.allowedTargets in config (wildcard scope requires an explicit operator wildcard entry)`);
+    }
+  }
+  await assertHostResolvesSafely(parsedTarget.host, options);
+  for (const parsed of parsedScope) {
+    await assertHostResolvesSafely(parsed.host, options);
+  }
 
   const data = await artexFetch('/api/campaigns', {
     ...options, method: 'POST',

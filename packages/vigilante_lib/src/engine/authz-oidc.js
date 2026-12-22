@@ -39,8 +39,10 @@ function isHttpsOrLoopback(url) {
  * the discovered issuer must match the configured issuer, jwks_uri must
  * be https and same-origin (unless VIGILANTE_OIDC_ALLOW_CROSS_ORIGIN_JWKS=1
  * for IdPs that host keys elsewhere), fetches time out, algorithms are
- * pinned to asymmetric ones, and email matching requires
- * email_verified === true.
+ * pinned to asymmetric ones. AB-21: exp/iat/sub are required claims
+ * with a maximum token age (jose otherwise accepts a token with no exp
+ * forever), and principals match on sub ONLY — the old sub-OR-verified-
+ * email match conflated two identity namespaces into one field.
  * @param {string} token - Raw JWT string
  * @param {Object} store - Authz store
  * @returns {Promise<Object|null>} - Matched principal or null
@@ -91,25 +93,31 @@ export async function verifyOidcToken(token, store) {
       cachedIssuer = issuer;
     }
 
+    const maxTokenAge =
+      typeof process.env.VIGILANTE_OIDC_MAX_TOKEN_AGE === 'string' &&
+      process.env.VIGILANTE_OIDC_MAX_TOKEN_AGE.trim()
+        ? process.env.VIGILANTE_OIDC_MAX_TOKEN_AGE.trim()
+        : '1h';
     const { payload } = await jose.jwtVerify(token, cachedJwks, {
       issuer,
       audience: config.clientId,
       algorithms: ['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512'],
-      clockTolerance: 60
+      clockTolerance: 60,
+      requiredClaims: ['exp', 'iat', 'sub'],
+      maxTokenAge
     });
 
     const subject = payload.sub;
-    // Email is only an identity if the IdP verified it.
-    const email = payload.email_verified === true ? payload.email : null;
+    if (!subject || typeof subject !== 'string') return null;
 
-    if (!subject && !email) return null;
-
-    const principal = store.principals.find(p => {
-      if (!p.oidcSubject || p.disabled) return false;
-      return (subject && p.oidcSubject === subject) || (email && p.oidcSubject === email);
-    });
-
-    return principal || null;
+    // AB-21: sub-only match. oidcSubject uniqueness is enforced on
+    // add/update (engine/authz.js); if a legacy store still holds
+    // duplicates, fail closed instead of picking the first.
+    const matches = store.principals.filter(
+      p => p.oidcSubject && !p.disabled && p.oidcSubject === subject
+    );
+    if (matches.length !== 1) return null;
+    return matches[0];
   } catch (err) {
     return null;
   }

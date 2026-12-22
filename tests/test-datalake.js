@@ -7,7 +7,8 @@ import {
   getDataLakeBackend,
   ingestSecurityEvents,
   queryDataLake,
-  runRetrospectiveThreatHunt
+  runRetrospectiveThreatHunt,
+  validateReadOnlySql
 } from '../src/engine/datalake.js';
 
 async function runTests() {
@@ -92,7 +93,20 @@ async function runTests() {
   console.log('✔ Test 5 passed: Official DuckDB requested falls back gracefully to zero-dependency SQLite when uninstalled.');
   closeDataLake();
 
-  console.log('🎉 ALL 5 DATA LAKE TESTS PASSED SUCCESSFULLY!\n');
+  // CDE-1/CDE-3: comma-join-with-alias and quoted-function bypasses.
+  for (const bad of [
+    'SELECT * FROM security_events AS e, sqlite_master',
+    'SELECT * FROM security_events e, sqlite_master',
+    'SELECT "readfile"(\'/etc/passwd\') FROM security_events'
+  ]) {
+    let rejected = false;
+    try { validateReadOnlySql(bad); } catch { rejected = true; }
+    if (!rejected) throw new Error(`Validator must reject: ${bad}`);
+  }
+  validateReadOnlySql('SELECT * FROM security_events AS e');
+  console.log('✔ Test 6 passed: datalake validator rejects comma-join alias and quoted-function bypasses.');
+
+  console.log('🎉 ALL 6 DATA LAKE TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

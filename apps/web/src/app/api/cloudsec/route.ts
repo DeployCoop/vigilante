@@ -22,11 +22,17 @@ export async function GET(req: Request) {
 
     const idFindings = auditWorkloadIdentity(mockWorkloads);
     const storageFindings = auditCloudStorageExposure(mockBuckets);
-    const risk = calculateCloudRiskScore([...idFindings, ...storageFindings]);
+    const scored = calculateCloudRiskScore([...idFindings, ...storageFindings]);
+    // CDE-12: empty inventory is "not audited", not CLEAN. The engine
+    // scores zero findings as tier CLEAN; with no inventory wired that
+    // headline must read UNKNOWN until real workloads/buckets exist.
+    const inventoryEmpty = mockWorkloads.length === 0 && mockBuckets.length === 0;
+    const risk = inventoryEmpty ? { ...scored, tier: 'UNKNOWN' } : scored;
 
     return NextResponse.json({
       success: true,
       synthetic: false,
+      dataSource: inventoryEmpty ? 'none' : 'inventory',
       risk,
       idFindings,
       storageFindings,

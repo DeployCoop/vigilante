@@ -85,8 +85,13 @@ async function runTests() {
   // Test 5: Run audit and check saved records
   const audit = await runKubeAudit('cluster', 'kube-bench');
   assert(audit.id && audit.filePath);
+  // CDE-4: status/error on record; synthetic baseline is UNKNOWN.
+  assert(['COMPLETED', 'ERROR', 'UNKNOWN'].includes(audit.status));
+  assert('error' in audit);
+  if (audit.synthetic) assert.strictEqual(audit.status, 'UNKNOWN');
   const saved = await listSavedKubeAudits();
   assert(saved.length >= 1);
+  assert('synthetic' in saved[0] && 'status' in saved[0] && 'runner' in saved[0]);
   console.log('✔ Test 5 passed: runKubeAudit ran audit, generated evidence, and listed saved records.');
 
   // Test 6: R51 — the evidence file lands via the positional

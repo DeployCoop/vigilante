@@ -2,10 +2,10 @@ import { execa } from 'execa';
 import fsSync from 'node:fs';
 import { execStream, commandExists } from '../utils/exec.js';
 import { logger } from '../utils/logger.js';
-import { waitForApiServerReady, getClusterContextArgs, getKubeExecutionEnv, pickClusterContext, KUBECTL_TIMEOUT_MS } from './k8s.js';
+import { waitForApiServerReady, getClusterContextArgs, getKubeExecutionEnv, pickClusterContext, resolveClusterContext, KUBECTL_TIMEOUT_MS } from './k8s.js';
 import { assertCliTarget } from './config.js';
 
-export { getClusterContextArgs, getKubeExecutionEnv, KUBECTL_TIMEOUT_MS };
+export { getClusterContextArgs, getKubeExecutionEnv, resolveClusterContext, KUBECTL_TIMEOUT_MS };
 
 // R54: every execa call in this module carries a timeout so a wedged
 // subprocess can never hang the CLI. KUBECTL_TIMEOUT_MS (30s) is the
@@ -62,8 +62,13 @@ export async function detectK3sAvailability() {
 
   let kubectlK3sConnected = false;
   try {
+    // AB-16: probe the HOST k3s file explicitly — with a merged
+    // kubeconfig the ambient current-context may be another cluster.
+    const probeEnv = hasK3sKubeconfig
+      ? { ...getKubeExecutionEnv(), KUBECONFIG: '/etc/rancher/k3s/k3s.yaml' }
+      : getKubeExecutionEnv();
     const { stdout } = await execa('kubectl', ['get', 'nodes', '-o', 'json', '--request-timeout=2s'], {
-      env: getKubeExecutionEnv(),
+      env: probeEnv,
       timeout: KUBECTL_TIMEOUT_MS
     });
     const parsed = JSON.parse(stdout || '{"items":[]}');
@@ -110,10 +115,9 @@ export async function listK3sClusters() {
  * @param {string} [provider=null] - 'k3s' | 'k3d' | null
  * @returns {Promise<string|null>}
  */
-export async function resolveKubeContext(clusterName = 'axonwall-k3s', provider = null) {
+export async function resolveKubeContext(clusterName = 'axonwall-k3s', provider = null, kubeEnv = getKubeExecutionEnv()) {
   let contexts;
   try {
-    const kubeEnv = getKubeExecutionEnv();
     const { stdout } = await execa('kubectl', ['config', 'get-contexts', '-o', 'name'], { env: kubeEnv, timeout: KUBECTL_TIMEOUT_MS });
     contexts = stdout.split('\n').map(c => c.trim()).filter(Boolean);
   } catch (err) {
@@ -133,7 +137,7 @@ export async function resolveKubeContext(clusterName = 'axonwall-k3s', provider 
   // getClusterInfo could probe/report a cluster that was never named.
   // Provider is a hard constraint; the only 'default' accepted is the
   // host k3s single-cluster kubeconfig (see pickClusterContext).
-  const picked = pickClusterContext(contexts, clusterName, provider);
+  const picked = pickClusterContext(contexts, clusterName, provider, kubeEnv);
   if (!picked) {
     throw new Error(
       `No kubectl context found for cluster '${clusterName}'` +
@@ -190,21 +194,15 @@ export async function createK3sCluster(clusterName = 'axonwall-k3s', options = {
     }
   }
 
-  // Ensure KUBECONFIG if /etc/rancher/k3s/k3s.yaml exists and not already set
-  if (detection.hasK3sKubeconfig && !process.env.KUBECONFIG) {
-    try {
-      await execa('kubectl', ['get', 'nodes', '--request-timeout=2s'], { timeout: KUBECTL_TIMEOUT_MS });
-    } catch {
-      process.env.KUBECONFIG = '/etc/rancher/k3s/k3s.yaml';
-      if (onLog) onLog(`[k3s] Set KUBECONFIG=/etc/rancher/k3s/k3s.yaml for cluster session.`);
-    }
-  }
+  // AB-16: one kubeEnv for resolution AND execution; never mutate
+  // process.env.KUBECONFIG (it leaked into unrelated operations).
+  const kubeEnv = getKubeExecutionEnv();
 
   // Switch context if needed
-  const targetContext = await resolveKubeContext(clusterName, 'k3s');
+  const targetContext = await resolveKubeContext(clusterName, 'k3s', kubeEnv);
   if (targetContext) {
     try {
-      await execa('kubectl', ['config', 'use-context', targetContext], { timeout: KUBECTL_TIMEOUT_MS });
+      await execa('kubectl', ['config', 'use-context', targetContext], { env: kubeEnv, timeout: KUBECTL_TIMEOUT_MS });
       if (onLog) onLog(`[k3s] Using kubectl context '${targetContext}'.`);
     } catch {
       // Context switch fallback
@@ -219,7 +217,7 @@ export async function createK3sCluster(clusterName = 'axonwall-k3s', options = {
   if (onLog) onLog(`[k3s] Waiting for Kubernetes nodes to reach Ready state...`);
   try {
     const ctxArgs = targetContext ? ['--context', targetContext] : [];
-    await execa('kubectl', ['wait', '--for=condition=Ready', 'nodes', '--all', '--timeout=120s', ...ctxArgs], { timeout: KUBECTL_WAIT_TIMEOUT_MS });
+    await execa('kubectl', ['wait', '--for=condition=Ready', 'nodes', '--all', '--timeout=120s', ...ctxArgs], { env: kubeEnv, timeout: KUBECTL_WAIT_TIMEOUT_MS });
     nodesReady = true;
   } catch (err) {
     if (onLog) onLog(`[k3s] Note: Nodes status check returned: ${err.message}`);
@@ -404,9 +402,10 @@ export async function createK3dCluster(clusterName = 'vigilante-dev', options = 
       await execa('k3d', ['cluster', 'start', clusterName], { timeout: KUBECTL_TIMEOUT_MS });
     }
 
-    // Ensure kubectl context is pointing to this cluster
+    // Ensure kubectl context is pointing to this cluster (same
+    // kubeEnv resolution/execution would use — AB-16).
     try {
-      await execa('kubectl', ['config', 'use-context', `k3d-${clusterName}`], { timeout: KUBECTL_TIMEOUT_MS });
+      await execa('kubectl', ['config', 'use-context', `k3d-${clusterName}`], { env: getKubeExecutionEnv(), timeout: KUBECTL_TIMEOUT_MS });
     } catch {
       // Ignore if context name differs
     }
@@ -436,7 +435,7 @@ export async function createK3dCluster(clusterName = 'vigilante-dev', options = 
 
   // Set kubectl context
   try {
-    await execa('kubectl', ['config', 'use-context', `k3d-${clusterName}`], { timeout: KUBECTL_TIMEOUT_MS });
+    await execa('kubectl', ['config', 'use-context', `k3d-${clusterName}`], { env: getKubeExecutionEnv(), timeout: KUBECTL_TIMEOUT_MS });
   } catch {
     // context switch fallback
   }
@@ -449,7 +448,7 @@ export async function createK3dCluster(clusterName = 'vigilante-dev', options = 
   let nodesReady = false;
   if (onLog) onLog('Waiting for Kubernetes nodes to reach Ready state...');
   try {
-    await execa('kubectl', ['--context', `k3d-${clusterName}`, 'wait', '--for=condition=Ready', 'nodes', '--all', '--timeout=120s'], { timeout: KUBECTL_WAIT_TIMEOUT_MS });
+    await execa('kubectl', ['--context', `k3d-${clusterName}`, 'wait', '--for=condition=Ready', 'nodes', '--all', '--timeout=120s'], { env: getKubeExecutionEnv(), timeout: KUBECTL_WAIT_TIMEOUT_MS });
     nodesReady = true;
   } catch (err) {
     if (onLog) onLog(`Note: Nodes status check returned: ${err.message}`);
@@ -525,7 +524,7 @@ export async function getClusterInfo(clusterName = 'vigilante-dev', provider = n
   // friends — throw instead; see pods.js.)
   let targetContext;
   try {
-    targetContext = await resolveKubeContext(clusterName, provider);
+    targetContext = await resolveKubeContext(clusterName, provider, getKubeExecutionEnv());
   } catch (err) {
     return {
       exists: false,
@@ -576,7 +575,7 @@ export async function getClusterInfo(clusterName = 'vigilante-dev', provider = n
         ...ctxArgs,
         '--request-timeout=3s',
         '-o', 'json'
-      ], { timeout: KUBECTL_TIMEOUT_MS });
+      ], { env: getKubeExecutionEnv(), timeout: KUBECTL_TIMEOUT_MS });
       const parsed = JSON.parse(stdout);
       nodes = parsed.items?.map(node => ({
         name: node.metadata.name,
@@ -632,7 +631,7 @@ export async function getClusterInfo(clusterName = 'vigilante-dev', provider = n
         ...ctxArgs,
         '--request-timeout=3s',
         '-o', 'json'
-      ], { timeout: KUBECTL_TIMEOUT_MS });
+      ], { env: getKubeExecutionEnv(), timeout: KUBECTL_TIMEOUT_MS });
       const parsed = JSON.parse(stdout);
       nodes = parsed.items?.map(node => ({
         name: node.metadata.name,

@@ -28,7 +28,7 @@ tournament:
 
 portal:
   replicaCount: 1
-  image: "nginx:alpine"
+  image: "nginx:1.31.11-alpine" # R44 (#74) pinned -- matches NGINX_IMAGE in engine/kctf.js
   ingress:
     enabled: true
     host: "ctf.{{DOMAIN}}"

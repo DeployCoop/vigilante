@@ -43,9 +43,14 @@ async function runTests() {
   const scan = await runNucleiScan('http://localhost:8080', 'cves');
   assert(scan.id && scan.filePath);
   assert(scan.stats && typeof scan.stats.total === 'number');
+  // CDE-4: exec failure / synthetic fallback never reads COMPLETED.
+  assert(['COMPLETED', 'ERROR', 'UNKNOWN'].includes(scan.status));
+  assert('error' in scan);
+  if (scan.synthetic) assert.strictEqual(scan.status, 'UNKNOWN');
 
   const saved = await listSavedNucleiScans();
   assert(saved.length >= 1);
+  assert('synthetic' in saved[0] && 'status' in saved[0] && 'runner' in saved[0]);
   console.log('✔ Test 4 passed: runNucleiScan generated scan record, stats summary, and saved evidence.');
 
   console.log('🎉 ALL 4 NUCLEI TESTS PASSED SUCCESSFULLY!\n');

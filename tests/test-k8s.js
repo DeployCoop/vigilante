@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { safeKubectlApply, ensureNamespace, waitForApiServerReady, KUBECTL_TIMEOUT_MS } from '../src/engine/k8s.js';
+import { safeKubectlApply, ensureNamespace, waitForApiServerReady, KUBECTL_TIMEOUT_MS, pickClusterContext, validateCtxArgs } from '../src/engine/k8s.js';
 import { copyToClipboard } from '../src/utils/clipboard.js';
 import { applyK8sTlsSecret } from '../src/engine/certs.js';
 
@@ -21,8 +21,28 @@ async function runTests() {
   console.log('✔ Test 1 passed: Kubernetes safety primitives exported and callable.');
 
   // Test 2: ensureNamespace returns cleanly for default namespace
-  await ensureNamespace('default');
-  await ensureNamespace(null);
+  // (AB-17: unnamed now requires explicit allowAmbient)
+  await ensureNamespace('default', { allowAmbient: true });
+  await ensureNamespace(null, { allowAmbient: true });
+  let unnamedThrew = false;
+  try { await ensureNamespace('tenant-alpha'); } catch { unnamedThrew = true; }
+  if (!unnamedThrew) throw new Error('ensureNamespace unnamed must refuse ambient context');
+  try { await safeKubectlApply('apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n'); unnamedThrew = false; } catch { unnamedThrew = true; }
+  if (!unnamedThrew) throw new Error('safeKubectlApply unnamed must refuse ambient context');
+  // AB-15 resolver: bare k3s/default only for the host cluster;
+  // provider required when both exist.
+  if (pickClusterContext(['k3s'], 'other-cluster', 'k3s', {}) !== null) throw new Error('bare k3s must not satisfy a differently-named cluster');
+  if (pickClusterContext(['k3s'], 'axonwall-k3s', 'k3s', {}) !== 'k3s') throw new Error('bare k3s must satisfy axonwall-k3s');
+  let ambiguousThrew = false;
+  try { pickClusterContext(['k3d-dev', 'k3s-dev'], 'dev', null, {}); } catch { ambiguousThrew = true; }
+  if (!ambiguousThrew) throw new Error('both-provider contexts must require provider');
+  // AB-17 ctxArgs validation
+  if (validateCtxArgs(['--context', 'k3d-dev'])[1] !== 'k3d-dev') throw new Error('valid ctxArgs rejected');
+  for (const bad of [['--context', '-evil'], ['--server', 'https://x'], ['--context'], 'k3d-dev']) {
+    let threw = false;
+    try { validateCtxArgs(bad); } catch { threw = true; }
+    if (!threw) throw new Error(`invalid ctxArgs accepted: ${JSON.stringify(bad)}`);
+  }
   console.log('✔ Test 2 passed: ensureNamespace handled default and falsy namespaces cleanly without API calls.');
 
   // Test 3: Multiline error payload copy to clipboard via stdin
@@ -46,6 +66,7 @@ async function runTests() {
     let timeoutErr = null;
     try {
       await safeKubectlApply('apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: timeout-test\n', {
+        allowAmbient: true,
         maxRetries: 1,
         retryDelayMs: 0,
         timeoutMs: 200
@@ -85,6 +106,7 @@ async function runTests() {
   process.env.PATH = `${fakeBinDir2}:${origPath2}`;
   try {
     const out = await safeKubectlApply('apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: validate-test\n', {
+      allowAmbient: true,
       maxRetries: 1,
       retryDelayMs: 0
     });

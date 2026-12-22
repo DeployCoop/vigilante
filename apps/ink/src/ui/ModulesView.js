@@ -24,6 +24,9 @@ export const ModulesView = memo(function ModulesView({
   const [isEditingPath, setIsEditingPath] = useState(false);
   const [chartPathInput, setChartPathInput] = useState('');
   const [isProcessingModule, setIsProcessingModule] = useState(false);
+  // CDE-20: pending destructive action ({kind:'uninstall'|'reset', mod})
+  // awaiting [y] confirmation, like App's CONFIRM_DOWN state.
+  const [pendingDestructive, setPendingDestructive] = useState(null);
 
   const [modules, setModules] = useState([]);
   const [cursor, setCursor] = useState(0);
@@ -361,6 +364,22 @@ export const ModulesView = memo(function ModulesView({
 
     const keyChar = (input || '').toLowerCase();
 
+    // Confirmation gate: only [y] executes, anything else cancels.
+    if (pendingDestructive) {
+      const pending = pendingDestructive;
+      setPendingDestructive(null);
+      if (keyChar === 'y') {
+        if (pending.kind === 'uninstall') {
+          handleSingleUninstall(pending.mod);
+        } else {
+          handleSingleReset(pending.mod);
+        }
+      } else {
+        setFeedback({ type: 'info', text: `${pending.kind === 'uninstall' ? 'Uninstall' : 'Reset'} of '${pending.mod.name}' cancelled.` });
+      }
+      return;
+    }
+
     // [p] or [P] -> Trigger Local Vigil Chart Path Prompt if focused on vigil-local (or if vigil-local exists)
     if (keyChar === 'p') {
       const currentMod = modules[cursor];
@@ -407,20 +426,20 @@ export const ModulesView = memo(function ModulesView({
       return;
     }
 
-    // [x] -> Uninstall focused module
+    // [x] -> Uninstall focused module (arms confirmation, CDE-20)
     if (keyChar === 'x') {
       const currentMod = modules[cursor];
       if (currentMod) {
-        handleSingleUninstall(currentMod);
+        setPendingDestructive({ kind: 'uninstall', mod: currentMod });
       }
       return;
     }
 
-    // [r] -> Reset and reinstall focused module
+    // [r] -> Reset and reinstall focused module (arms confirmation)
     if (keyChar === 'r') {
       const currentMod = modules[cursor];
       if (currentMod) {
-        handleSingleReset(currentMod);
+        setPendingDestructive({ kind: 'reset', mod: currentMod });
       }
       return;
     }
@@ -577,6 +596,19 @@ export const ModulesView = memo(function ModulesView({
               isCurrentVigilLocal ? 'Press [p] to edit chart path' : 'Press [n] to switch namespace'
             )
           ),
+
+    // CDE-20 confirmation banner
+    pendingDestructive
+      ? React.createElement(
+          Box,
+          { marginY: 1, paddingX: 1, borderStyle: 'single', borderColor: theme.error || 'red' },
+          React.createElement(
+            Text,
+            { color: theme.error || 'red', bold: true },
+            `⚠ ${pendingDestructive.kind === 'uninstall' ? 'Uninstall' : 'Reset/reinstall'} module '${pendingDestructive.mod.name}' in namespace '${currentTargetNamespace}'? Press [y] to confirm, any other key to cancel.`
+          )
+        )
+      : null,
 
     // Feedback message
     feedback

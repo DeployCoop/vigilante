@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { BUILTIN_FALCO_RULES, validateFalcoRule, parseFalcoRulesYaml } from 'vigilante_lib/engine/falco.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage, publicErrorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,7 +34,12 @@ export async function POST(req: NextRequest) {
   if (denied) return denied;
 
   try {
-    const body = await req.json();
+    // Cap note (CDE-17): telemetry:write kept — POST only validates
+    // rules (no write), but validation of caller YAML is compute a
+    // viewer need not trigger; keeping write is the fail-closed side.
+    const parsed = await readJsonBodyWithLimit(req, 512 * 1024);
+    if (parsed.response) return parsed.response;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
 
     if (typeof body.raw === 'string') {
       const parsedRules = parseFalcoRulesYaml(body.raw);
@@ -67,6 +73,8 @@ export async function POST(req: NextRequest) {
       errors: validation.errors
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 400 });
+    // CDE-18: raw engine errors can carry paths/internals; validation
+    // detail belongs in the valid/errors fields above, not exceptions.
+    return NextResponse.json({ success: false, error: publicErrorMessage(err, 'Invalid Falco rule input') }, { status: 400 });
   }
 }

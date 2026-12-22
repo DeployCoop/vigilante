@@ -101,6 +101,12 @@ async function runTests() {
       console.log('✔ Test 2 passed: Helm chart YAML and helm template rendering.');
     } catch (err) {
       if (err.code === 'ENOENT') {
+        // FG-7: a skip must never read as a pass in CI. GitHub-hosted
+        // runners preinstall helm, so a missing binary there (or when
+        // VIGILANTE_REQUIRE_HELM=1 is set explicitly) is a failure.
+        if (process.env.CI || process.env.VIGILANTE_REQUIRE_HELM === '1') {
+          throw new Error('helm binary required in CI (FG-7) but not found; ARTEX chart render unverified');
+        }
         console.log('⚠ Test 2 SKIPPED (not passed): helm binary not present, template rendering unverified.');
       } else {
         throw err;

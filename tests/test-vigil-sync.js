@@ -12,6 +12,8 @@ import {
   buildVigilCaBundleConfigMapYaml,
   buildVigilLdapHelmValuesOverride,
   buildVigilSyncCronJobManifests,
+  assertNotMassDeactivation,
+  assertNotGroupStrip,
   deriveDomainFromBaseDn,
   deriveUserEmail,
   encodeDexSubject,
@@ -534,13 +536,16 @@ async function runTests() {
     assert.equal(dryRes.deactivated, 1);
     assert.equal(scimMock.state.mutations, mutBeforePass2);
 
-    // Pass 4: Apply real sync (create dave, update alice, deactivate bob)
+    // Pass 4: Apply real sync (create dave, update alice, deactivate bob).
+    // Deactivating 1 of 2 is exactly 50%, which FG-11 refuses unless
+    // the removal is deliberate -- this fixture pass is one.
     const applyRes = await reconcileLdapUsersToVigilScim({
       scimBaseUrl: scimMock.baseUrl,
       scimToken: 'scim-secret-token',
       baseDN: 'dc=axonwall,dc=local',
       ldapUsers: nextUsers,
-      ldapGroups: nextGroups
+      ldapGroups: nextGroups,
+      forceMassDeactivation: true
     });
     assert.equal(applyRes.created, 1);
     assert.equal(applyRes.updated, 1);
@@ -560,12 +565,14 @@ async function runTests() {
     // Pass 6: Last-manager 409 guard emits warning without failing sync
     const aliceRecord = Array.from(scimMock.state.users.values()).find(u => u.externalId === encodeDexSubject('alice'));
     scimMock.state.lastManagerIds.add(aliceRecord.id);
+    // Same FG-11 note as Pass 4: removing 2 of 3 here is deliberate.
     const guardRes = await reconcileLdapUsersToVigilScim({
       scimBaseUrl: scimMock.baseUrl,
       scimToken: 'scim-secret-token',
       baseDN: 'dc=axonwall,dc=local',
       ldapUsers: [nextUsers[1]],
-      ldapGroups: { vigil: ['dave'], 'axonwall-readonly': ['dave'] }
+      ldapGroups: { vigil: ['dave'], 'axonwall-readonly': ['dave'] },
+      forceMassDeactivation: true
     });
     assert.ok(guardRes.warnings.some(w => w.includes('409')));
   } finally {
@@ -599,11 +606,17 @@ async function runTests() {
     });
 
     const dexDocs = yamlLoadAll(dexYaml);
-    assert.equal(dexDocs.length, 5);
+    assert.equal(dexDocs.length, 6);
     const dexConfigDoc = dexDocs.find(d => d.kind === 'ConfigMap');
     assert.ok(!dexConfigDoc.data['config.yaml'].includes('super-secret-ldap-bind-pw'));
     assert.ok(!dexConfigDoc.data['config.yaml'].includes('super-secret-oidc-client-pw'));
 
+    // AB-18: Dex NetPol ingress only from ingress-controller pods;
+    // LDAP egress narrowed to the resolved /32 when host is an IP.
+    const dexNetPol = dexDocs.find(d => d.kind === 'NetworkPolicy');
+    const dexIngressFrom = dexNetPol.spec.ingress[0].from[0];
+    assert.equal(dexIngressFrom.namespaceSelector.matchLabels['kubernetes.io/metadata.name'], 'kube-system');
+    assert.equal(dexIngressFrom.podSelector.matchLabels['app.kubernetes.io/name'], 'traefik');
     const parsedDexConfig = yamlLoad(dexConfigDoc.data['config.yaml']);
     assert.equal(parsedDexConfig.issuer, 'https://vigil.soc.local/dex');
     assert.equal(parsedDexConfig.staticClients[0].secretEnv, 'DEX_VIGIL_CLIENT_SECRET');
@@ -623,7 +636,7 @@ async function runTests() {
       scimToken: 'scim-tok-hidden'
     });
     const cronDocs = yamlLoadAll(cronYaml);
-    assert.equal(cronDocs.length, 3);
+    assert.equal(cronDocs.length, 4);
     const cronConfigMap = cronDocs.find(d => d.kind === 'ConfigMap');
     const cronJob = cronDocs.find(d => d.kind === 'CronJob');
     assert.equal(cronJob.spec.schedule, '*/2 * * * *');
@@ -641,7 +654,17 @@ async function runTests() {
     }
   }
 
-  console.log('ALL Vigil <-> OpenLDAP Integration Tests PASSED!');
+    // FG-11 guards: no >=4 floor, exactly-50% refused, group strip,
+  // desired-set shrink ratchet.
+  assert.throws(() => assertNotMassDeactivation({ desiredCount: 1, existingActiveManaged: 3, toDeactivateCount: 2 }), />=50%/);
+  assert.throws(() => assertNotMassDeactivation({ desiredCount: 2, existingActiveManaged: 4, toDeactivateCount: 2 }), />=50%/);
+  assert.doesNotThrow(() => assertNotMassDeactivation({ desiredCount: 3, existingActiveManaged: 4, toDeactivateCount: 1 }));
+  assert.throws(() => assertNotMassDeactivation({ desiredCount: 40, existingActiveManaged: 41, toDeactivateCount: 1, previousDesiredCount: 100 }), /shrank/);
+  assert.throws(() => assertNotGroupStrip({ groupCn: 'vigil-admins', currentCount: 100, desiredCount: 1 }), />=50% strip/);
+  assert.doesNotThrow(() => assertNotGroupStrip({ groupCn: 'vigil-admins', currentCount: 100, desiredCount: 99 }));
+  console.log('✔ FG-11 guard tests passed.');
+
+console.log('ALL Vigil <-> OpenLDAP Integration Tests PASSED!');
 }
 
 runTests().catch(err => {

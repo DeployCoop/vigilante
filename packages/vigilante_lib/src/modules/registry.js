@@ -120,17 +120,23 @@ export class ModuleRegistry {
    * @param {string} [domain='vigilante.local']
    * @returns {Promise<Array<{ id: string, name: string, installed: boolean, status: string, details?: any }>>}
    */
-  async getModuleStatuses(clusterName = 'vigilante-dev', domain = 'vigilante.local') {
+  async getModuleStatuses(clusterName = 'vigilante-dev', domain = 'vigilante.local', providerOrOptions = null) {
+    // AB-15/CDE-9: provider threads to every status call; a failed
+    // status is Unknown (installed:null), never installed:false.
+    const provider = typeof providerOrOptions === 'string'
+      ? providerOrOptions
+      : providerOrOptions?.provider || null;
+    const namespace = typeof providerOrOptions === 'object' ? providerOrOptions?.namespace : undefined;
     const statuses = [];
     for (const mod of this.getAll()) {
       try {
-        statuses.push(await mod.status({ clusterName, domain }));
+        statuses.push(await mod.status({ clusterName, domain, provider, namespace, options: { provider } }));
       } catch (err) {
         statuses.push({
           id: mod.id,
           name: mod.name,
-          installed: false,
-          status: 'error',
+          installed: null,
+          status: 'Unknown',
           details: err.message
         });
       }
@@ -144,8 +150,10 @@ export class ModuleRegistry {
     clusterName = 'vigilante-dev',
     deleteNamespace = false,
     provider = null,
+    options = {},
     onLog = null
   }) {
+    provider = provider || options?.provider || null;
     const mod = this.get(moduleId);
     if (!mod) {
       throw new Error(`Module '${moduleId}' is not registered.`);
@@ -160,6 +168,7 @@ export class ModuleRegistry {
       namespace,
       deleteNamespace,
       provider,
+      options: { ...options, provider },
       onLog
     });
     if (result && result.success === false) {
@@ -188,9 +197,13 @@ export class ModuleRegistry {
     clusterName = 'vigilante-dev',
     certPath = null,
     keyPath = null,
+    provider = null,
     options = {},
     onLog = null
   }) {
+    // AB-15: provider threads through BOTH reset phases.
+    provider = provider || options?.provider || null;
+    options = { ...options, provider };
     const mod = this.get(moduleId);
     if (!mod) {
       throw new Error(`Module '${moduleId}' is not registered.`);
@@ -207,6 +220,8 @@ export class ModuleRegistry {
       clusterName,
       namespace,
       deleteNamespace: false,
+      provider,
+      options,
       onLog
     });
     if (uninstallResult && uninstallResult.success === false) {
@@ -218,15 +233,19 @@ export class ModuleRegistry {
     }
 
     // Phase 2: Fresh install
-    await mod.install({
+    const installResult = await mod.install({
       domain,
       certPath,
       keyPath,
       clusterName,
       namespace,
+      provider,
       onLog,
       options
     });
+    if (installResult && installResult.success === false) {
+      throw new Error(`Reset incomplete: reinstall of '${moduleId}' reported failure`);
+    }
 
     return {
       success: true,

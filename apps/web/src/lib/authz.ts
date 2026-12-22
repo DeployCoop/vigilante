@@ -10,6 +10,8 @@ import {
   findPrincipalByLdapUid,
   syncLdapPrincipal,
   ensureBootstrapOwnerPrincipal,
+  BOOTSTRAP_OWNER_ID,
+  MIN_BOOTSTRAP_TOKEN_LENGTH,
   SESSION_TTL_MS
 } from 'vigilante_lib/engine/authz.js';
 import {
@@ -86,6 +88,7 @@ export const REASON_MESSAGES = {
   deny_scope: 'Permission grant does not cover this resource',
   deny_context: 'Grant is not valid for this request context (time window, source, or sign-in method)',
   deny_revoked: 'Permission has been revoked for this principal',
+  deny_bootstrap_only: 'Authorization is not initialized yet; only bootstrap status is available from the local board',
   deny_invalid_store: 'Authorization store is invalid'
 };
 
@@ -167,6 +170,8 @@ export interface AuthzContext {
   localBoard: boolean;
   authMethod: 'session' | 'token' | 'oidc' | 'bootstrap' | null;
   expiredSession: boolean;
+  // NEW-1: renewal-chain metadata for session-cookie authentication.
+  session?: { createdAt: string; expiresAt: string; authAt: string; renewals: number } | null;
 }
 
 export const BOOTSTRAP_OWNER_PRINCIPAL = {
@@ -182,6 +187,9 @@ export const BOOTSTRAP_OWNER_PRINCIPAL = {
 
 let warnedBootstrapToken = false;
 let warnedLocalBoard = false;
+let warnedTrustProxy = false;
+let warnedTrustLoopbackHost = false;
+let warnedShortApiToken = false;
 
 /**
  * Extract token from request headers (Authorization: Bearer <t> or x-vigilante-token: <t>)
@@ -234,6 +242,19 @@ function isLoopbackAddress(addr: string): boolean {
  * closed, unless the operator explicitly sets
  * VIGILANTE_TRUST_LOOPBACK_HOST=1, which is only safe when the server is
  * bound to loopback or a trusted proxy strips/sets Host itself.
+ *
+ * AB-19 — SECURITY-CRITICAL trust flags:
+ * - VIGILANTE_TRUST_PROXY=1 asserts the immediate proxy OVERWRITES (does
+ *   not append to) x-forwarded-for/x-real-ip and that clients cannot
+ *   reach this server except through that proxy. If either is false, any
+ *   remote client can claim loopback (bootstrap status, loopback-scoped
+ *   grants) by sending a header.
+ * - VIGILANTE_TRUST_LOOPBACK_HOST=1 asserts the server is bound to
+ *   loopback only, or a trusted proxy sets Host itself. Otherwise the
+ *   Host header — fully client-controlled — decides loopback trust
+ *   (the original V33 hole).
+ * Prefer exposing the real peer address from the server layer and
+ * leaving both flags off.
  */
 export function isLocalBoardRequest(req: Request): boolean {
   const anyReq = req as unknown as {
@@ -249,6 +270,13 @@ export function isLocalBoardRequest(req: Request): boolean {
   if (peer) return isLoopbackAddress(peer);
 
   if (process.env.VIGILANTE_TRUST_PROXY === '1') {
+    if (!warnedTrustProxy) {
+      warnedTrustProxy = true;
+      console.warn(
+        '[authz] SECURITY: VIGILANTE_TRUST_PROXY=1 — loopback classification trusts forwarding headers. ' +
+          'This is safe only if the proxy overwrites x-forwarded-for and clients cannot reach this server directly.'
+      );
+    }
     const xff = req.headers.get('x-forwarded-for');
     if (xff) return isLoopbackAddress(xff.split(',')[0]);
     const realIp = req.headers.get('x-real-ip');
@@ -261,6 +289,13 @@ export function isLocalBoardRequest(req: Request): boolean {
     return false;
   }
   if (process.env.VIGILANTE_TRUST_LOOPBACK_HOST !== '1') return false;
+  if (!warnedTrustLoopbackHost) {
+    warnedTrustLoopbackHost = true;
+    console.warn(
+      '[authz] SECURITY: VIGILANTE_TRUST_LOOPBACK_HOST=1 — loopback classification trusts the Host header. ' +
+        'This is safe only when the server is bound to loopback or a trusted proxy sets Host itself.'
+    );
+  }
   let hostname = '';
   try {
     hostname = new URL(req.url).hostname;
@@ -274,13 +309,83 @@ export function isLocalBoardRequest(req: Request): boolean {
 
 export function timingSafeEqual(a: string, b: string): boolean {
   try {
-    const bufA = Buffer.from(a);
-    const bufB = Buffer.from(b);
-    if (bufA.length !== bufB.length) return false;
+    // AB-22: hash both sides to fixed length first (no length oracle).
+    const bufA = crypto.createHash('sha256').update(a).digest();
+    const bufB = crypto.createHash('sha256').update(b).digest();
     return crypto.timingSafeEqual(bufA, bufB);
   } catch {
     return false;
   }
+}
+
+/**
+ * Client identity for rate limiting (CDE-14). Peer address when the
+ * runtime exposes one; forwarding headers ONLY under the same
+ * VIGILANTE_TRUST_PROXY opt-in as loopback classification; otherwise a
+ * single shared 'direct' bucket. Keying on raw x-forwarded-for (the old
+ * login limiter) let a directly-exposed server be bypassed by rotating
+ * the header. The shared bucket can throttle legitimate users behind
+ * one another — set VIGILANTE_TRUST_PROXY=1 behind a real proxy.
+ */
+export function getClientAddress(req: Request): string {
+  const anyReq = req as unknown as {
+    ip?: unknown;
+    socket?: { remoteAddress?: unknown };
+    connection?: { remoteAddress?: unknown };
+  };
+  const peer =
+    (typeof anyReq.ip === 'string' && anyReq.ip) ||
+    (typeof anyReq.socket?.remoteAddress === 'string' && anyReq.socket.remoteAddress) ||
+    (typeof anyReq.connection?.remoteAddress === 'string' && anyReq.connection.remoteAddress) ||
+    null;
+  if (peer) return peer;
+  if (process.env.VIGILANTE_TRUST_PROXY === '1') {
+    const xff = req.headers.get('x-forwarded-for');
+    if (xff) return xff.split(',')[0].trim();
+    const realIp = req.headers.get('x-real-ip');
+    if (realIp) return realIp.trim();
+  }
+  return 'direct';
+}
+
+/**
+ * Bounded in-memory failed-attempt limiter (CDE-14). The old login map
+ * grew without bound on unique (spoofed) keys. This one prunes expired
+ * entries and caps total size, evicting oldest first.
+ */
+export function createAttemptLimiter(maxAttempts: number, windowMs: number, maxEntries = 10000) {
+  const attempts = new Map<string, { count: number; resetAt: number }>();
+  function prune(now: number): void {
+    for (const [key, entry] of attempts) {
+      if (now >= entry.resetAt) attempts.delete(key);
+    }
+    while (attempts.size >= maxEntries) {
+      const oldest = attempts.keys().next().value;
+      if (oldest === undefined) break;
+      attempts.delete(oldest);
+    }
+  }
+  return {
+    remaining(req: Request): number {
+      const entry = attempts.get(getClientAddress(req));
+      if (!entry || Date.now() >= entry.resetAt) return maxAttempts;
+      return Math.max(0, maxAttempts - entry.count);
+    },
+    recordFailure(req: Request): void {
+      const now = Date.now();
+      const id = getClientAddress(req);
+      const entry = attempts.get(id);
+      if (!entry || now >= entry.resetAt) {
+        prune(now);
+        attempts.set(id, { count: 1, resetAt: now + windowMs });
+      } else {
+        entry.count += 1;
+      }
+    },
+    clear(req: Request): void {
+      attempts.delete(getClientAddress(req));
+    }
+  };
 }
 
 /**
@@ -312,7 +417,7 @@ export async function resolveAuthzContext(req: Request): Promise<AuthzContext> {
     if (res.expired) {
       expiredSession = true;
     } else if (res.principal) {
-      return { ...base, principal: res.principal, authMethod: 'session' };
+      return { ...base, principal: res.principal, authMethod: 'session', session: res.session || null };
     }
   }
   const withExpired = { ...base, expiredSession };
@@ -326,26 +431,53 @@ export async function resolveAuthzContext(req: Request): Promise<AuthzContext> {
     return { ...withExpired, principal: byToken, authMethod: 'token' };
   }
 
-  // 3. Static bootstrap token (VIGILANTE_API_TOKEN)
+  // 3. Static bootstrap token (VIGILANTE_API_TOKEN) — AB-20.
+  // The env token is a break-glass credential, not a perpetual owner
+  // that bypasses the store: the store record (disabled / revocations /
+  // role) is honored, it is never materialized into an empty store
+  // (that pre-empted init), short tokens are refused, and every use is
+  // audited (previously warned once per process, never audited).
   const legacyToken = process.env.VIGILANTE_API_TOKEN;
   if (legacyToken && timingSafeEqual(token, legacyToken)) {
+    if (legacyToken.length < MIN_BOOTSTRAP_TOKEN_LENGTH) {
+      if (!warnedShortApiToken) {
+        warnedShortApiToken = true;
+        console.warn(
+          `[authz] SECURITY: VIGILANTE_API_TOKEN is shorter than ${MIN_BOOTSTRAP_TOKEN_LENGTH} characters and will be REFUSED.`
+        );
+      }
+      recordAuthEvent(req, 'bootstrap_token_refused_short', null);
+      return withExpired;
+    }
     if (!warnedBootstrapToken) {
       warnedBootstrapToken = true;
       console.warn(
         '[authz] VIGILANTE_API_TOKEN was used as a bootstrap owner credential. Migrate to a store principal (`vigilante authz add`).'
       );
     }
-    // R26: the synthetic bootstrap-owner must exist in the store, or
-    // decide() rejects it as unknown and createSession() throws (the old
-    // 500). Materialize it on first bootstrap-token use; a no-op once
-    // present. If materialization fails, fail closed below via decide() —
-    // the token alone grants nothing.
+    recordAuthEvent(req, 'bootstrap_token_used', BOOTSTRAP_OWNER_ID);
+    const existing = loaded.store.principals.find(
+      (p: PrincipalRecord) => p.id === BOOTSTRAP_OWNER_ID
+    );
+    if (existing) {
+      // Honor store state: a disabled/demoted bootstrap-owner record
+      // decides as recorded (decide() re-loads it anyway, AB-5).
+      return { ...withExpired, principal: existing, authMethod: 'bootstrap' };
+    }
+    const hasRealPrincipals = loaded.store.principals.some(
+      (p: PrincipalRecord) => p.id !== BOOTSTRAP_OWNER_ID
+    );
+    if (!hasRealPrincipals) {
+      recordAuthEvent(req, 'bootstrap_token_refused_uninitialized', null);
+      return withExpired;
+    }
     try {
-      await ensureBootstrapOwnerPrincipal();
+      const materialized = await ensureBootstrapOwnerPrincipal();
+      return { ...withExpired, principal: materialized, authMethod: 'bootstrap' };
     } catch (err) {
       console.error('[authz] failed to materialize bootstrap-owner principal:', err);
+      return withExpired;
     }
-    return { ...withExpired, principal: BOOTSTRAP_OWNER_PRINCIPAL, authMethod: 'bootstrap' };
   }
 
   // 4. OIDC JWT Bearer
@@ -420,7 +552,11 @@ export function rotateAuditIfNeeded(
 function shouldAudit(permission: string, decision: AuthzDecision): boolean {
   // R22/R03: disabled-mode and empty-store loopback decisions are
   // security-relevant — audit them even when they allow a read.
-  if (decision.reason === 'allow_disabled' || decision.reason === 'allow_local_board') {
+  if (
+    decision.reason === 'allow_disabled' ||
+    decision.reason === 'allow_local_board' ||
+    decision.reason === 'deny_bootstrap_only'
+  ) {
     return true;
   }
   return !decision.allowed || !READ_PERMISSIONS.has(permission);
@@ -537,7 +673,7 @@ export async function checkPermission(
   if (decision.reason === 'allow_local_board' && !warnedLocalBoard) {
     warnedLocalBoard = true;
     console.warn(
-      '[authz] SECURITY: empty authz store — loopback requests are allowed as local board (bootstrap mode). ' +
+      '[authz] SECURITY: empty authz store — loopback requests may read bootstrap status only (bootstrap mode). ' +
         'Create the first owner via POST /api/authz/init with the bootstrap token; ' +
         'this allowance ends once the store is non-empty.'
     );

@@ -227,8 +227,15 @@ const READ_ONLY_FORBIDDEN_FUNCTIONS = new Set([
   'read_csv', 'read_csv_auto', 'read_parquet', 'read_json', 'read_json_auto',
   'read_ndjson', 'read_text', 'read_blob', 'st_read', 'glob',
   'read_file', 'parquet_scan', 'csv_scan', 'json_scan', 'sqlite_scan',
-  'postgres_scan', 'mysql_scan', 'iceberg_scan', 'delta_scan'
+  'postgres_scan', 'mysql_scan', 'iceberg_scan', 'delta_scan',
+  // Allocation bombs: a single randomblob(1e9) defeats the row cap.
+  'randomblob', 'zeroblob'
 ]);
+
+export const MAX_DATALAKE_QUERY_CHARS = 20000;
+export const MAX_DATALAKE_QUERY_PARAMS = 100;
+export const MAX_DATALAKE_JOINS = 4;
+export const DEFAULT_DATALAKE_QUERY_TIMEOUT_MS = 5000;
 
 // R10 residual: arbitrary SELECT over any table (sqlite_master, future
 // tables) and DuckDB file-table forms (FROM '<path>') were still open.
@@ -269,19 +276,23 @@ function scanSqlWords(sql) {
       i = Math.min(j + 1, n);
       continue;
     }
-    // Double-quoted / backtick / bracket-quoted identifier (same
-    // placeholder treatment as string literals).
-    if (ch === '"' || ch === '`') {
+    // Double-quoted / backtick / bracket-quoted identifier. CDE-3
+    // (still-suspected runtime semantics, fixed defensively): the inner
+    // text IS recorded as a word, flagged quoted, so a quoted function
+    // name ("readfile"(...), `writefile`(...), [load_extension](...))
+    // cannot evade the forbidden-function check if the backend accepts
+    // quoted names in call position. The stripped text keeps a
+    // sanitized copy so the table allowlist can see FROM "security_events"
+    // (allowed) vs FROM "sqlite_master" (rejected).
+    if (ch === '"' || ch === '`' || ch === '[') {
+      const closer = ch === '[' ? ']' : ch;
       let j = i + 1;
-      while (j < n && sql[j] !== ch) j++;
-      stripped += ch + ch;
-      i = Math.min(j + 1, n);
-      continue;
-    }
-    if (ch === '[') {
-      let j = i + 1;
-      while (j < n && sql[j] !== ']') j++;
-      stripped += '[]';
+      while (j < n && sql[j] !== closer) j++;
+      const inner = sql.slice(i + 1, j);
+      let k = Math.min(j + 1, n);
+      while (k < n && /\s/.test(sql[k])) k++;
+      words.push({ word: inner, isCall: sql[k] === '(', quoted: true });
+      stripped += /^[A-Za-z0-9_.-]+$/.test(inner) ? `"${inner}"` : '""';
       i = Math.min(j + 1, n);
       continue;
     }
@@ -332,6 +343,9 @@ export function validateReadOnlySql(sql) {
   if (typeof sql !== 'string' || !sql.trim()) {
     throw new Error('Rejected SQL: query must be a non-empty string');
   }
+  if (sql.length > MAX_DATALAKE_QUERY_CHARS) {
+    throw new Error(`Rejected SQL: query exceeds ${MAX_DATALAKE_QUERY_CHARS} characters`);
+  }
   const { words, stripped } = scanSqlWords(sql);
   if (words.length === 0 || words[0].word.toLowerCase() !== 'select') {
     throw new Error('Rejected SQL: only a single SELECT statement is allowed');
@@ -342,34 +356,127 @@ export function validateReadOnlySql(sql) {
   if (body.includes(';')) {
     throw new Error('Rejected SQL: multiple statements are not allowed');
   }
-  for (const { word, isCall } of words) {
+  for (const { word, isCall, quoted } of words) {
     const lower = word.toLowerCase();
-    if (READ_ONLY_FORBIDDEN_KEYWORDS.has(lower)) {
+    // Quoted function names are rejected outright (CDE-3): no analytical
+    // query needs "fn"(...) and backends differ on whether they resolve.
+    if (quoted && isCall) {
+      throw new Error(`Rejected SQL: quoted function name '${word}' is not allowed in a read-only query`);
+    }
+    if (!quoted && READ_ONLY_FORBIDDEN_KEYWORDS.has(lower)) {
       throw new Error(`Rejected SQL: keyword '${word}' is not allowed in a read-only query`);
     }
     if (isCall && (READ_ONLY_FORBIDDEN_FUNCTIONS.has(lower) || lower.endsWith('_scan') || lower.startsWith('read_'))) {
       throw new Error(`Rejected SQL: function '${word}' is not allowed in a read-only query`);
     }
   }
-  // Table allowlist on the comment/string-stripped text: every FROM/JOIN
-  // must be followed by security_events or '(' — a quoted file path
-  // (FROM '<path>', stripped to FROM '') or any other table is rejected.
-  const tableRe = /\b(?:from|join)\s+([^\s,()]+|\()/gi;
-  let tm;
-  let sawTable = false;
-  while ((tm = tableRe.exec(stripped)) !== null) {
-    sawTable = true;
-    const target = tm[1].replace(/^["`\[]|["`\]]$/g, '').toLowerCase();
-    if (target !== '(' && !READ_ONLY_ALLOWED_TABLES.has(target)) {
-      throw new Error(`Rejected SQL: table '${tm[1]}' is not allowed in a read-only query (only security_events)`);
+  assertTableAllowlist(stripped);
+}
+
+// Keywords that end a table factor (so they are never taken as its alias).
+const TABLE_FACTOR_STOP_WORDS = new Set([
+  'where', 'group', 'order', 'limit', 'offset', 'fetch', 'having',
+  'join', 'inner', 'left', 'right', 'full', 'cross', 'outer', 'on',
+  'union', 'intersect', 'except', 'window', 'using', 'natural'
+]);
+
+/**
+ * CDE-1: parse every FROM/JOIN table factor in the stripped SQL and
+ * allowlist each one. The previous regex only inspected the identifier
+ * immediately after FROM/JOIN and only rejected a comma directly after
+ * the table/subquery, so `FROM security_events AS e, sqlite_master`
+ * (alias before the comma) smuggled a second, unchecked table in.
+ * Now: after each table factor (name or parenthesized subquery) and its
+ * optional [AS] alias, a comma at the same parenthesis depth is a
+ * comma join and is rejected; every named factor must be
+ * security_events (optionally main.-qualified). At least one real
+ * security_events factor is required, so FROM (VALUES ...) alone fails.
+ */
+function assertTableAllowlist(stripped) {
+  const tokens = stripped.match(/"[A-Za-z0-9_.-]*"|[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|\S/g) || [];
+  const unquote = (t) => t.replace(/^"|"$/g, '');
+  let sawAllowedTable = false;
+  let joinCount = 0;
+  let depth = 0;
+  const skipBalanced = (idx) => {
+    // tokens[idx] === '('; return index just past the matching ')'.
+    let d = 0;
+    for (let j = idx; j < tokens.length; j++) {
+      if (tokens[j] === '(') d++;
+      else if (tokens[j] === ')') { d--; if (d === 0) return j + 1; }
     }
+    throw new Error('Rejected SQL: unbalanced parentheses');
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok === '(') { depth++; continue; }
+    if (tok === ')') { depth--; continue; }
+    const lower = tok.toLowerCase();
+    if (lower !== 'from' && lower !== 'join') continue;
+    if (lower === 'join' && ++joinCount > MAX_DATALAKE_JOINS) {
+      throw new Error(`Rejected SQL: more than ${MAX_DATALAKE_JOINS} JOINs are not allowed in a read-only query`);
+    }
+    let j = i + 1;
+    if (j >= tokens.length) throw new Error('Rejected SQL: FROM/JOIN without a table');
+    if (tokens[j] === '(') {
+      // Parenthesized subquery: its own FROM/JOIN factors are checked as
+      // the scan continues into it; here we only need the factor end.
+      // Scan inside first by NOT skipping: record end, then let the main
+      // loop walk the interior, and check alias/comma after the factor.
+      const end = skipBalanced(j);
+      assertNoCommaAfterFactor(tokens, end);
+      continue;
+    }
+    // Named factor, possibly schema-qualified (main.security_events).
+    let name = unquote(tokens[j]).toLowerCase();
+    if (tokens[j + 1] === '.' && tokens[j + 2] !== undefined) {
+      const schema = name;
+      name = unquote(tokens[j + 2]).toLowerCase();
+      if (schema !== 'main') {
+        throw new Error(`Rejected SQL: schema '${schema}' is not allowed in a read-only query`);
+      }
+      j += 2;
+    }
+    if (!READ_ONLY_ALLOWED_TABLES.has(name)) {
+      throw new Error(`Rejected SQL: table '${tokens[j]}' is not allowed in a read-only query (only security_events)`);
+    }
+    sawAllowedTable = true;
+    assertNoCommaAfterFactor(tokens, j + 1);
   }
-  if (/\b(?:from|join)\s+(?:security_events|\([^)]*\))\s*,/i.test(stripped)) {
-    throw new Error('Rejected SQL: comma joins are not allowed in a read-only query');
-  }
-  if (!sawTable) {
+  if (!sawAllowedTable) {
     throw new Error('Rejected SQL: query must read from security_events');
   }
+
+  function assertNoCommaAfterFactor(toks, idx) {
+    let k = idx;
+    // Optional alias: [AS] identifier [(column, ...)]. After AS the next
+    // token is the alias unconditionally — including a quoted clause
+    // keyword (AS "where", sqlite_master must not hide the comma).
+    // Without AS, a clause keyword is never an alias.
+    const hasAs = toks[k]?.toLowerCase() === 'as';
+    if (hasAs) k++;
+    const alias = toks[k];
+    if (alias !== undefined && /^[A-Za-z_"]/.test(alias)
+        && (hasAs || !TABLE_FACTOR_STOP_WORDS.has(alias.replace(/^"|"$/g, '').toLowerCase()))) {
+      k++;
+      if (toks[k] === '(') k = skipBalanced(k);
+    }
+    if (toks[k] === ',') {
+      throw new Error('Rejected SQL: comma joins are not allowed in a read-only query');
+    }
+  }
+}
+
+/**
+ * CDE-2: always wrap the validated query in an outer LIMIT. The previous
+ * cap was skipped when the text contained the word "limit" anywhere
+ * (including inside a string literal) and an explicit LIMIT 999999999 /
+ * LIMIT -1 was honoured, so the row cap was ineffective. Wrapping
+ * clamps every inner LIMIT to MAX_DATALAKE_QUERY_ROWS.
+ */
+export function capDataLakeQuery(sql) {
+  const body = String(sql).trim().replace(/;\s*$/, '');
+  return `SELECT * FROM (${body}) LIMIT ${MAX_DATALAKE_QUERY_ROWS}`;
 }
 
 /**
@@ -450,16 +557,47 @@ export function ingestSecurityEvents(eventType, events = []) {
  */
 export const MAX_DATALAKE_QUERY_ROWS = 1000;
 
-export async function queryDataLake(sql, params = []) {
+export async function queryDataLake(sql, params = [], options = {}) {
   validateReadOnlySql(sql);
+  if (!Array.isArray(params) || params.length > MAX_DATALAKE_QUERY_PARAMS) {
+    throw new Error(`Rejected SQL: at most ${MAX_DATALAKE_QUERY_PARAMS} bound parameters are allowed`);
+  }
+  const requested = Number(options.timeoutMs);
+  const timeoutMs = Number.isFinite(requested) && requested > 0
+    ? Math.min(Math.max(requested, 100), 30000)
+    : DEFAULT_DATALAKE_QUERY_TIMEOUT_MS;
   const db = getReadOnlyDataLake();
-  // R10: bound the result set even when the caller omitted LIMIT.
-  const body = sql.trim().replace(/;\s*$/, '');
-  const capped = /\blimit\b/i.test(body) ? body : `SELECT * FROM (${body}) LIMIT ${MAX_DATALAKE_QUERY_ROWS}`;
+  const capped = capDataLakeQuery(sql);
   const stmt = db.prepare(capped);
-  // Awaited uniformly: the SQLite backend resolves synchronously, the
-  // DuckDB backend returns a Promise.
-  return await stmt.all(...params);
+  // CDE-2 timeout/progress bound. node:sqlite exposes no statement
+  // interrupt/progress handler, so a single blocking step (e.g. a huge
+  // aggregate over a cross join) cannot be pre-empted in-process; that
+  // residual is bounded by the JOIN cap, allocation-function bans, SQL
+  // length cap, and the outer LIMIT above. What can be bounded is:
+  // row streaming (deadline checked between rows on the SQLite path)
+  // and the DuckDB promise (raced against the deadline; the underlying
+  // query is not cancelled by the legacy driver).
+  const deadline = Date.now() + timeoutMs;
+  if (typeof stmt.iterate === 'function') {
+    const rows = [];
+    for (const row of stmt.iterate(...params)) {
+      rows.push(row);
+      if (rows.length > MAX_DATALAKE_QUERY_ROWS) break;
+      if (Date.now() > deadline) {
+        throw new Error(`Data Lake query exceeded ${timeoutMs}ms timeout`);
+      }
+    }
+    return rows;
+  }
+  const result = stmt.all(...params);
+  if (result && typeof result.then === 'function') {
+    return await Promise.race([
+      result,
+      new Promise((_, reject) => setTimeout(
+        () => reject(new Error(`Data Lake query exceeded ${timeoutMs}ms timeout`)), timeoutMs))
+    ]);
+  }
+  return result;
 }
 
 /**

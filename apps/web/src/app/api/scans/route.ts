@@ -3,6 +3,7 @@ import { listSavedXmlScans, readXmlScan, parseNmapXml } from 'vigilante_lib/engi
 import { saveEvidenceFile } from 'vigilante_lib/engine/evidence.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -40,22 +41,29 @@ export async function POST(req: NextRequest) {
   if (denied) return denied;
 
   try {
-    const body = await req.json();
+    // CDE-16: streaming cap — xmlContent was unbounded.
+    const parsed = await readJsonBodyWithLimit(req, 8 * 1024 * 1024);
+    if (parsed.response) return parsed.response;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
 
     const xmlContent = body.xmlContent;
-    const target = body.target || 'uploaded_scan';
+    const target = typeof body.target === 'string' && body.target ? body.target : 'uploaded_scan';
 
-    if (!xmlContent) {
+    if (typeof xmlContent !== 'string' || !xmlContent) {
       return NextResponse.json({ success: false, error: 'xmlContent is required' }, { status: 400 });
     }
+    // target becomes an evidence path component: no separators/traversal.
+    if (target.length > 253 || /[\s/\\]/.test(target) || target.includes('..')) {
+      return NextResponse.json({ success: false, error: 'Invalid target' }, { status: 400 });
+    }
 
-    const parsed = parseNmapXml(xmlContent);
+    const scan = parseNmapXml(xmlContent);
     const filename = `scan-${Date.now()}.xml`;
     await saveEvidenceFile(target, 'scanner', filename, xmlContent);
 
     return NextResponse.json({
       success: true,
-      scan: parsed,
+      scan,
       filename
     });
   } catch (err: unknown) {

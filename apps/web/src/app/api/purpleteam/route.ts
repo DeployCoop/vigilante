@@ -26,6 +26,9 @@ export async function GET(req: Request) {
 
     return NextResponse.json({
       success: true,
+      // CDE-7: scripted simulation, not observed telemetry.
+      synthetic: true,
+      simulated: true,
       scenarios
     });
   } catch (err: unknown) {
@@ -54,6 +57,9 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       success: true,
+      synthetic: true,
+      simulated: true,
+      detectionSource: 'simulated-script',
       simulation,
       scorecard
     });

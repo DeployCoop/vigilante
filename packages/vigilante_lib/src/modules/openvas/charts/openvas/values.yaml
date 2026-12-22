@@ -5,11 +5,12 @@ tlsSecretName: openvas-tls
 
 admin:
   username: admin
-  password: admin
+  password: ""  # FG-2: generated at install / required — no shipped default
 
 initFeeds: true
 
 psgvm:
+  password: ""  # FG-2: generated at install / required
   POSTGRES_VERSION: "17"
   image:
     repository: registry.community.greenbone.net/community/pg-gvm
@@ -117,7 +118,7 @@ service:
   type: ClusterIP
 
 ingress:
-  enabled: true
+  enabled: false  # FG-2: opt-in only
   annotations:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure
   hosts:

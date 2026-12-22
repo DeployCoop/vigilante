@@ -6,7 +6,8 @@ import {
   syncLdapGroupToVigilSoc
 } from 'vigilante_lib/engine/vigil-sync.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,6 +29,20 @@ function defaultIngressHostForNamespace(namespace: string, domain: string): stri
 // an operator could aim at any namespace/cluster/issuer.
 const DNS_LABEL_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 const DNS_HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+// CDE-18: engine status/bootstrap/sync results are spread into the
+// response; strip success/ok (computed here, placed last) and any
+// secret-shaped field (scimToken was the only one stripped before —
+// any other token/password field would have passed through).
+const SECRET_FIELD_RE = /(token|password|passwd|secret|credential|private[-_]?key|api[-_]?key)/i;
+function stripEngineResult<T extends Record<string, unknown>>(result: T): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(result)) {
+    if (key === 'success' || key === 'ok' || SECRET_FIELD_RE.test(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
 
 function badRequest(message: string) {
   return NextResponse.json({ success: false, error: message }, { status: 400 });
@@ -82,14 +97,14 @@ export async function GET(request: Request) {
     const ok = !status.ldapError && !status.clusterError && !status.stateError;
     return NextResponse.json(
       {
-        success: ok,
-        ...status
+        ...stripEngineResult(status as Record<string, unknown>),
+        success: ok
       },
       { status: ok ? 200 : 207 }
     );
   } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: errorMessage(err) },
+      { success: false, error: publicErrorMessage(err) },
       { status: 500 }
     );
   }
@@ -101,7 +116,9 @@ export async function POST(request: Request) {
   const deniedBase = await authorizeRequest(request, 'modules:deploy');
   if (deniedBase) return deniedBase;
   try {
-    const body = await request.json().catch(() => null) as Record<string, unknown> | null;
+    const parsed = await readJsonBodyWithLimit(request, 65536);
+    if (parsed.response) return parsed.response;
+    const body = (parsed.text.trim() ? parsed.body : null) as Record<string, unknown> | null;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return badRequest('JSON object body is required.');
     }
@@ -180,10 +197,10 @@ export async function POST(request: Request) {
       const ok = bootstrapRes.ok !== false && !bootstrapRes.discoverWarning;
       return NextResponse.json(
         {
-          success: ok,
+          ...stripEngineResult(safeBootstrap as Record<string, unknown>),
           mode: 'bootstrap',
-          ...safeBootstrap,
-          hasScimToken: Boolean(_redacted)
+          hasScimToken: Boolean(_redacted),
+          success: ok
         },
         { status: ok ? 200 : 207 }
       );
@@ -200,15 +217,15 @@ export async function POST(request: Request) {
     const ok = result.ok !== false;
     return NextResponse.json(
       {
-        success: ok,
+        ...stripEngineResult(result as Record<string, unknown>),
         mode: 'sync',
-        ...result
+        success: ok
       },
       { status: ok ? 200 : 207 }
     );
   } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: errorMessage(err) },
+      { success: false, error: publicErrorMessage(err) },
       { status: 500 }
     );
   }

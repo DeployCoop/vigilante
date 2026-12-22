@@ -53,7 +53,10 @@ async function runTests() {
   const valuesData = yamlLoad(await fs.readFile(path.join(chartDir, 'values.yaml'), 'utf8'));
   assert.strictEqual(valuesData.image.repository, 'ghcr.io/joshuacox/flamingo');
   assert.strictEqual(valuesData.image.tag, 'latest');
-  assert.strictEqual(valuesData.securityContext.capabilities.add[0], 'NET_BIND_SERVICE');
+  // FG-4: no added capabilities (privileged ports via sysctl instead).
+  assert.deepStrictEqual(valuesData.securityContext.capabilities.drop, ['ALL']);
+  assert.strictEqual(valuesData.securityContext.capabilities.add, undefined);
+  assert.strictEqual(valuesData.ingress.enabled, false);
   assert.strictEqual(valuesData.config.protocols, 'ssh,snmp,ldap,http,dns,ftp');
   assert.strictEqual(valuesData.ingress.hosts[0].host, 'flamingo.vigilante.local');
 
@@ -113,12 +116,16 @@ async function runTests() {
   assert.ok(renderedContent.includes('custom-flamingo-tls'));
   console.log('✔ Test 6 passed: resolveChartValuesArgs templated flamingo ingress host and TLS secret.');
 
-  // Test 7: Status reporting when cluster API is unreachable
+  // Test 7: Status reporting when cluster API is unreachable.
+  // CDE-9 honest contract: unreachable => installed:null (Unknown),
+  // never a fabricated 'Not Installed' (that is only for a reachable
+  // cluster with no Helm release).
   const st = await module.status({ domain: 'vigilante.local', clusterName: 'nonexistent-cluster-xyz' });
-  assert.strictEqual(st.installed, false);
-  assert.strictEqual(st.status, 'Not Installed');
+  assert.strictEqual(st.installed, null);
+  assert.strictEqual(st.reachable, false);
+  assert.strictEqual(st.status, 'Unknown (cluster unreachable or context unresolved)');
   assert.deepStrictEqual(st.pods, []);
-  console.log('✔ Test 7 passed: status() reports Not Installed when cluster is unreachable.');
+  console.log('✔ Test 7 passed: status() reports Unknown (installed:null) when cluster is unreachable.');
 
   // Test 8: Default configuration
   const config = await loadConfig();

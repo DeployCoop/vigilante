@@ -11,6 +11,9 @@ export const InstancesView = memo(function InstancesView({ onNavigate = null }) 
   const [cursor, setCursor] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [feedback, setFeedback] = useState(null);
+  // CDE-20: pending destructive action awaiting [y] confirmation, like
+  // App's CONFIRM_DOWN state. Single keypress must not delete a cluster.
+  const [pendingDelete, setPendingDelete] = useState(null);
 
   const loadInstances = useCallback(async () => {
     setIsLoading(true);
@@ -32,6 +35,33 @@ export const InstancesView = memo(function InstancesView({ onNavigate = null }) 
 
   useInput((input, key) => {
     const keyChar = (input || '').toLowerCase();
+
+    // Confirmation gate: only [y] executes, anything else cancels.
+    if (pendingDelete) {
+      if (keyChar === 'y') {
+        const target = pendingDelete;
+        setPendingDelete(null);
+        deleteInstance(target.instanceName, { deleteCluster: true }).then((result) => {
+          if (result.success) {
+            const clusterDetail = result.deletedCluster
+              ? 'and its k3d cluster'
+              : result.clusterStatus === 'not_found'
+                ? '(cluster was already absent)'
+                : '';
+            setFeedback({ type: 'success', text: `✔ Deleted instance '${target.instanceName}' ${clusterDetail}`.trim() });
+          } else {
+            setFeedback({ type: 'error', text: `✘ Could not fully delete instance '${target.instanceName}': ${result.error || 'unknown error'}` });
+          }
+          loadInstances();
+        }).catch((err) => {
+          setFeedback({ type: 'error', text: `✘ Could not delete instance '${target.instanceName}': ${err.message}` });
+        });
+      } else {
+        setPendingDelete(null);
+        setFeedback({ type: 'info', text: `Delete of '${pendingDelete.instanceName}' cancelled.` });
+      }
+      return;
+    }
 
     if (key.upArrow || keyChar === 'k') {
       setCursor(c => (c > 0 ? c - 1 : Math.max(0, instances.length - 1)));
@@ -67,23 +97,9 @@ export const InstancesView = memo(function InstancesView({ onNavigate = null }) 
       return;
     }
 
-    // Delete instance [d] / [x]
+    // Delete instance [d] / [x] — arms confirmation, does not delete.
     if ((keyChar === 'd' || keyChar === 'x') && selectedInstance) {
-      deleteInstance(selectedInstance.instanceName, { deleteCluster: true }).then((result) => {
-        if (result.success) {
-          const clusterDetail = result.deletedCluster
-            ? 'and its k3d cluster'
-            : result.clusterStatus === 'not_found'
-              ? '(cluster was already absent)'
-              : '';
-          setFeedback({ type: 'success', text: `✔ Deleted instance '${selectedInstance.instanceName}' ${clusterDetail}`.trim() });
-        } else {
-          setFeedback({ type: 'error', text: `✘ Could not fully delete instance '${selectedInstance.instanceName}': ${result.error || 'unknown error'}` });
-        }
-        loadInstances();
-      }).catch((err) => {
-        setFeedback({ type: 'error', text: `✘ Could not delete instance '${selectedInstance.instanceName}': ${err.message}` });
-      });
+      setPendingDelete(selectedInstance);
       return;
     }
 
@@ -123,6 +139,18 @@ export const InstancesView = memo(function InstancesView({ onNavigate = null }) 
         `Total Instances: ${instances.length}`
       )
     ),
+
+    pendingDelete
+      ? React.createElement(
+          Box,
+          { marginY: 1, paddingX: 1, borderStyle: 'single', borderColor: theme.error },
+          React.createElement(
+            Text,
+            { color: theme.error, bold: true },
+            `⚠ Delete instance '${pendingDelete.instanceName}' AND its k3d cluster? Press [y] to confirm, any other key to cancel.`
+          )
+        )
+      : null,
 
     feedback
       ? React.createElement(

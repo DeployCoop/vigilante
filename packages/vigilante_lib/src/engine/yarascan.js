@@ -352,8 +352,15 @@ export async function scanProcessMemory(pid, rules = [], options = {}) {
     c2Config: null,
     segmentsScanned: 0,
     segmentsTotal: 0,
+    segmentsUnreadable: 0,
     bytesScanned: 0,
     partial: false,
+    // CDE-6: where the scanned bytes came from, and how many rules were
+    // actually applied. A caller-supplied buffer is not the named pid's
+    // memory until proven otherwise.
+    memorySource: null,
+    pidAttribution: null,
+    rulesApplied: 0,
     // Never default CLEAN: CLEAN requires bytes actually scanned (V34).
     status: 'UNKNOWN',
     reason: null
@@ -388,14 +395,24 @@ export async function scanProcessMemory(pid, rules = [], options = {}) {
       return result;
     }
     const segments = [];
+    let unreadableSegments = 0;
     for (const line of mapsContent.split('\n')) {
-      const m = line.match(/^([0-9a-f]+)-([0-9a-f]+)\s+(r..)\S*/i);
+      // CDE-6: count every mapped segment, not only readable ones —
+      // execute-only/write-only regions were previously excluded from
+      // segmentsTotal, so CLEAN silently covered only readable memory.
+      const m = line.match(/^([0-9a-f]+)-([0-9a-f]+)\s+([rwxps-]{4})\S*/i);
       if (!m) continue;
       const start = parseInt(m[1], 16);
       const end = parseInt(m[2], 16);
-      if (Number.isFinite(start) && end > start) segments.push({ start, end });
+      if (!Number.isFinite(start) || end <= start) continue;
+      if (m[3][0] === 'r') segments.push({ start, end });
+      else unreadableSegments++;
     }
-    result.segmentsTotal = segments.length;
+    result.segmentsTotal = segments.length + unreadableSegments;
+    result.segmentsUnreadable = unreadableSegments;
+    if (unreadableSegments > 0) result.partial = true;
+    result.memorySource = 'proc-mem';
+    result.pidAttribution = 'verified';
     const MAX_SCAN_BYTES = 32 * 1024 * 1024;
     const chunks = [];
     let handle = null;
@@ -434,15 +451,25 @@ export async function scanProcessMemory(pid, rules = [], options = {}) {
     result.segmentsScanned = 1;
     result.segmentsTotal = 1;
     result.bytesScanned = bufferToScan.length;
+    result.memorySource = 'caller-supplied-buffer';
+    result.pidAttribution = 'unverified';
   }
 
+  const ruleList = Array.isArray(rules) ? rules : (rules ? [rules] : []);
+  result.rulesApplied = ruleList.filter(r => r && Array.isArray(r.strings) && r.strings.length > 0).length;
   result.yaraMatches = scanBufferWithRules(bufferToScan, rules);
   result.c2Config = extractCobaltStrikeConfig(bufferToScan);
   if (result.c2Config.detected || result.yaraMatches.length > 0) {
     result.status = 'SUSPICIOUS_THREAT_DETECTED';
+  } else if (result.rulesApplied === 0) {
+    // CDE-6: zero rules applied can never be CLEAN.
+    result.status = 'UNKNOWN';
+    result.reason = 'no YARA rules were applied; absence of matches is not a clean verdict';
   } else if (result.partial) {
     result.status = 'UNKNOWN';
-    result.reason = 'only part of process memory could be read; unscanned segments may hide matches';
+    result.reason = result.segmentsUnreadable > 0
+      ? `${result.segmentsUnreadable} non-readable segment(s) were not scanned; unscanned memory may hide matches`
+      : 'only part of process memory could be read; unscanned segments may hide matches';
   } else {
     result.status = 'CLEAN';
   }
@@ -461,7 +488,9 @@ export function generateYaraMemoryReport(results = {}) {
 
   // V34: UNKNOWN/ERROR (nothing or only partly scanned) must not become CLEAN.
   const unscanned = results.status === 'UNKNOWN' || results.status === 'ERROR' ||
-    !results.status || (results.bytesScanned === 0 && results.segmentsScanned === 0 && !hasThreat);
+    !results.status || (results.bytesScanned === 0 && results.segmentsScanned === 0 && !hasThreat) ||
+    // CDE-6: a legacy/hand-built CLEAN with zero rules applied is UNKNOWN.
+    (results.rulesApplied === 0 && !hasThreat);
   return {
     summary: {
       pid: results.pid || null,
@@ -469,6 +498,10 @@ export function generateYaraMemoryReport(results = {}) {
       reason: results.reason || null,
       bytesScanned: results.bytesScanned || 0,
       segmentsScanned: results.segmentsScanned || 0,
+      segmentsUnreadable: results.segmentsUnreadable || 0,
+      rulesApplied: results.rulesApplied ?? null,
+      memorySource: results.memorySource || null,
+      pidAttribution: results.pidAttribution || null,
       yaraRulesMatched: results.yaraMatches?.length || 0,
       c2Extracted: results.c2Config?.detected || false
     },

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { runPipelineAudit, generateSarifReport } from 'vigilante_lib/engine/audit.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -84,11 +85,10 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
-    const declared = Number(request.headers.get('content-length') || 0);
-    if (declared > 65536) {
-      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
-    }
-    const body = await request.json();
+    // CDE-16: streaming byte cap (chunked bodies bypass declared length).
+    const parsed = await readJsonBodyWithLimit(request, 65536);
+    if (parsed.response) return parsed.response;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
 
     const { targetPath: rawTarget = '.', failOn = 'HIGH' } = body ?? {};
     if (!FAIL_ON_LEVELS.has(String(failOn).toUpperCase())) {

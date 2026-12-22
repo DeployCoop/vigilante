@@ -7,7 +7,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { getVigilantePurpleDir, getVigilanteEvidenceDir } from './config.js';
+import { getVigilantePurpleDir, getVigilanteEvidenceDir, loadConfig } from './config.js';
 import { logger } from '../utils/logger.js';
 import { isolatePod, blockIp } from './soar.js';
 import { autoSignIfConfigured } from './gpg.js';
@@ -140,8 +140,10 @@ export async function runPurpleTeamSimulation(scenarioKey = 'lateral-smb-exfil',
       simulatedTimeSec: stepStartSec
     };
 
-    // Blue Agent Reaction
-    const detected = true; // In our simulated range, all instrumented steps trigger sensor telemetry
+    // Blue Agent Reaction. CDE-7: detection is scripted, not observed
+    // telemetry — every step "detects" by construction, and the record
+    // must say so wherever it is consumed.
+    const detected = true;
     const detectionLatencySec = stepStartSec + step.detectionDelaySec;
 
     if (firstDetectionSec === null) {
@@ -150,6 +152,8 @@ export async function runPurpleTeamSimulation(scenarioKey = 'lateral-smb-exfil',
 
     const blueReaction = {
       detected,
+      simulated: true,
+      detectionSource: 'simulated-script',
       detectedBySensors: step.detectableBy,
       detectionLatencySec,
       confidence: step.phase === 'LATERAL_MOVEMENT' || step.phase === 'EXFILTRATION' ? 'CRITICAL' : 'HIGH',
@@ -165,9 +169,15 @@ export async function runPurpleTeamSimulation(scenarioKey = 'lateral-smb-exfil',
 
       try {
         const podTarget = `victim-pod-${step.techniqueId.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+        // AB-1 integrator: isolatePod requires clusterName+provider —
+        // explicit options win, else operator config defaults; with
+        // neither it throws and containment stays SIMULATED below.
+        const cfgDefaults = loadConfig().defaults || {};
         const soarRes = await isolatePod(podTarget, scenario.targetNamespace, {
           reason: `Autonomous Purple Team SOAR trigger on ${step.techniqueId} (${step.techniqueName})`,
-          source: 'purple-team-arena'
+          source: 'purple-team-arena',
+          clusterName: options.clusterName || cfgDefaults.clusterName,
+          provider: options.provider || cfgDefaults.clusterProvider
         });
         containmentAction = {
           action: 'ISOLATE_POD',
@@ -206,6 +216,9 @@ export async function runPurpleTeamSimulation(scenarioKey = 'lateral-smb-exfil',
 
   const durationMs = Date.now() - startTime;
   const result = {
+    synthetic: true,
+    simulated: true,
+    detectionSource: 'simulated-script',
     simulationId,
     scenarioKey,
     scenarioName: scenario.name,
@@ -263,6 +276,9 @@ export function calculatePurpleScorecard(simRun) {
   }
 
   return {
+    synthetic: true,
+    simulated: true,
+    gradeBasis: 'simulated detection/containment script; not measured sensor performance',
     grade,
     score,
     contained,
@@ -286,6 +302,9 @@ export function calculatePurpleScorecard(simRun) {
  */
 export function generatePurpleReport(simRun, scorecard) {
   return `# ⚔️ Vigilante Autonomous Purple Team Wargame Report
+
+> **SIMULATED**: detection, MTTD/MTTR, and the grade below come from a
+> scripted simulation, not observed sensor telemetry.
 
 **Simulation ID**: \`${simRun.simulationId}\`  
 **Scenario**: **${simRun.scenarioName}**  

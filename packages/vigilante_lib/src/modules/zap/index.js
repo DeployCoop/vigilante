@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { BaseModule } from '../base.js';
 import { execStream } from '../../utils/exec.js';
 import { applyK8sTlsSecret } from '../../engine/certs.js';
-import { ensureNamespace } from '../../engine/k8s.js';
+import { ensureNamespace, resolveClusterContext, getKubeExecutionEnv, getModuleHelmStatus } from '../../engine/k8s.js';
 import { resolveChartValuesArgs } from '../../engine/helm.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -38,6 +38,7 @@ export class ZAPModule extends BaseModule {
     clusterName = 'vigilante-dev',
     namespace = null,
     onLog = null,
+    provider = null,
     options = {}
   } = {}) {
     const targetNamespace = namespace || options?.namespace || this.namespace;
@@ -47,7 +48,13 @@ export class ZAPModule extends BaseModule {
     const ingressHost = isStandardNs ? `zap.${domain}` : `${targetNamespace}-zap.${domain}`;
 
     if (onLog) onLog(`[zap] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
-    await ensureNamespace(targetNamespace, { onLog });
+    // AB-14/FG-1/NEW-3: resolve the named cluster ONCE, fail-closed;
+    // thread ctxArgs+kubeEnv through namespace/TLS/helm. Provider
+    // may arrive top-level or in options (AB-15).
+    const resolvedProvider = provider || options?.provider || null;
+    const kubeEnv = getKubeExecutionEnv();
+    const { ctxArgs, context: kubeContext } = await resolveClusterContext(clusterName, resolvedProvider, kubeEnv);
+    await ensureNamespace(targetNamespace, { onLog, clusterName, provider: resolvedProvider, ctxArgs, kubeEnv, requireContext: true });
 
     if (certPath && keyPath) {
       if (onLog) onLog(`[zap] Injecting TLS secret '${targetTlsSecret}' into namespace '${targetNamespace}'...`);
@@ -55,7 +62,12 @@ export class ZAPModule extends BaseModule {
         namespace: targetNamespace,
         secretName: targetTlsSecret,
         certPath,
-        keyPath
+        keyPath,
+        clusterName,
+        provider: resolvedProvider,
+        ctxArgs,
+        kubeEnv,
+        requireContext: true
       });
     }
 
@@ -80,13 +92,14 @@ export class ZAPModule extends BaseModule {
       'upgrade', '--install', '--wait', releaseName, chartPath,
       '--version', ZAP_CHART_VERSION,
       '--namespace', targetNamespace,
+      '--kube-context', kubeContext,
       ...valuesArgs,
       '--set', `ingress.hosts[0].host=${ingressHost}`,
       '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
       '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
     ];
 
-    await execStream('helm', helmArgs, { onLog });
+    await execStream('helm', helmArgs, { onLog, env: kubeEnv });
 
     if (onLog) {
       onLog(`[zap] Successfully deployed OWASP ZAP in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
@@ -96,79 +109,76 @@ export class ZAPModule extends BaseModule {
   /**
    * Uninstall ZAP.
    */
-  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false } = {}) {
+  async uninstall({ clusterName = 'vigilante-dev', namespace = null, onLog = null, deleteNamespace = false, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'zap';
     const releaseName = isStandardNs ? 'zap' : `${targetNamespace}-zap`;
-
-    if (onLog) onLog(`[zap] Uninstalling OWASP ZAP from namespace '${targetNamespace}'...`);
+    // AB-14: resolve the named cluster first, fail-closed; uninstall
+    // failures propagate (never swallowed as success).
+    const resolvedProvider = provider || options?.provider || null;
+    const kubeEnv = getKubeExecutionEnv();
+    const { ctxArgs, context: kubeContext } = await resolveClusterContext(clusterName, resolvedProvider, kubeEnv);
+    const errors = [];
+    const steps = { helm: 'pending', namespace: 'skipped' };
+    if (onLog) onLog(`[zap] Uninstalling from namespace '${targetNamespace}' on cluster '${clusterName}' (context '${kubeContext}')...`);
     try {
-      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace]);
-    } catch {
-      // Ignore if already uninstalled
-    }
-
-    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
-      if (onLog) onLog(`[zap] Deleting namespace '${targetNamespace}'...`);
-      try {
-        await execa('kubectl', ['delete', 'namespace', targetNamespace, '--timeout=60s']);
-      } catch {
-        // Ignore if already deleted
+      await execa('helm', ['uninstall', releaseName, '-n', targetNamespace, '--kube-context', kubeContext], { env: kubeEnv });
+      steps.helm = 'done';
+    } catch (err) {
+      if (/release: not found|not found/i.test(`${err.stderr || ''} ${err.message || ''}`)) {
+        steps.helm = 'absent';
+      } else {
+        steps.helm = 'failed';
+        errors.push(`helm uninstall failed: ${err.message}`);
       }
     }
+    if (deleteNamespace && targetNamespace !== 'default' && targetNamespace !== 'kube-system') {
+      if (steps.helm === 'failed') {
+        steps.namespace = 'skipped-helm-failed';
+      } else {
+        if (onLog) onLog(`[zap] Deleting namespace '${targetNamespace}'...`);
+        try {
+          await execa('kubectl', [...ctxArgs, 'delete', 'namespace', targetNamespace, '--timeout=60s'], { env: kubeEnv });
+          steps.namespace = 'done';
+        } catch (err) {
+          if (/notfound|not found/i.test(`${err.stderr || ''} ${err.message || ''}`)) {
+            steps.namespace = 'absent';
+          } else {
+            steps.namespace = 'failed';
+            errors.push(`namespace delete failed: ${err.message}`);
+          }
+        }
+      }
+    }
+    const result = { success: errors.length === 0, ok: errors.length === 0, namespace: targetNamespace, releaseName, clusterName, context: kubeContext, steps, errors };
+    if (errors.length) {
+      const err = new Error(`zap uninstall incomplete: ${errors.join('; ')}`);
+      err.result = result;
+      throw err;
+    }
+    return result;
   }
 
   /**
    * Check status of ZAP.
    */
-  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null } = {}) {
+  async status({ domain = 'vigilante.local', clusterName = 'vigilante-dev', namespace = null, provider = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
-
-    try {
-      const { stdout: podsJson } = await execa('kubectl', [
-        'get', 'pods',
-        '-n', targetNamespace,
-        '--context', `k3d-${clusterName}`,
-        '--request-timeout=3s',
-        '-o', 'json'
-      ]);
-      const parsed = JSON.parse(podsJson);
-      const pods = (parsed.items || []).map(p => ({
-        name: p.metadata.name,
-        namespace: p.metadata.namespace || targetNamespace,
-        phase: p.status.phase,
-        ready: p.status.containerStatuses?.every(c => c.ready) || false,
-        restarts: p.status.containerStatuses?.reduce((acc, c) => acc + c.restartCount, 0) || 0
-      }));
-
-      const isInstalled = pods.length > 0;
-      const allReady = isInstalled && pods.every(p => p.ready || p.phase === 'Succeeded');
-
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: isInstalled,
-        reachable: true,
-        status: allReady ? 'Ready' : isInstalled ? 'Deploying / Degraded' : 'Not Installed',
-        pods,
-        endpoints: await this.getEndpoints({ domain, namespace: targetNamespace })
-      };
-    } catch (err) {
-      // Cluster unreachable / context unresolved: install state is
-      // unknown, not "Not Installed" (status honesty, cf. bloodhound).
-      return {
-        id: this.id,
-        name: this.name,
-        namespace: targetNamespace,
-        installed: false,
-        reachable: false,
-        status: 'Unknown (cluster unreachable or context unresolved)',
-        error: err.message,
-        pods: [],
-        endpoints: []
-      };
-    }
+    const isStandardNs = targetNamespace === 'default' || targetNamespace === 'zap';
+    const releaseName = isStandardNs ? 'zap' : `${targetNamespace}-zap`;
+    // CDE-9: resolver context + Helm-release installed-ness; Unknown
+    // stays Unknown (installed:null), never Not Installed.
+    const result = await getModuleHelmStatus({
+      id: this.id,
+      name: this.name,
+      namespace: targetNamespace,
+      releaseName,
+      clusterName,
+      provider: provider || options?.provider || null,
+      
+      endpoints: await this.getEndpoints({ domain, namespace: targetNamespace }).catch(() => [])
+    });
+    return { ...result,  endpoints: result.installed ? result.endpoints : [] };
   }
 
   /**
