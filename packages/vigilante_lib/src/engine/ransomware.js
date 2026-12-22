@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import * as soar from './soar.js';
+import { loadConfig } from './config.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -174,8 +175,16 @@ export async function triggerRansomwareContainment(podName, namespace = 'default
   // instead of silently swallowed.
   let isolateResult = null;
   try {
+    // AB-1: isolatePod requires clusterName+provider — explicit options
+    // win, else operator config defaults (same pattern as agent-soc and
+    // purple-team). Without a named cluster it throws before staging
+    // any record, which the catch below would report as a failed
+    // containment even though nothing was attempted.
+    const cfgDefaults = loadConfig().defaults || {};
     isolateResult = await soar.isolatePod(podName, namespace, {
       reason: 'Active Ransomware Encryption & Data Encrypted for Impact (T1486)',
+      clusterName: options.clusterName || cfgDefaults.clusterName,
+      provider: options.provider || cfgDefaults.clusterProvider,
       apply: options.apply !== undefined ? options.apply : true
     });
   } catch (err) {
