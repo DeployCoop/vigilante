@@ -39,7 +39,7 @@ export async function GET(req: NextRequest) {
 
     if (!targetScan) {
       // CDE-11: no saved scans — return an honest empty topology instead
-      // of inventing a 4-host network with CRITICAL vault-db/C2 hosts.
+      // of inventing a 4-host network with CRITICAL hosts.
       return NextResponse.json({
         success: true,
         synthetic: true,

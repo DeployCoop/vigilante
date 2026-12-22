@@ -12,7 +12,7 @@ export const dynamic = 'force-dynamic';
  * route, so it now emits only an honest heartbeat that says so:
  * `synthetic: true`, `dataSource: 'none'`, and no fabricated telemetry
  * events. Wire a real falco/suricata/zeek source here before emitting
- * `event: telemetry` again; sample events must never carry fresh
+ * telemetry events again; sample events must never carry fresh
  * timestamps or a real source name.
  */
 export async function GET(req: NextRequest) {
