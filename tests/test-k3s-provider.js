@@ -169,7 +169,11 @@ async function run() {
       FAKE_CURRENT_CONTEXT: 'default'
     } }, async () => {
       assert.strictEqual(await resolveKubeContext('my-cluster', 'k3s'), 'k3s-my-cluster');
-      assert.strictEqual(await resolveKubeContext('other', 'k3s'), 'k3s');
+      // AB-15: bare generic contexts ('k3s'/'default') resolve only for
+      // the host cluster itself — a named non-host cluster never falls
+      // back to them (the PR's stated "refuses bare-generic contexts").
+      await assert.rejects(resolveKubeContext('other', 'k3s'), /No kubectl context found/);
+      assert.strictEqual(await resolveKubeContext('axonwall-k3s', 'k3s'), 'k3s');
     });
     // E2/E3: a readable kubeconfig whose only context is 'default'
     // does NOT resolve a named k3s cluster — 'default' is accepted
@@ -206,7 +210,9 @@ async function run() {
       FAKE_CONTEXTS: 'k3s\ndefault',
       FAKE_CURRENT_CONTEXT: 'default'
     } }, async () => {
-      assert.deepStrictEqual(await getClusterContextArgs('any', 'k3s'), ['--context', 'k3s']);
+      // AB-15: bare 'k3s' is not a fallback for an arbitrary named cluster.
+      await assert.rejects(getClusterContextArgs('any', 'k3s'), /No kubectl context found/);
+      assert.deepStrictEqual(await getClusterContextArgs('axonwall-k3s', 'k3s'), ['--context', 'k3s']);
     });
     console.log('✔ Test 4 passed: getClusterContextArgs throws on lookup failure and returns real context argv.');
   }
