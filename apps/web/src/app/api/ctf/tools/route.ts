@@ -26,7 +26,7 @@ export async function POST(req: NextRequest) {
     // CDE-16: streaming cap (hex/base64 binaries ride in the body).
     const parsed = await readJsonBodyWithLimit(req, 16 * 1024 * 1024, { allowInvalidJson: true });
     if (parsed.response) return parsed.response;
-    const body = (parsed.body ?? {}) as Record<string, any>;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
     const tool = body.tool;
 
     // CDE-17: rsa_factor is CPU-heavy and rop/checksec read files; those
@@ -38,7 +38,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (tool === 'cyclic_generate') {
-      const length = Math.min(Math.max(parseInt(body.length, 10) || 256, 16), 16384);
+      const length = Math.min(Math.max(parseInt(String(body.length ?? ''), 10) || 256, 16), 16384);
       const pattern = generateDeBruijnPattern(length);
       return NextResponse.json({ success: true, tool, length, pattern });
     }
@@ -55,7 +55,7 @@ export async function POST(req: NextRequest) {
           typeof needle !== 'string' || needle.length > 1024) {
         return NextResponse.json({ success: false, error: 'pattern/needle too large' }, { status: 400 });
       }
-      const offset = findDeBruijnOffset(pattern, needle);
+      const offset = findDeBruijnOffset(typeof pattern === 'string' ? pattern : undefined, needle);
       return NextResponse.json({ success: true, tool, needle, offset });
     }
 
@@ -113,9 +113,9 @@ export async function POST(req: NextRequest) {
 
     if (tool === 'rop') {
       let buf: Buffer | null = null;
-      if (body.hexBytes) {
+      if (typeof body.hexBytes === 'string' && body.hexBytes) {
         buf = Buffer.from(body.hexBytes.replace(/[^0-9a-fA-F]/g, ''), 'hex');
-      } else if (body.base64Bytes) {
+      } else if (typeof body.base64Bytes === 'string' && body.base64Bytes) {
         buf = Buffer.from(body.base64Bytes, 'base64');
       } else if (body.filePath) {
         const allowedBase = path.resolve(process.cwd(), 'ctf-workspace');
@@ -158,9 +158,9 @@ export async function POST(req: NextRequest) {
 
     if (tool === 'checksec') {
       let buf: Buffer | null = null;
-      if (body.hexBytes) {
+      if (typeof body.hexBytes === 'string' && body.hexBytes) {
         buf = Buffer.from(body.hexBytes.replace(/[^0-9a-fA-F]/g, ''), 'hex');
-      } else if (body.base64Bytes) {
+      } else if (typeof body.base64Bytes === 'string' && body.base64Bytes) {
         buf = Buffer.from(body.base64Bytes, 'base64');
       } else if (body.filePath) {
         const allowedBase = path.resolve(process.cwd(), 'ctf-workspace');

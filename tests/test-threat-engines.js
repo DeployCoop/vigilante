@@ -74,7 +74,10 @@ async function runTests() {
   // is only for a reachable cluster with no pods.)
   for (const { mod } of modules) {
     const st = await mod.status({ clusterName: 'nonexistent-cluster' });
-    assert.strictEqual(st.installed, false);
+    // CDE-9: Helm-status modules report installed:null when Unknown;
+    // legacy pod-count modules report false. Never true offline.
+    assert.ok(st.installed === null || st.installed === false,
+      `installed must be null (Unknown) or false offline, got ${st.installed}`);
     assert.strictEqual(st.reachable, false);
     assert.strictEqual(st.status, 'Unknown (cluster unreachable or context unresolved)');
   }

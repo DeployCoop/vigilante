@@ -43,7 +43,7 @@ export async function POST(req: NextRequest) {
   try {
     const parsed = await readJsonBodyWithLimit(req, 512 * 1024, { allowInvalidJson: true });
     if (parsed.response) return parsed.response;
-    const body = (parsed.body ?? {}) as Record<string, any>;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
     const action = body.action || 'validate';
 
     if (action === 'generate') {

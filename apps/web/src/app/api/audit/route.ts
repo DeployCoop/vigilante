@@ -88,7 +88,7 @@ export async function POST(request: Request) {
     // CDE-16: streaming byte cap (chunked bodies bypass declared length).
     const parsed = await readJsonBodyWithLimit(request, 65536);
     if (parsed.response) return parsed.response;
-    const body = parsed.body as Record<string, any>;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
 
     const { targetPath: rawTarget = '.', failOn = 'HIGH' } = body ?? {};
     if (!FAIL_ON_LEVELS.has(String(failOn).toUpperCase())) {

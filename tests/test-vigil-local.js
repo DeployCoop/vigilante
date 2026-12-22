@@ -74,12 +74,20 @@ assert.ok(valuesArgs.length >= 2, 'resolveChartValuesArgs must produce Helm -f f
 assert.strictEqual(valuesArgs[0], '-f');
 console.log('✔ Test 6 passed: resolveChartValuesArgs successfully templated vigil-local values.');
 
-// Test 7: Status method structure
+// Test 7: Status method structure.
+// CDE-9 honest contract: installed is boolean when the cluster state is
+// known, null when Unknown (cluster unreachable / context unresolved) —
+// never a fabricated false/'Not Installed' for an unreachable cluster.
 const statusResult = await moduleInstance.status({ domain: 'vigilante.local', clusterName: 'vigilante-dev' });
 assert.strictEqual(statusResult.id, 'vigil-local');
 assert.strictEqual(statusResult.name, 'Vigil AI SOC (Local Source / Dev)');
-assert.ok(typeof statusResult.installed === 'boolean');
+assert.ok(typeof statusResult.installed === 'boolean' || statusResult.installed === null,
+  `installed must be boolean or null (Unknown), got ${statusResult.installed}`);
+if (statusResult.installed === null) {
+  assert.strictEqual(statusResult.reachable, false);
+  assert.strictEqual(statusResult.status, 'Unknown (cluster unreachable or context unresolved)');
+}
 assert.ok(Array.isArray(statusResult.endpoints));
-console.log('✔ Test 7 passed: status() returned standard module health structure.');
+console.log('✔ Test 7 passed: status() returned standard module health structure (installed boolean|null).');
 
 console.log('\n🎉 All Vigil Local Checkout Module (vigil-local) tests passed successfully!\n');

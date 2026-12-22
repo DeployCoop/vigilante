@@ -39,7 +39,7 @@ export async function POST(req: NextRequest) {
     // viewer need not trigger; keeping write is the fail-closed side.
     const parsed = await readJsonBodyWithLimit(req, 512 * 1024);
     if (parsed.response) return parsed.response;
-    const body = (parsed.body ?? {}) as Record<string, any>;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
 
     if (typeof body.raw === 'string') {
       const parsedRules = parseFalcoRulesYaml(body.raw);

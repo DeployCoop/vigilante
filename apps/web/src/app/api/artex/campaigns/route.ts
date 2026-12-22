@@ -63,20 +63,20 @@ export async function POST(req: Request) {
     // CDE-16: streaming byte cap (chunked bodies bypass declared length).
     const parsed = await readJsonBodyWithLimit(req, 65536);
     if (parsed.response) return parsed.response;
-    const body = parsed.body as Record<string, any>;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
     if (body?.approvalMode === 'auto') {
       const autoDenied = await authorizeRequest(req, 'artex:auto', { moduleId: 'artex' });
       if (autoDenied) return autoDenied;
     }
-    const parsed = CreateCampaignSchema.safeParse(body);
-    if (!parsed.success) {
+    const campaignParsed = CreateCampaignSchema.safeParse(body);
+    if (!campaignParsed.success) {
       return NextResponse.json(
-        { success: false, error: 'Invalid campaign parameters', issues: parsed.error.issues },
+        { success: false, error: 'Invalid campaign parameters', issues: campaignParsed.error.issues },
         { status: 400 }
       );
     }
 
-    const campaign = await createArtexCampaign(parsed.data);
+    const campaign = await createArtexCampaign(campaignParsed.data);
     return NextResponse.json({ success: true, campaign }, { status: 201 });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : '';
