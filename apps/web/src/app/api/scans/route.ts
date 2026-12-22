@@ -57,13 +57,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Invalid target' }, { status: 400 });
     }
 
-    const parsed = parseNmapXml(xmlContent);
+    const scan = parseNmapXml(xmlContent);
     const filename = `scan-${Date.now()}.xml`;
     await saveEvidenceFile(target, 'scanner', filename, xmlContent);
 
     return NextResponse.json({
       success: true,
-      scan: parsed,
+      scan,
       filename
     });
   } catch (err: unknown) {

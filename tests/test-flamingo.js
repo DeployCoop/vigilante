@@ -53,7 +53,10 @@ async function runTests() {
   const valuesData = yamlLoad(await fs.readFile(path.join(chartDir, 'values.yaml'), 'utf8'));
   assert.strictEqual(valuesData.image.repository, 'ghcr.io/joshuacox/flamingo');
   assert.strictEqual(valuesData.image.tag, 'latest');
-  assert.strictEqual(valuesData.securityContext.capabilities.add[0], 'NET_BIND_SERVICE');
+  // FG-4: no added capabilities (privileged ports via sysctl instead).
+  assert.deepStrictEqual(valuesData.securityContext.capabilities.drop, ['ALL']);
+  assert.strictEqual(valuesData.securityContext.capabilities.add, undefined);
+  assert.strictEqual(valuesData.ingress.enabled, false);
   assert.strictEqual(valuesData.config.protocols, 'ssh,snmp,ldap,http,dns,ftp');
   assert.strictEqual(valuesData.ingress.hosts[0].host, 'flamingo.vigilante.local');
 
