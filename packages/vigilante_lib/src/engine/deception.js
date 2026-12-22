@@ -425,26 +425,46 @@ export async function triggerCanaryAlarm(canaryTrip, options = {}) {
 
   // If autoIsolate is enabled and we have a valid pod name, isolate pod via SOAR
   if (autoIsolate && canaryTrip.sourcePod && canaryTrip.sourcePod !== 'unknown-workload') {
-    try {
-      const containment = await isolatePod(canaryTrip.sourcePod, canaryTrip.namespace || 'default', {
-        reason: `Canary honeypot trip on ${canaryTrip.canaryName}`,
-        source: 'canary-kube'
-      });
-      // Honest status (R01): CONTAINED only when the NetworkPolicy was
-      // actually applied; a staged record is STAGED, not contained.
+    // isolatePod refuses ambient-context containment: it throws before
+    // staging any record when no clusterName/provider is supplied (pinned
+    // by test-soar). A canary trip carries no cluster identity on its own,
+    // so thread it through when the caller or the trip names one. With no
+    // cluster known there is no cluster to isolate against, so the action
+    // is STAGED — nothing applied, nothing claimed — not FAILED, which is
+    // reserved for a real attempt against a named cluster that errored.
+    const clusterName = options.clusterName || canaryTrip.clusterName || null;
+    const provider = options.provider || canaryTrip.provider || null;
+    if (!clusterName || !provider) {
       alarmRecord.soarAction = {
         action: 'ISOLATE_POD',
-        containmentId: containment.containmentId,
-        status: containment.appliedToCluster === true ? 'CONTAINED' : 'STAGED',
-        appliedToCluster: containment.appliedToCluster === true
+        status: 'STAGED',
+        appliedToCluster: false,
+        error: 'No cluster context for canary trip — isolation staged, not applied.'
       };
-      logger.info('CANARY', `SOAR pod containment ${containment.appliedToCluster === true ? 'applied' : 'staged'}: ${containment.containmentId}`);
-    } catch (err) {
-      alarmRecord.soarAction = {
-        action: 'ISOLATE_POD',
-        status: 'FAILED',
-        error: err.message
-      };
+    } else {
+      try {
+        const containment = await isolatePod(canaryTrip.sourcePod, canaryTrip.namespace || 'default', {
+          clusterName,
+          provider,
+          reason: `Canary honeypot trip on ${canaryTrip.canaryName}`,
+          source: 'canary-kube'
+        });
+        // Honest status (R01): CONTAINED only when the NetworkPolicy was
+        // actually applied; a staged record is STAGED, not contained.
+        alarmRecord.soarAction = {
+          action: 'ISOLATE_POD',
+          containmentId: containment.containmentId,
+          status: containment.appliedToCluster === true ? 'CONTAINED' : 'STAGED',
+          appliedToCluster: containment.appliedToCluster === true
+        };
+        logger.info('CANARY', `SOAR pod containment ${containment.appliedToCluster === true ? 'applied' : 'staged'}: ${containment.containmentId}`);
+      } catch (err) {
+        alarmRecord.soarAction = {
+          action: 'ISOLATE_POD',
+          status: 'FAILED',
+          error: err.message
+        };
+      }
     }
   } else if (autoIsolate && canaryTrip.sourceIp) {
     try {

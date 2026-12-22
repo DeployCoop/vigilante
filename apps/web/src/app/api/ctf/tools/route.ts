@@ -107,7 +107,7 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      const result = rsaWeakPrimes({ n, e, method });
+      const result = rsaWeakPrimes({ n: String(n), e: String(e), method: String(method) });
       return NextResponse.json({ ...result, success: true, tool });
     }
 

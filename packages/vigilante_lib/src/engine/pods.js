@@ -96,6 +96,8 @@ export function computePodStatus(pod) {
  * @param {Object} options
  * @param {string} [options.clusterName]
  * @param {string} [options.namespace]
+ * @param {string|null} [options.provider]
+ * @param {NodeJS.ProcessEnv} [options.kubeEnv]
  * @returns {Promise<Array<Object>>}
  * @throws {Error} When the kubectl query fails. A failed query is not an
  * empty cluster: callers must distinguish the throw from a genuinely
