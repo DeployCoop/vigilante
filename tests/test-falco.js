@@ -234,6 +234,17 @@ async function runTests() {
   assert(mcpServer, 'MCP server instance must be created');
   console.log('✔ Test 12 passed: MCP Server successfully exposes Falco runtime tools and resources.');
 
+  // CDE-8: unknown/missing priority is UNKNOWN, attribution stays null.
+  const unknownPri = parseFalcoEvent({ rule: 'X', priority: 'Bogus', output_fields: {} });
+  assert.strictEqual(unknownPri.severity, 'UNKNOWN');
+  assert.strictEqual(unknownPri.user, null);
+  assert.strictEqual(unknownPri.namespace, null);
+  const plainText = parseFalcoEvent('unparseable plain text');
+  assert.strictEqual(plainText.severity, 'UNKNOWN');
+  assert.strictEqual(plainText.user, null);
+  assert.ok(plainText.parseError);
+  console.log('✔ Test 13 passed: parseFalcoEvent UNKNOWN severity, null attribution (CDE-8).');
+
   console.log('\n🎉 All Falco eBPF Runtime Threat Sensor & Behavioral Engine tests passed successfully!\n');
 }
 

@@ -221,3 +221,87 @@ test('CTF Client: sealSolveEvidence and generateSignedWriteup contract fields & 
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+// --- B5 (CDE-10..23) -------------------------------------------------------
+
+import fsSync from 'node:fs';
+import { ensurePrivateDir, writePrivateFile } from '../packages/vigilante_lib/src/engine/config.js';
+import { carveFilesFromPayload } from '../packages/vigilante_lib/src/engine/forensics.js';
+
+const readSource = (rel) => fsSync.readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+test('CDE-22: ensurePrivateDir/writePrivateFile tighten pre-existing 0755/0644', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-perms-test-'));
+  try {
+    const dir = path.join(tmpDir, 'records');
+    await fs.mkdir(dir, { mode: 0o755 });
+    await fs.chmod(dir, 0o755);
+    await ensurePrivateDir(dir);
+    assert.equal(fsSync.statSync(dir).mode & 0o777, 0o700);
+
+    const file = path.join(dir, 'scan.json');
+    await fs.writeFile(file, '{}', { mode: 0o644 });
+    await fs.chmod(file, 0o644);
+    await writePrivateFile(file, '{"ok":true}', 'utf8');
+    assert.equal(fsSync.statSync(file).mode & 0o777, 0o600);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CDE-22: carved forensic files are 0600 in a 0700 dir', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-carve-test-'));
+  try {
+    const outDir = path.join(tmpDir, 'carve');
+    const payload = 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename="note.txt"\r\n\r\nhello';
+    const carved = await carveFilesFromPayload(payload, { outputDir: outDir });
+    assert.equal(carved.length, 1);
+    assert.equal(fsSync.statSync(outDir).mode & 0o777, 0o700);
+    assert.equal(fsSync.statSync(carved[0].filePath).mode & 0o777, 0o600);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CDE-10/11: events stream and nastymap fabricate nothing', () => {
+  const stream = readSource('../apps/web/src/app/api/events/stream/route.ts');
+  assert.equal(stream.includes('Terminal Shell Spawned'), false);
+  assert.equal(stream.includes('event: telemetry'), false);
+  assert.match(stream, /synthetic: true/);
+  assert.match(stream, /dataSource: 'none'/);
+
+  const topology = readSource('../apps/web/src/app/api/nastymap/topology/route.ts');
+  assert.equal(topology.includes('vault-db'), false);
+  assert.equal(topology.includes('c2-threat-relay'), false);
+  assert.match(topology, /Scan not found' \}, \{ status: 404 \}/);
+  assert.match(topology, /dataSource: 'none'/);
+});
+
+test('CDE-13/16: values content gated to cluster:write, streaming body cap', () => {
+  const values = readSource('../apps/web/src/app/api/values/route.ts');
+  assert.match(values, /checkPermission\(request, 'cluster:write'\)/);
+  assert.match(values, /valuesKeysOnly/);
+  assert.match(values, /readJsonBodyWithLimit/);
+  assert.equal(values.includes("headers.get('content-length')"), false);
+});
+
+test('CDE-21/23: CLI secrets off argv, unknown commands exit 1, demo labelled', () => {
+  const bin = readSource('../apps/ink/bin/vigilante.js');
+  assert.match(bin, /VIGILANTE_CTF_TEAM_TOKEN/);
+  assert.match(bin, /VIGILANTE_CTF_FLAG/);
+  assert.equal(/cli\.flags\.token \|\| cli\.input\[3\] \|\|/.test(bin), false);
+  assert.match(bin, /Unknown command: \$\{command\}/);
+  assert.match(bin, /cli\.showHelp\(1\)/);
+  assert.match(bin, /\[synthetic demo\] Hardcoded sample intervals/);
+  assert.match(bin, /process\.exit\(subCommand \? 1 : 0\)/);
+});
+
+test('CDE-20: Ink destructive keys arm confirmation instead of executing', () => {
+  const instances = readSource('../apps/ink/src/ui/InstancesView.js');
+  assert.match(instances, /pendingDelete/);
+  assert.match(instances, /setPendingDelete\(selectedInstance\)/);
+  const modules = readSource('../apps/ink/src/ui/ModulesView.js');
+  assert.match(modules, /pendingDestructive/);
+  assert.match(modules, /setPendingDestructive\(\{ kind: 'uninstall'/);
+  assert.match(modules, /setPendingDestructive\(\{ kind: 'reset'/);
+});

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createVigilanteMcpServer } from '../src/mcp/server.js';
+import { createVigilanteMcpServer, redactMcpSecrets } from '../src/mcp/server.js';
 import { saveEvidenceFile } from '../src/engine/evidence.js';
 
 // CTF flag derivation fails closed without an operator-configured secret;
@@ -147,10 +147,11 @@ async function runTests() {
   }
   console.log('✔ Test 7 passed: list_evidence tool discovered evidence vault hierarchy.');
 
-  // Test 8: Call Tool: run_diagnostic (ping)
+  // Test 8: Call Tool: run_diagnostic (ping). AB-13: active probing is
+  // confirm-gated, so confirm is supplied here.
   const pingRes = await client.callTool({
     name: 'run_diagnostic',
-    arguments: { tool: 'ping', host: '127.0.0.1', count: 1 }
+    arguments: { tool: 'ping', host: '127.0.0.1', count: 1, confirm: true }
   });
   const parsedPing = JSON.parse(pingRes.content[0].text);
   if (parsedPing.diagnostic !== 'ping' || !parsedPing.result) {
@@ -324,7 +325,20 @@ async function runTests() {
     'run_openvas_scan', 'run_triage_capture',
     'run_threat_simulation', 'run_dynamic_adversary_simulation', 'replay_pcap',
     'broadcast_mesh_threat', 'opencti_create_indicator', 'opencti_push_stix',
-    'ingest_bloodhound_data', 'artex_start_campaign'
+    'ingest_bloodhound_data', 'artex_start_campaign', 'get_openvas_credentials',
+    'vigil_sync_ldap_users',
+    // AB-12 sensitive-read tier
+    'export_rakp_hashes', 'list_canary_tokens', 'get_pod_logs', 'describe_pod',
+    'query_security_datalake', 'get_oob_scan_details',
+    'artex_status', 'artex_list_projects', 'artex_list_campaigns',
+    // AB-13 active/mutating tier
+    'run_diagnostic', 'run_ad_sla_check', 'opencti_sync_indicators',
+    'append_audit_ledger', 'export_rfc3161_evidence_pack',
+    'inspect_process_memory', 'scan_process_yara', 'scan_kernel_rootkits',
+    'run_pipeline_audit',
+    // AB-13 conditionally gated (writing mode only)
+    'get_host_dossier', 'generate_mitre_report', 'generate_kspm_scorecard',
+    'run_purple_simulation'
   ];
   const toolsByName = new Map(tools.map(t => [t.name, t]));
   for (const toolName of destructiveTools) {
@@ -341,14 +355,14 @@ async function runTests() {
   if (toolsByName.get('list_hosts')?.inputSchema?.properties?.confirm) {
     throw new Error('Read-only tool list_hosts must not declare a confirm argument');
   }
-  console.log(`✔ Test 20 passed: all ${destructiveTools.length} destructive tools declare confirm in the listing.`);
+  console.log(`✔ Test 20 passed: all ${destructiveTools.length} gated tools (destructive + sensitive-read + active/mutating + conditional) declare confirm in the listing.`);
 
   // Test 21 (R10): query_security_datalake rejects non-SELECT SQL, and
   // accepts a plain SELECT (empty lake returns zero rows, not an error).
   try {
     await client.callTool({
       name: 'query_security_datalake',
-      arguments: { sql: 'DROP TABLE security_events' }
+      arguments: { sql: 'DROP TABLE security_events', confirm: true }
     });
     throw new Error('query_security_datalake must reject DROP TABLE');
   } catch (err) {
@@ -357,7 +371,7 @@ async function runTests() {
   try {
     await client.callTool({
       name: 'query_security_datalake',
-      arguments: { sql: "SELECT * FROM security_events WHERE indicator = 'x'; DELETE FROM security_events" }
+      arguments: { sql: "SELECT * FROM security_events WHERE indicator = 'x'; DELETE FROM security_events", confirm: true }
     });
     throw new Error('query_security_datalake must reject multi-statement SQL');
   } catch (err) {
@@ -365,7 +379,7 @@ async function runTests() {
   }
   const selectRes = await client.callTool({
     name: 'query_security_datalake',
-    arguments: { sql: 'SELECT count(*) as total FROM security_events' }
+    arguments: { sql: 'SELECT count(*) as total FROM security_events', confirm: true }
   });
   const parsedSelect = JSON.parse(selectRes.content[0].text);
   if (!Array.isArray(parsedSelect.rows)) {
@@ -463,6 +477,110 @@ async function runTests() {
     throw new Error('broadcast_mesh_threat must report NOT_SENT per peer');
   }
   console.log('✔ Test 24 passed: broadcast_mesh_threat reports local-only delivery honestly.');
+
+  // Test 25 (AB-12/AB-13): every sensitive-read and active/mutating tool
+  // is rejected without confirm, before its handler runs (so no engine
+  // call happens and this is safe to assert for all of them).
+  const newlyGatedTools = [
+    'export_rakp_hashes', 'list_canary_tokens', 'get_pod_logs', 'describe_pod',
+    'query_security_datalake', 'get_oob_scan_details',
+    'artex_status', 'artex_list_projects', 'artex_list_campaigns',
+    'run_diagnostic', 'run_ad_sla_check', 'opencti_sync_indicators',
+    'append_audit_ledger', 'export_rfc3161_evidence_pack',
+    'inspect_process_memory', 'scan_process_yara', 'scan_kernel_rootkits',
+    'run_pipeline_audit'
+  ];
+  for (const toolName of newlyGatedTools) {
+    const res = await client.callTool({ name: toolName, arguments: {} });
+    const text = res.content[0]?.text || '';
+    if (!res.isError || !text.includes(toolName) || !text.includes('confirm: true')) {
+      throw new Error(`${toolName} without confirm must be gate-rejected, got: ${text}`);
+    }
+  }
+  console.log(`✔ Test 25 passed: all ${newlyGatedTools.length} sensitive-read/active tools reject calls without confirm.`);
+
+  // Test 26 (AB-13): conditional gates — writing modes need confirm,
+  // plain modes and opt-in-save defaults do not write.
+  for (const [toolName, args] of [
+    ['get_host_dossier', { target: '127.0.0.1', refresh: true }],
+    ['generate_mitre_report', { saveEvidence: true }],
+    ['generate_kspm_scorecard', { saveEvidence: true }],
+    ['run_purple_simulation', { saveReport: true }]
+  ]) {
+    const res = await client.callTool({ name: toolName, arguments: args });
+    if (!res.isError || !(res.content[0]?.text || '').includes('confirm: true')) {
+      throw new Error(`${toolName} writing mode without confirm must be gate-rejected`);
+    }
+  }
+  const mitreDefaultRes = await client.callTool({
+    name: 'generate_mitre_report',
+    arguments: {}
+  });
+  if (!mitreDefaultRes.content[0]?.text?.includes('MITRE ATT&CK')) {
+    throw new Error('generate_mitre_report default (no save) must return the report ungated');
+  }
+  console.log('✔ Test 26 passed: refresh/save modes are confirm-gated; report generation defaults to no-save.');
+
+  // Test 27 (AB-12): config resource + redactor never expose secrets.
+  const redactedFixture = redactMcpSecrets({
+    defaults: { clusterName: 'vigilante-dev', clusterProvider: 'k3s' },
+    llm: { anthropic: { apiKey: 'sk-fixture-not-a-real-key-1234567890' } },
+    ctf: { flagSecret: 'fixture-flag-secret' },
+    ledger: { signingSecret: 'fixture-signing-secret' },
+    nested: [{ password: 'fixture-password', hashPresent: true, totalRakpHashes: 3 }],
+    note: 'Authorization: Bearer fixturetokenvalue1234567890'
+  });
+  const fixtureText = JSON.stringify(redactedFixture);
+  for (const leaked of ['sk-fixture', 'fixture-flag-secret', 'fixture-signing-secret', 'fixture-password', 'fixturetokenvalue']) {
+    if (fixtureText.includes(leaked)) throw new Error(`redactMcpSecrets leaked: ${leaked}`);
+  }
+  if (redactedFixture.defaults.clusterName !== 'vigilante-dev'
+      || redactedFixture.nested[0].hashPresent !== true
+      || redactedFixture.nested[0].totalRakpHashes !== 3) {
+    throw new Error('redactMcpSecrets must preserve non-secret values, presence flags, and counts');
+  }
+  const cfgRes = await client.readResource({ uri: 'vigilante://config' });
+  const cfgText = cfgRes.contents[0].text;
+  const cfgParsed = JSON.parse(cfgText);
+  if (cfgParsed.redacted !== true) throw new Error('config resource must declare redaction');
+  const secretKeyRe = /(api[-_]?key|secret|token|password|credential)/i;
+  const walk = (v, k = '') => {
+    if (typeof v === 'string' && v !== '' && v !== '[REDACTED]' && secretKeyRe.test(k)) {
+      throw new Error(`config resource exposes a secret-named value at key: ${k}`);
+    }
+    if (Array.isArray(v)) v.forEach((item) => walk(item, k));
+    else if (v && typeof v === 'object') Object.entries(v).forEach(([key, val]) => walk(val, key));
+  };
+  walk(cfgParsed.config);
+  console.log('✔ Test 27 passed: config resource and redactor expose no secret values.');
+
+  // Test 28 (AB-12): raw evidence resource is metadata-only by default,
+  // and the operator allowlist refuses gated tools even with confirm.
+  await saveEvidenceFile('mcp-test-net', '127.0.0.1', 'gate_test.txt', 'raw evidence body that must not leak');
+  const rawRes = await client.readResource({
+    uri: 'vigilante://evidence/mcp-test-net/127.0.0.1/gate_test.txt'
+  });
+  const rawText = rawRes.contents[0].text;
+  if (rawText.includes('must not leak')) {
+    throw new Error('raw evidence resource must not return file content by default');
+  }
+  const rawMeta = JSON.parse(rawText);
+  if (rawMeta.redacted !== true || !rawMeta.sha256 || typeof rawMeta.bytes !== 'number') {
+    throw new Error(`raw evidence resource must return metadata, got: ${rawText}`);
+  }
+  process.env.VIGILANTE_MCP_GATED_TOOL_ALLOWLIST = 'isolate_workload';
+  try {
+    const refused = await client.callTool({
+      name: 'export_rakp_hashes',
+      arguments: { confirm: true }
+    });
+    if (!refused.isError || !(refused.content[0]?.text || '').includes('allowlist')) {
+      throw new Error('operator allowlist must refuse non-listed gated tools even with confirm: true');
+    }
+  } finally {
+    delete process.env.VIGILANTE_MCP_GATED_TOOL_ALLOWLIST;
+  }
+  console.log('✔ Test 28 passed: raw evidence is metadata-only; operator allowlist overrides confirm.');
 
   await client.close();
   console.log('🎉 All Model Context Protocol (MCP) Server tests passed successfully!');

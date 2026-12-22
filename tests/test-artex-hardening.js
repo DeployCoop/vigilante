@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateArtexUrl, createArtexCampaign, sanitizeTerminalText, summarizeArtexFindings } from '../packages/vigilante_lib/src/engine/artex.js';
 import { ROLE_PERMISSIONS } from '../packages/vigilante_lib/src/engine/authz.js';
-import { scanProcessMemory, generateYaraMemoryReport } from '../packages/vigilante_lib/src/engine/yarascan.js';
+import { compileYaraRule, scanProcessMemory, generateYaraMemoryReport } from '../packages/vigilante_lib/src/engine/yarascan.js';
 import { publicChallengeTemplates } from '../packages/vigilante_lib/src/engine/kctf.js';
 
 test('artex:run/auto are owner/admin only, never webhook/operator/viewer', () => {
@@ -61,7 +61,16 @@ test('yarascan never reports CLEAN without scanning (V34)', async () => {
   assert.equal(missing.bytesScanned, 0);
   assert.equal(generateYaraMemoryReport(missing).summary.status, 'UNKNOWN');
   assert.equal(generateYaraMemoryReport({}).summary.status, 'UNKNOWN');
-  const clean = await scanProcessMemory(1, [], { memoryBuffer: Buffer.from('hello') });
+  // CDE-6: zero rules applied is UNKNOWN, never CLEAN; buffer flagged.
+  const zeroRules = await scanProcessMemory(1, [], { memoryBuffer: Buffer.from('hello') });
+  assert.equal(zeroRules.status, 'UNKNOWN');
+  assert.equal(zeroRules.rulesApplied, 0);
+  assert.equal(zeroRules.memorySource, 'caller-supplied-buffer');
+  assert.equal(zeroRules.pidAttribution, 'unverified');
+  const rule = compileYaraRule({
+    name: 'r', strings: [{ id: '$a', type: 'text', value: 'needle' }], condition: 'any of them'
+  });
+  const clean = await scanProcessMemory(1, [rule], { memoryBuffer: Buffer.from('hello') });
   assert.equal(clean.status, 'CLEAN');
   assert.equal(clean.bytesScanned, 5);
 });

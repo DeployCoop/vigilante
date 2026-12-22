@@ -130,16 +130,16 @@ async function runTests() {
   mockRegistry.register({
     id: 'mock-reset-mod',
     name: 'Mock Reset Module',
-    async uninstall({ deleteNamespace }) {
-      resetPhases.push(`uninstall(deleteNamespace=${deleteNamespace})`);
+    async uninstall({ deleteNamespace, provider }) {
+      resetPhases.push(`uninstall(deleteNamespace=${deleteNamespace},provider=${provider})`);
     },
-    async install({ domain }) {
-      resetPhases.push(`install(domain=${domain})`);
+    async install({ domain, provider, options }) {
+      resetPhases.push(`install(domain=${domain},provider=${provider},optionsProvider=${options?.provider})`);
     }
   });
 
-  await mockRegistry.resetModule({ moduleId: 'mock-reset-mod', domain: 'test.local' });
-  if (resetPhases.length !== 2 || resetPhases[0] !== 'uninstall(deleteNamespace=false)' || resetPhases[1] !== 'install(domain=test.local)') {
+  await mockRegistry.resetModule({ moduleId: 'mock-reset-mod', domain: 'test.local', provider: 'k3s' });
+  if (resetPhases.length !== 2 || resetPhases[0] !== 'uninstall(deleteNamespace=false,provider=k3s)' || resetPhases[1] !== 'install(domain=test.local,provider=k3s,optionsProvider=k3s)') {
     throw new Error(`resetModule unexpected phase sequence: ${JSON.stringify(resetPhases)}`);
   }
   console.log('✔ Test 7 passed: resetModule executes two-phase teardown and reinstall cleanly.');
@@ -180,18 +180,18 @@ async function runTests() {
       throw new Error('kubectl unreachable');
     }
   });
-  const statuses = await statusRegistry.getModuleStatuses('cluster-x', 'example.local');
+  const statuses = await statusRegistry.getModuleStatuses('cluster-x', 'example.local', 'k3s');
   if (statuses.length !== 2) {
     throw new Error(`Expected 2 module statuses, got ${statuses.length}`);
   }
   if (statuses[0].id !== 'healthy' || statuses[0].status !== 'running' || statuses[0].installed !== true) {
     throw new Error(`Healthy module status not passed through: ${JSON.stringify(statuses[0])}`);
   }
-  if (statuses[1].id !== 'broken' || statuses[1].status !== 'error' || statuses[1].installed !== false || !String(statuses[1].details).includes('kubectl unreachable')) {
-    throw new Error(`Broken module must degrade to an error entry, got: ${JSON.stringify(statuses[1])}`);
+  if (statuses[1].id !== 'broken' || statuses[1].status !== 'Unknown' || statuses[1].installed !== null || !String(statuses[1].details).includes('kubectl unreachable')) {
+    throw new Error(`Broken module must degrade to Unknown/installed:null, got: ${JSON.stringify(statuses[1])}`);
   }
-  if (!seenContext || seenContext.clusterName !== 'cluster-x' || seenContext.domain !== 'example.local') {
-    throw new Error(`status() must receive { clusterName, domain }, got: ${JSON.stringify(seenContext)}`);
+  if (!seenContext || seenContext.clusterName !== 'cluster-x' || seenContext.domain !== 'example.local' || seenContext.provider !== 'k3s') {
+    throw new Error(`status() must receive { clusterName, domain, provider }, got: ${JSON.stringify(seenContext)}`);
   }
   if (typeof globalModuleRegistry.getModuleStatuses !== 'function') {
     throw new Error('globalModuleRegistry must expose getModuleStatuses for the /api/status route');

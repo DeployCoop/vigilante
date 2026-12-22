@@ -17,6 +17,9 @@ async function runTests() {
   assert.ok(graph.edges.length >= 8, 'Default graph must contain at least 8 edges');
   assert.ok(graph.adjacency instanceof Map, 'Adjacency list must be a Map');
   assert.strictEqual(graph.stats.crownJewels, 3, 'Must identify 3 Crown Jewel targets');
+  // CDE-7: default graph is invented and must be flagged.
+  assert.strictEqual(graph.synthetic, true);
+  assert.strictEqual(graph.dataSource, 'default-simulated-graph');
   console.log(`✔ Test 1 passed: buildCompositeAttackGraph initialized graph with ${graph.nodes.length} nodes and ${graph.edges.length} edges.`);
 
   // Test 2: Custom Multi-Source Telemetry Ingestion

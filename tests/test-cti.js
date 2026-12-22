@@ -25,14 +25,21 @@ async function runTests() {
   const feodo = await syncFeodoTrackerC2();
   assert(feodo && typeof feodo.count === 'number');
   assert(Array.isArray(feodo.indicators) && feodo.indicators.length > 0);
-  assert(feodo.source === 'abuse.ch Feodo Tracker');
+  // FG-14: source is honest — sample fallback must not claim the feed.
+  assert(feodo.feed === 'abuse.ch Feodo Tracker');
+  assert(feodo.synthetic === (feodo.dataSource === 'sample'));
+  if (feodo.synthetic) assert(feodo.source.includes('sample'));
+  else assert(feodo.source === 'abuse.ch Feodo Tracker');
   console.log(`✔ Test 1 passed: syncFeodoTrackerC2 synced ${feodo.count} C2 indicators.`);
 
   // Test 2: URLhaus Malicious URLs Sync
   const urlhaus = await syncUrlhausThreats();
   assert(urlhaus && typeof urlhaus.count === 'number');
   assert(Array.isArray(urlhaus.indicators) && urlhaus.indicators.length > 0);
-  assert(urlhaus.source === 'abuse.ch URLhaus');
+  assert(urlhaus.feed === 'abuse.ch URLhaus');
+  assert(urlhaus.synthetic === (urlhaus.dataSource === 'sample'));
+  if (urlhaus.synthetic) assert(urlhaus.source.includes('sample'));
+  else assert(urlhaus.source === 'abuse.ch URLhaus');
   console.log(`✔ Test 2 passed: syncUrlhausThreats synced ${urlhaus.count} malicious threat indicators.`);
 
   // Test 3: Match CTI Indicators against incoming traffic
@@ -45,6 +52,8 @@ async function runTests() {
   assert(c2Hit, `Must find hit for known C2 ${knownC2}`);
   assert(c2Hit.severity === 'CRITICAL');
   assert(c2Hit.type === 'C2_IP');
+  // FG-14: a sample-derived hit is flagged, never presented as feed data.
+  assert.strictEqual(c2Hit.synthetic, feodo.synthetic);
 
   const benignHit = matches.find(m => m.indicator === '8.8.8.8');
   assert(!benignHit, 'Benign IP 8.8.8.8 must not trigger a hit');
@@ -61,6 +70,10 @@ async function runTests() {
   if (rules.source === 'remote') {
     assert.strictEqual(rules.status, 'synced');
     assert.strictEqual(rules.validated, true);
+  } else if (rules.source === 'last-good') {
+    // FG-13: failed download kept the previous validated ruleset.
+    assert.strictEqual(rules.status, 'fallback');
+    assert.strictEqual(rules.keptLastGood, true);
   } else {
     assert.strictEqual(rules.source, 'baseline');
     assert.strictEqual(rules.status, 'fallback');
@@ -74,11 +87,21 @@ async function runTests() {
     '',
     'alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:"ET TEST Rule"; content:"evil"; sid:2000001; rev:1;)',
     'drop udp any any -> any 53 (msg:"ET TEST DNS Rule"; sid:2000002; rev:1;)',
-    'var HOME_NET [10.0.0.0/8,192.168.0.0/16]',
+    '# var lines are restricted unpinned (FG-13), see below',
     'alert tcp any any -> any [80,443] (msg:"ET MULTI \\',
     '  content:\\"x\\"; sid:2000003; rev:1;)'
   ].join('\n');
-  assert.deepStrictEqual(validateSuricataRulesContent(validRules), [], 'Real ET-style rules, comments, var lines, and continuations must validate');
+  assert.deepStrictEqual(validateSuricataRulesContent(validRules), [], 'Real ET-style rules, comments, and continuations must validate');
+  // FG-13: pass/var are rejected in an unpinned ruleset, allowed pinned.
+  assert.deepStrictEqual(
+    validateSuricataRulesContent('pass tcp any any -> any any (msg:"w"; sid:9; rev:1;)\n'), [1],
+    'Unpinned pass rule must not validate');
+  assert.deepStrictEqual(
+    validateSuricataRulesContent('var HOME_NET [0.0.0.0/0]\n'), [1],
+    'Unpinned var definition must not validate');
+  assert.deepStrictEqual(
+    validateSuricataRulesContent('var HOME_NET [10.0.0.0/8]\n', { allowPassAndVar: true }), [],
+    'Pinned-vetted var definition validates');
   assert.deepStrictEqual(validateSuricataRulesContent(''), [1], 'Empty content must not validate');
   assert.deepStrictEqual(validateSuricataRulesContent('hello world\n'), [1], 'Garbage must not validate');
   assert.deepStrictEqual(
@@ -159,14 +182,16 @@ async function runTests() {
 
   // Test 8: R34 residual — malformed pin fails closed to baseline, with provenance
   const pinned = await updateSuricataRules({ expectedSha256: 'not-a-hash' });
-  assert.strictEqual(pinned.source, 'baseline', 'Malformed pin must never land remote rules');
+  // FG-13: baseline, or last-good if a validated remote ruleset exists.
+  assert(['baseline', 'last-good'].includes(pinned.source),
+    'Malformed pin must never land remote rules');
   assert.strictEqual(pinned.status, 'fallback');
   assert.strictEqual(pinned.validated, false);
   assert.strictEqual(pinned.pinConfigured, true);
   assert.strictEqual(pinned.pinMatched, false);
   assert(pinned.error && pinned.error.includes('malformed'), 'Error field must explain the pin failure');
   const provenance = JSON.parse(await fs.readFile(pinned.provenanceFile, 'utf8'));
-  assert.strictEqual(provenance.source, 'baseline');
+  assert.strictEqual(provenance.source, pinned.source);
   assert.strictEqual(provenance.sourceUrl, null);
   assert.strictEqual(provenance.attemptedSourceUrl, null, 'Malformed pin must fail before any download attempt');
   assert.strictEqual(provenance.sha256, pinned.sha256);
