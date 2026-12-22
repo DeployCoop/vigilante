@@ -6,7 +6,8 @@ import {
   evaluateAiAttackTelemetry
 } from 'vigilante_lib/engine/redairange.js';
 import { authorizeRequest } from '@/lib/authz';
-import { errorMessage, publicErrorMessage } from '@/lib/envelope';
+import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit, isSafeId, clampCount } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -40,15 +41,17 @@ export async function POST(req: NextRequest) {
   if (denied) return denied;
 
   try {
-    const body = await req.json().catch(() => ({}));
+    const parsed = await readJsonBodyWithLimit(req, 512 * 1024, { allowInvalidJson: true });
+    if (parsed.response) return parsed.response;
+    const body = (parsed.body ?? {}) as Record<string, any>;
     const action = body.action || 'validate';
 
     if (action === 'generate') {
-      if (!body.scenarioId) {
+      if (!isSafeId(body.scenarioId)) {
         return NextResponse.json({ success: false, error: 'scenarioId is required' }, { status: 400 });
       }
       const composeYaml = generateScenarioComposeYaml(body.scenarioId, {
-        port: body.port || null
+        port: body.port ? clampCount(body.port, 0, 1, 65535) : null
       });
       const validation = validateStackComposeYaml(composeYaml);
       return NextResponse.json({
@@ -60,19 +63,23 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'telemetry') {
-      if (!body.scenarioId) {
+      if (!isSafeId(body.scenarioId)) {
         return NextResponse.json({ success: false, error: 'scenarioId is required' }, { status: 400 });
       }
       const telemetry = evaluateAiAttackTelemetry(body.scenarioId);
       return NextResponse.json({ success: true, telemetry });
     }
 
+    if (body.rawYaml !== undefined && typeof body.rawYaml !== 'string') {
+      return NextResponse.json({ success: false, error: 'rawYaml must be a string' }, { status: 400 });
+    }
     const validation = validateStackComposeYaml(body.rawYaml || '');
+    // CDE-18: success placed last; validation fields cannot override it.
     return NextResponse.json({
-      success: true,
-      ...validation
+      ...validation,
+      success: true
     });
   } catch (err: unknown) {
-    return NextResponse.json({ success: false, error: errorMessage(err) }, { status: 400 });
+    return NextResponse.json({ success: false, error: publicErrorMessage(err, 'Invalid scenario input') }, { status: 400 });
   }
 }

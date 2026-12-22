@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getPodsWide } from 'vigilante_lib/engine/pods.js';
 import { loadConfig } from 'vigilante_lib/engine/config.js';
-import { resolveKubeContext } from 'vigilante_lib/engine/cluster.js';
+import { resolveKubeContext, getKubeExecutionEnv } from 'vigilante_lib/engine/cluster.js';
 import { execa } from 'execa';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
@@ -56,7 +56,8 @@ export async function GET(request: Request) {
     const clusterName = config.defaults?.clusterName || 'vigilante-dev';
 
     if (isPodAction) {
-      const targetCtx = await resolveKubeContext(clusterName, config.defaults?.clusterProvider);
+      const kubeEnv = getKubeExecutionEnv();
+      const targetCtx = await resolveKubeContext(clusterName, config.defaults?.clusterProvider, kubeEnv);
       if (!targetCtx) {
         // Fail closed: no context means kubectl would hit the ambient
         // cluster, which may not be the configured one.
@@ -72,7 +73,7 @@ export async function GET(request: Request) {
           ? ['logs', podName as string, '-n', namespace as string, '--tail=150', ...ctxArgs, ...(container ? ['-c', container] : [])]
           : ['describe', 'pod', podName as string, '-n', namespace as string, ...ctxArgs];
       try {
-        const { stdout } = await execa('kubectl', args);
+        const { stdout } = await execa('kubectl', args, { env: kubeEnv });
         return NextResponse.json({ success: true, output: stdout || '(No output returned)' });
       } catch (err: unknown) {
         // V41 failure honesty: a kubectl failure is not success with the
@@ -87,6 +88,8 @@ export async function GET(request: Request) {
 
     const pods = await getPodsWide({
       clusterName,
+      provider: config.defaults?.clusterProvider || null,
+      kubeEnv: getKubeExecutionEnv(),
       namespace: namespace === 'all' ? null : namespace
     });
 

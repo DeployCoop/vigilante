@@ -7,6 +7,7 @@ import {
 } from 'vigilante_lib/engine/forensics.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,6 +28,9 @@ export async function GET(req: Request) {
     return NextResponse.json({
       success: true,
       synthetic: false,
+      // Carved files are real; the TCP stream source is not wired.
+      dataSource: files.length > 0 ? 'carved-files' : 'none',
+      streamDataSource: 'none',
       files,
       streams,
       ladder
@@ -48,11 +52,11 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
-    const declared = Number(request.headers.get('content-length') || 0);
-    if (declared > 4 * 1024 * 1024) {
-      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
-    }
-    const body = await request.json();
+    // CDE-16: streaming byte cap (declared content-length alone is
+    // bypassed by chunked bodies).
+    const parsed = await readJsonBodyWithLimit(request, 4 * 1024 * 1024);
+    if (parsed.response) return parsed.response;
+    const body = parsed.body as Record<string, unknown>;
 
     const { payload } = body ?? {};
 
@@ -60,7 +64,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: false, error: 'Payload data is required' }, { status: 400 });
     }
 
-    const carved = await carveFilesFromPayload(payload);
+    const carved = await carveFilesFromPayload(payload as string);
     return NextResponse.json({
       success: true,
       carved

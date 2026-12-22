@@ -2,10 +2,15 @@ import { NextResponse } from 'next/server';
 import {
   loadAuthzStore,
   resolvePrincipalByToken,
+  resolvePrincipalByNameAndPassword,
   createSession,
   revokeSession,
   syncLdapPrincipal,
-  ensureBootstrapOwnerPrincipal
+  ensureBootstrapOwnerPrincipal,
+  BOOTSTRAP_OWNER_ID,
+  MIN_BOOTSTRAP_TOKEN_LENGTH,
+  MAX_SESSION_RENEWALS,
+  SESSION_ABSOLUTE_TTL_MS
 } from 'vigilante_lib/engine/authz.js';
 import {
   resolveVigilanteLdapConfig,
@@ -13,6 +18,7 @@ import {
 } from 'vigilante_lib/engine/authz-ldap.js';
 import {
   SESSION_COOKIE_NAME,
+  createAttemptLimiter,
   extractSessionId,
   recordAuthEvent,
   resolveAuthzContext,
@@ -24,50 +30,13 @@ import { apiError } from '@/lib/route-error';
 export const dynamic = 'force-dynamic';
 
 /**
- * Login rate limit (R24). In-memory, per client IP, failed attempts only.
- * Best-effort: per process, resets on restart. Successful logins clear the
- * counter; the check runs before any credential work, so a flood cannot burn
- * CPU on scrypt even with many principals in the store. Already-authenticated
- * callers (valid session/token) bypass it — they have already proved identity.
+ * Login rate limit (R24, CDE-14). Keyed on the peer address (forwarding
+ * headers only under VIGILANTE_TRUST_PROXY=1) — the old raw
+ * x-forwarded-for key was spoofable on a directly exposed server, and
+ * the map grew unboundedly on unique spoofed keys. Bounded + pruned
+ * via createAttemptLimiter. Failed attempts only; success clears.
  */
-const LOGIN_RATE_LIMIT_MAX = 10;
-const LOGIN_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
-const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function loginClientId(req: Request): string {
-  const forwarded = req.headers.get('x-forwarded-for');
-  if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return `ip:${first}`;
-  }
-  return 'ip:direct';
-}
-
-function loginAttemptsRemaining(req: Request): number {
-  const id = loginClientId(req);
-  const entry = loginAttempts.get(id);
-  if (!entry) return LOGIN_RATE_LIMIT_MAX;
-  if (Date.now() >= entry.resetAt) {
-    loginAttempts.delete(id);
-    return LOGIN_RATE_LIMIT_MAX;
-  }
-  return Math.max(0, LOGIN_RATE_LIMIT_MAX - entry.count);
-}
-
-function recordFailedLogin(req: Request): void {
-  const id = loginClientId(req);
-  const now = Date.now();
-  const entry = loginAttempts.get(id);
-  if (!entry || now >= entry.resetAt) {
-    loginAttempts.set(id, { count: 1, resetAt: now + LOGIN_RATE_LIMIT_WINDOW_MS });
-  } else {
-    entry.count += 1;
-  }
-}
-
-function clearFailedLogins(req: Request): void {
-  loginAttempts.delete(loginClientId(req));
-}
+const loginLimiter = createAttemptLimiter(10, 10 * 60 * 1000);
 
 /**
  * OpenLDAP { username, password } or Token/Password -> session exchange
@@ -83,9 +52,32 @@ export async function POST(req: Request) {
   const ctx = await resolveAuthzContext(req);
   let who = ctx.principal && !ctx.principal.disabled ? ctx.principal : null;
   let eventType = 'session_created';
+  // NEW-1: a session cookie alone may renew only within the absolute
+  // window from the original credential proof and a bounded number of
+  // times; the presented session is revoked on renewal so a stolen
+  // cookie cannot fork an indefinite chain. Fresh credentials (token /
+  // bootstrap / OIDC header, or a credential body below) start a new
+  // chain. Previously any authenticated caller got a fresh 12h session
+  // forever, and revoking the original did not kill renewals.
+  let renewal: { authAt: string; renewals: number } | null = null;
+  if (who && ctx.authMethod === 'session') {
+    const authAt = ctx.session?.authAt || ctx.session?.createdAt;
+    const renewals = ctx.session?.renewals ?? 0;
+    const withinAbsolute =
+      !!authAt && Date.now() < new Date(authAt).getTime() + SESSION_ABSOLUTE_TTL_MS;
+    if (withinAbsolute && renewals < MAX_SESSION_RENEWALS) {
+      renewal = { authAt: authAt as string, renewals: renewals + 1 };
+      eventType = 'session_renewed';
+    } else {
+      // Fall through to credential verification; without credentials
+      // this returns 401 and the caller must re-authenticate.
+      who = null;
+      recordAuthEvent(req, 'session_renewal_refused', ctx.principal?.id ?? null);
+    }
+  }
 
   if (!who) {
-    if (loginAttemptsRemaining(req) <= 0) {
+    if (loginLimiter.remaining(req) <= 0) {
       return apiError(429, 'Too many failed login attempts. Try again later.', {
         reason: 'rate_limited'
       });
@@ -109,7 +101,7 @@ export async function POST(req: Request) {
             autoProvision: ldapCfg.autoProvisionPrincipals
           });
           if (!synced) {
-            recordFailedLogin(req);
+            loginLimiter.recordFailure(req);
             return apiError(403, 'OpenLDAP user is not provisioned in Vigilante.', {
               reason: 'deny_unknown_principal'
             });
@@ -121,7 +113,7 @@ export async function POST(req: Request) {
           // caller — the 403 carries only the generic wording; the
           // original error is logged server-side.
           console.error('[authz/session] syncLdapPrincipal failed:', err);
-          recordFailedLogin(req);
+          loginLimiter.recordFailure(req);
           return apiError(403, 'Principal is disabled', { reason: 'deny_disabled_principal' });
         }
       } else if (
@@ -136,7 +128,7 @@ export async function POST(req: Request) {
         // directory users, and the ACCOUNT_LOCKED 403 leaked lock state
         // (and therefore existence) for any guessed username, no
         // password required. The detailed code stays server-side only.
-        recordFailedLogin(req);
+        loginLimiter.recordFailure(req);
         return apiError(401, 'Invalid username or password', {
           reason: 'deny_unauthenticated'
         });
@@ -145,7 +137,8 @@ export async function POST(req: Request) {
 
     // 2. Local token or break-glass password flow
     if (!who) {
-      if (store.principals.length === 0) {
+      const hasRealPrincipals = store.principals.some(p => p.id !== BOOTSTRAP_OWNER_ID);
+      if (!hasRealPrincipals) {
         return apiError(409, 'Authorization is not initialized yet.', { reason: 'authz_not_enabled' });
       }
 
@@ -155,36 +148,58 @@ export async function POST(req: Request) {
           : password;
 
       if (secret) {
-        const principal = resolvePrincipalByToken(store, secret);
+        // AB-10: sha256 token lookup only — no scrypt fan-out over every
+        // password principal for an unnamed secret.
+        let principal = resolvePrincipalByToken(store, secret);
+        if (!principal && username && password) {
+          // Password login requires a named principal; one async scrypt.
+          principal = await resolvePrincipalByNameAndPassword(store, username, password);
+        }
         if (principal) {
           if (principal.disabled) {
-            recordFailedLogin(req);
+            loginLimiter.recordFailure(req);
             return apiError(403, 'Principal is disabled', { reason: 'deny_disabled_principal' });
           }
-          if (!username || principal.name.toLowerCase() === username.toLowerCase()) {
+          if (!username || principal.name.toLowerCase() === username.toLowerCase() ||
+              (principal.ldapUid && principal.ldapUid.toLowerCase() === username.toLowerCase())) {
             who = principal;
           }
         } else if (
           process.env.VIGILANTE_API_TOKEN &&
+          process.env.VIGILANTE_API_TOKEN.length >= MIN_BOOTSTRAP_TOKEN_LENGTH &&
           timingSafeEqual(secret, process.env.VIGILANTE_API_TOKEN)
         ) {
-          // R26: the bootstrap owner must exist in the store for
-          // createSession() to accept it (the old code set the synthetic
-          // principal and createSession threw "Principal not found" → 500).
-          // Materialize it on first bootstrap-token use; no-op once present.
-          who = await ensureBootstrapOwnerPrincipal();
+          // AB-20: honor the store record (disabled bootstrap-owner
+          // stays disabled); materialize only into an initialized
+          // store; audit every use.
+          recordAuthEvent(req, 'bootstrap_token_used', BOOTSTRAP_OWNER_ID);
+          const existing = store.principals.find(p => p.id === BOOTSTRAP_OWNER_ID);
+          const boot = existing || (await ensureBootstrapOwnerPrincipal());
+          if (boot.disabled) {
+            loginLimiter.recordFailure(req);
+            return apiError(403, 'Principal is disabled', { reason: 'deny_disabled_principal' });
+          }
+          who = boot;
         }
       }
     }
   }
 
   if (!who) {
-    recordFailedLogin(req);
+    loginLimiter.recordFailure(req);
     return apiError(401, 'Invalid token or password', { reason: 'deny_unauthenticated' });
   }
 
-  const { sessionToken } = await createSession(who.id);
-  clearFailedLogins(req);
+  const { sessionToken } = await createSession(
+    who.id,
+    undefined,
+    renewal ? { authAt: renewal.authAt, renewals: renewal.renewals } : {}
+  );
+  if (renewal) {
+    const presented = extractSessionId(req);
+    if (presented) await revokeSession(presented);
+  }
+  loginLimiter.clear(req);
   recordAuthEvent(req, eventType, who.id);
 
   const res = NextResponse.json({

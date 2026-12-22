@@ -305,6 +305,47 @@ const hostsAction = cli.flags.remove ? 'remove' : cli.flags.check ? 'check' : 's
 const effectiveClusterName = cli.flags.instance || cli.flags.clusterName || config.defaults?.clusterName || 'vigilante-dev';
 const effectiveProvider = cli.flags.k3s ? 'k3s' : (cli.flags.provider || config.defaults?.clusterProvider || 'k3d');
 
+// CDE-21: secrets never come from argv (visible in ps/history), matching
+// the authz CLI. Read from the named env var, else stdin — masked prompt
+// on a TTY, piped stdin otherwise. Returns '' when nothing was supplied.
+async function readSecretInput(envName, label) {
+  const fromEnv = process.env[envName];
+  if (fromEnv) return fromEnv.trim();
+  if (!process.stdin.isTTY) {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    return Buffer.concat(chunks).toString('utf8').trim();
+  }
+  process.stderr.write(`${label}: `);
+  return new Promise((resolve) => {
+    let value = '';
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    const onData = (buf) => {
+      for (const ch of buf.toString('utf8')) {
+        if (ch === '\r' || ch === '\n' || ch === '\u0004') {
+          process.stdin.setRawMode(false);
+          process.stdin.pause();
+          process.stdin.removeListener('data', onData);
+          process.stderr.write('\n');
+          resolve(value.trim());
+          return;
+        }
+        if (ch === '\u0003') {
+          process.stdin.setRawMode(false);
+          process.exit(130);
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          value = value.slice(0, -1);
+        } else {
+          value += ch;
+        }
+      }
+    };
+    process.stdin.on('data', onData);
+  });
+}
+
 if (command === 'mcp') {
   import('../src/mcp/server.js').then(({ runMcpServer }) => {
     runMcpServer().catch((err) => {
@@ -808,7 +849,9 @@ if (command === 'mcp') {
       // status instead of claiming a dispatch to peer clusters.
       console.log(`✔ Broadcast ${res.broadcastId} recorded locally only — ${res.delivered.length} peer(s) NOT sent (no peer transport) for indicator: ${indicator}`);
     } else {
-      console.log(`Unknown mesh subcommand: '${sub}'. Supported: status, broadcast`);
+      console.error(`Unknown mesh subcommand: '${sub}'. Supported: status, broadcast`);
+      console.log();
+      process.exit(1);
     }
     console.log();
     process.exit(0);
@@ -816,6 +859,7 @@ if (command === 'mcp') {
 } else if (command === 'beacon') {
   import('../src/engine/beaconing.js').then(async (beacon) => {
     console.log('\n📡 STATISTICAL C2 BEACONING & FFT FREQUENCY DETECTOR');
+    console.log('[synthetic demo] Hardcoded sample intervals/queries — not live telemetry.');
     console.log('='.repeat(70));
     const sampleIntervals = [60.2, 59.8, 60.1, 59.9, 60.4, 59.7, 60.0, 60.3];
     const beaconRes = beacon.detectBeaconingPeriodicity(sampleIntervals, { jitterPercent: 15 });
@@ -842,6 +886,7 @@ if (command === 'mcp') {
 } else if (command === 'lsm') {
   import('../src/engine/lsm.js').then(async (lsm) => {
     console.log('\n🔒 LINUX SECURITY MODULE (eBPF LSM) POLICY SYNTHESIZER');
+    console.log('[synthetic demo] Built-in sample rules — not loaded from this host.');
     console.log('='.repeat(70));
     const sampleRules = [
       {
@@ -1011,6 +1056,7 @@ rule InFlight_Suspicious_Strings {
 } else if (command === 'stix') {
   import('../src/engine/stixmisp.js').then(async (sm) => {
     console.log('\n🌐 STANDARDIZED STIX 2.1 / MISP THREAT FEED ENGINE');
+    console.log('[synthetic demo] Hardcoded sample MISP event — not an ingested feed.');
     console.log('='.repeat(70));
     const sampleMisp = {
       Event: {
@@ -1330,7 +1376,7 @@ Usage:
   vigilante redairange bridge [scenarioId team]  List or bridge a scenario into AI-CTF
   vigilante redairange telemetry <scenarioId>    Inspect Falco / MITRE ATLAS detection mapping
 `);
-      process.exit(0);
+      process.exit(1);
     }
   });
 } else if (command === 'opencti') {
@@ -1459,7 +1505,7 @@ Usage:
 OpenCTI is configured via $OPENCTI_URL / $OPENCTI_TOKEN (or opencti.url / opencti.token in config.yaml).
 The token is never accepted on the command line.
 `);
-        process.exit(0);
+        process.exit(1);
       }
     } catch (err) {
       console.error(`OpenCTI error: ${err?.message || err}`);
@@ -1610,8 +1656,8 @@ ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in
         process.exit(1);
       }
     } else {
-      console.log('Usage: vigilante scenario <list|run> [scenario-id]');
-      process.exit(0);
+      console.error('Usage: vigilante scenario <list|run> [scenario-id]');
+      process.exit(1);
     }
   })();
 } else if (command === 'ctf' || command === 'kctf') {
@@ -1734,7 +1780,16 @@ ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in
       process.exit(0);
     } else if (subCommand === 'join') {
       const url = cli.input[2] || `https://ctf.${domain}`;
-      const token = cli.flags.token || cli.input[3] || 'demo-team-token';
+      // CDE-21: team token from env/stdin only, no demo default.
+      if (cli.flags.token || cli.input[3]) {
+        console.error('Refusing team token on the command line (visible in ps/history). Set $VIGILANTE_CTF_TEAM_TOKEN or pipe it on stdin.');
+        process.exit(1);
+      }
+      const token = await readSecretInput('VIGILANTE_CTF_TEAM_TOKEN', 'Team token');
+      if (!token) {
+        console.error('Usage: VIGILANTE_CTF_TEAM_TOKEN=... vigilante ctf join [url]  (or pipe the token on stdin)');
+        process.exit(1);
+      }
       const targetDir = cli.flags.output || './ctf-workspace';
       console.log(`\n🚀 Initializing local CTF workspace from ${url}...`);
       const res = await ctfClientMod.initCtfWorkspace({
@@ -1749,13 +1804,22 @@ ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in
       process.exit(0);
     } else if (subCommand === 'submit') {
       const challengeId = cli.input[2];
-      const flag = cli.input[3];
-      if (!challengeId || !flag) {
-        console.error('Usage: vigilante ctf submit <challenge-id> <flag>');
+      // CDE-21: flag from env/stdin only, never argv, never echoed.
+      if (cli.input[3]) {
+        console.error('Refusing flag on the command line (visible in ps/history). Set $VIGILANTE_CTF_FLAG or pipe it on stdin.');
+        process.exit(1);
+      }
+      if (!challengeId) {
+        console.error('Usage: VIGILANTE_CTF_FLAG=... vigilante ctf submit <challenge-id>  (or pipe the flag on stdin)');
+        process.exit(1);
+      }
+      const flag = await readSecretInput('VIGILANTE_CTF_FLAG', 'Flag');
+      if (!flag) {
+        console.error('No flag supplied via $VIGILANTE_CTF_FLAG or stdin.');
         process.exit(1);
       }
       const teamId = cli.flags.team || 'demo-team';
-      console.log(`\n🚩 Submitting flag for [${challengeId}] (Team: ${teamId}): ${flag}`);
+      console.log(`\n🚩 Submitting flag for [${challengeId}] (Team: ${teamId})`);
       // Verify against the flag derived from the operator-configured CTF
       // secret. The previous flow registered the submitted flag as the
       // challenge's expected flag in a throwaway engine, so every
@@ -1768,7 +1832,7 @@ ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in
         process.exit(1);
       }
       if (flag.trim() === expectedFlag) {
-        console.log(`🎉 Flag Accepted! '${flag}' is the correct flag for Team '${teamId}' on '${challengeId}'.\n`);
+        console.log(`🎉 Flag Accepted for Team '${teamId}' on '${challengeId}'.\n`);
         process.exit(0);
       }
       console.log(`✖ Submission Failed: Incorrect flag for Team '${teamId}' on '${challengeId}'.\n`);
@@ -1880,6 +1944,7 @@ ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in
         console.log();
       } else {
         console.log(`✖ Modulus could not be factored: ${res.message}\n`);
+        process.exit(1);
       }
       process.exit(0);
     } else if (subCommand === 'triage') {
@@ -1977,6 +2042,7 @@ ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in
         const res = ctfToolsMod.rsaWeakPrimes({ n: nStr, e: eStr, method: cli.flags.method || 'all' });
         console.log(`\n🔢 RSA Factorization Result:`);
         console.log(JSON.stringify(res, null, 2) + '\n');
+        if (!res.factorized) process.exit(1);
       } else if (toolAction === 'triage') {
         const binPath = cli.input[3];
         if (!binPath) {
@@ -1988,7 +2054,8 @@ ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in
         const report = await wasmMod.generateBinaryTriageReport({ binaryBuffer: buf, fileName: pathMod.basename(binPath) });
         console.log('\n' + report.reportMarkdown + '\n');
       } else {
-        console.log('\nAvailable CTF Tools: checksec, cyclic, offset, cipher, rop, rsa, triage\n');
+        console.error('\nUnknown CTF tool. Available: checksec, cyclic, offset, cipher, rop, rsa, triage\n');
+        process.exit(1);
       }
       process.exit(0);
     } else if (subCommand === 'ask') {
@@ -2016,8 +2083,8 @@ Host Orchestrator:
   vigilante ctf scoreboard             View embedded cluster scoreboard URL
 
 Participant Solver Workbench:
-  vigilante ctf join [url] [token]     Scaffold workspace with solve boilerplate
-  vigilante ctf submit <chal-id> <flag> Submit flag with decay scoring
+  vigilante ctf join [url]             Scaffold workspace (token via $VIGILANTE_CTF_TEAM_TOKEN/stdin)
+  vigilante ctf submit <chal-id>       Submit flag (via $VIGILANTE_CTF_FLAG/stdin)
   vigilante ctf rop <binary-path>      Scan binary for x86_64 ROP gadgets
   vigilante ctf rsa <n> [e]            Factor weak RSA modulus (Wiener/Fermat/Trial)
   vigilante ctf triage <binary-path>   Static binary triage (checksec, strings, flags)
@@ -2025,9 +2092,26 @@ Participant Solver Workbench:
   vigilante ctf ask "<question>"       Query 3-tier Socratic mentor (--tier 1|2|3)
   vigilante ctf tools <tool>           Run solve utility (cyclic, offset, checksec, cipher)
 `);
-      process.exit(0);
+      process.exit(subCommand ? 1 : 0);
     }
   });
+} else if (command === 'help') {
+  cli.showHelp(0);
+} else if (![
+  // Commands handled by the Ink App (views/workflows). Anything else is
+  // unknown: usage + exit 1 instead of rendering the App (CDE-23).
+  'menu', 'hub', 'up', 'down', 'status', 'modules', 'pods', 'nmap', 'scan',
+  'collect', 'xml', 'visualizer', 'netmap', 'map', 'nasty', 'threat-sim',
+  'instances', 'instance', 'hosts', 'hostr', 'values', 'config', 'kctf',
+  'ctf', 'oobscan', 'oob', 'uninstall', 'reset', 'ai', 'ask', 'analyst',
+  'llm', 'vuln', 'threat', 'dossier', 'openvas', 'gvm', 'battlestation',
+  'bs', 'live', 'battle', 'kspm', 'cis', 'posture', 'audit', 'canary',
+  'deception', 'purple', 'purpleteam', 'wargame', 'forensics', 'carve',
+  'lineage', 'tree', 'cloudsec', 'cspm', 'ciem', 'timeline', 'dag',
+  'sniffer', 'pcap', 'sniff'
+].includes(command)) {
+  console.error(`Unknown command: ${command}`);
+  cli.showHelp(1);
 } else {
   render(
     React.createElement(App, {

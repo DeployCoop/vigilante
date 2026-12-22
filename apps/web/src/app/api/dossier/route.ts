@@ -9,11 +9,14 @@ import { listBloodhoundIngests } from 'vigilante_lib/engine/bloodhound.js';
 import { generateMitreCoverageMatrix } from 'vigilante_lib/engine/mitre.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
-  const denied = await authorizeRequest(request, 'scans:read');
+  // CDE-17: dossiers are raw evidence (may include secrets) — scans:run,
+  // matching the audit route precedent (V36), not viewer-held scans:read.
+  const denied = await authorizeRequest(request, 'scans:run');
   if (denied) return denied;
 
   try {
@@ -72,11 +75,9 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
-    const declared = Number(request.headers.get('content-length') || 0);
-    if (declared > 65536) {
-      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
-    }
-    const body = await request.json();
+    const parsed = await readJsonBodyWithLimit(request, 65536);
+    if (parsed.response) return parsed.response;
+    const body = parsed.body as Record<string, unknown>;
 
     const { action = 'build', target = '127.0.0.1', pcapFile } = body ?? {};
     if (action !== 'build' && action !== 'replay') {
@@ -90,11 +91,11 @@ export async function POST(request: Request) {
     }
 
     if (action === 'replay' && pcapFile) {
-      const replayResult = await replayPcap(pcapFile);
+      const replayResult = await replayPcap(pcapFile as string);
       return NextResponse.json({ success: true, replayResult });
     }
 
-    const dossier = await buildHostDossier(target);
+    const dossier = await buildHostDossier(target as string);
     return NextResponse.json({
       success: true,
       dossier

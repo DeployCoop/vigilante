@@ -20,6 +20,10 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      // CDE-7: no real telemetry is fed in here, so this is the
+      // invented default graph — flag it at the top level too.
+      synthetic: graph.synthetic === true,
+      dataSource: graph.dataSource ?? null,
       graph,
       blast,
       shortestPath

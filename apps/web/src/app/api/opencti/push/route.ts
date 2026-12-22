@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { pushStixBundleToOpenCti, OPENCTI_MAX_PUSH_OBJECTS, OPENCTI_MAX_PUSH_BUNDLE_BYTES } from 'vigilante_lib/engine/opencti.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readBodyTextWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -10,15 +11,13 @@ export async function POST(req: NextRequest) {
   if (denied) return denied;
 
   try {
-    // Read the raw body so the size limit (R35) is enforced before parsing:
-    // an unbounded JSON body is accepted by req.json() without complaint.
-    const raw = await req.text().catch(() => '');
-    if (raw.length > OPENCTI_MAX_PUSH_BUNDLE_BYTES) {
-      return NextResponse.json(
-        { success: false, error: `STIX bundle exceeds the ${OPENCTI_MAX_PUSH_BUNDLE_BYTES}-byte push limit` },
-        { status: 413 }
-      );
-    }
+    // CDE-16: enforce the size limit while streaming (R35 intent) —
+    // req.text() buffered the whole body before the check ran.
+    const { text: raw, response: capResponse } = await readBodyTextWithLimit(
+      req,
+      OPENCTI_MAX_PUSH_BUNDLE_BYTES
+    );
+    if (capResponse) return capResponse;
     let body: unknown = {};
     try {
       body = raw ? JSON.parse(raw) : {};
@@ -37,7 +36,18 @@ export async function POST(req: NextRequest) {
       );
     }
     const result = await pushStixBundleToOpenCti(bundle);
-    return NextResponse.json({ success: true, ...result });
+    // CDE-18: allowlist; success reflects per-object failures.
+    const ok = result.ok !== false && (!result.failures || result.failures.length === 0);
+    return NextResponse.json(
+      {
+        success: ok,
+        ok,
+        pushed: result.pushed,
+        skipped: result.skipped,
+        failures: result.failures
+      },
+      { status: ok ? 200 : 207 }
+    );
   } catch (err: unknown) {
     return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }

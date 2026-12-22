@@ -6,6 +6,7 @@ import {
 } from 'vigilante_lib/engine/lineage.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,6 +27,7 @@ export async function GET(req: Request) {
     return NextResponse.json({
       success: true,
       synthetic: false,
+      dataSource: 'none',
       tree,
       anomalies,
       ascii
@@ -46,11 +48,11 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
-    const declared = Number(request.headers.get('content-length') || 0);
-    if (declared > 1024 * 1024) {
-      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
-    }
-    const body = await request.json();
+    // CDE-16: streaming byte cap (declared content-length alone is
+    // bypassed by chunked bodies).
+    const parsed = await readJsonBodyWithLimit(request, 1024 * 1024);
+    if (parsed.response) return parsed.response;
+    const body = parsed.body as Record<string, unknown>;
 
     const { events = [] } = body ?? {};
     if (!Array.isArray(events) || events.length > 1000) {

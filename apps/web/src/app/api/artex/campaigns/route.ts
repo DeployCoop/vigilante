@@ -7,6 +7,7 @@ import {
 } from 'vigilante_lib/engine/artex.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -59,11 +60,10 @@ export async function POST(req: Request) {
   if (denied) return denied;
 
   try {
-    const contentLength = Number(req.headers.get('content-length') || 0);
-    if (contentLength > 65536) {
-      return NextResponse.json({ success: false, error: 'Request body too large' }, { status: 413 });
-    }
-    const body = await req.json();
+    // CDE-16: streaming byte cap (chunked bodies bypass declared length).
+    const parsed = await readJsonBodyWithLimit(req, 65536);
+    if (parsed.response) return parsed.response;
+    const body = parsed.body as Record<string, any>;
     if (body?.approvalMode === 'auto') {
       const autoDenied = await authorizeRequest(req, 'artex:auto', { moduleId: 'artex' });
       if (autoDenied) return autoDenied;

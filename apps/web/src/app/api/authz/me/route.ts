@@ -25,8 +25,13 @@ export async function GET(req: Request) {
   // infrastructure details. Everyone else — anonymous callers (including
   // the login probe, which only needs to know LDAP login exists) and
   // non-admin principals — gets just `enabled`.
+  // NEW-2: a disabled principal gets no identity surface at all — no
+  // principal, no CASL rules, no LDAP internals (decide() already denied
+  // its actions; me was still serving it as a live identity).
   const isPrivileged =
-    !!ctx.principal && (ctx.principal.role === 'owner' || ctx.principal.role === 'admin');
+    !!ctx.principal &&
+    !ctx.principal.disabled &&
+    (ctx.principal.role === 'owner' || ctx.principal.role === 'admin');
   const ldapSummary = !ldapCfg.enabled
     ? undefined
     : ctx.principal && isPrivileged
@@ -95,6 +100,10 @@ export async function GET(req: Request) {
       });
     }
     return res;
+  }
+
+  if (ctx.principal.disabled) {
+    return apiError(403, 'Principal is disabled', { reason: 'deny_disabled_principal' });
   }
 
   const { id, name, kind, role, ldapUid, ldapGroups } = ctx.principal;

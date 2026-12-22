@@ -7,9 +7,12 @@ import {
   exportToPcap
 } from 'vigilante_lib/engine/sniffer.js';
 import path from 'node:path';
-import os from 'node:os';
+import fs from 'node:fs/promises';
+import crypto from 'node:crypto';
+import { getVigilantePcapDir } from 'vigilante_lib/engine/config.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit, clampCount } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,8 +23,9 @@ export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
 
-    const filter = searchParams.get('filter') || '';
-    const count = parseInt(searchParams.get('count') || '15', 10);
+    const filter = (searchParams.get('filter') || '').slice(0, 512);
+    // CDE-16: count was unbounded (memory DoS via packet generation).
+    const count = clampCount(searchParams.get('count'), 15, 1, 500);
 
     const buffers = generateSyntheticPacketStream(count);
     const rawPackets = buffers.map((buf: Buffer, idx: number) => {
@@ -98,17 +102,28 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
-    const body = await request.json();
-
-    const { count = 20 } = body;
+    const parsed = await readJsonBodyWithLimit(request, 65536);
+    if (parsed.response) return parsed.response;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
+    const count = clampCount(body.count, 20, 1, 500);
 
     const buffers = generateSyntheticPacketStream(count);
     const packets = buffers.map((buf: Buffer, i: number) => dissectFullPacket(buf, i + 1));
-    const pcapPath = path.join(os.tmpdir(), `vigilante-capture-${Date.now()}.pcap`);
+    // CDE-16: unpredictable name in the private (0700) pcap dir, not a
+    // guessable /tmp path another local user could pre-create/symlink.
+    // Cap note (CDE-17): telemetry:write is kept deliberately — this
+    // exports synthetic packets only (no live interface capture), and
+    // operator holds telemetry:write but not cluster:write.
+    const pcapDir = getVigilantePcapDir();
+    await fs.mkdir(pcapDir, { recursive: true, mode: 0o700 });
+    await fs.chmod(pcapDir, 0o700).catch(() => {});
+    const pcapPath = path.join(pcapDir, `vigilante-capture-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.pcap`);
     const bytes = await exportToPcap(packets, pcapPath);
+    await fs.chmod(pcapPath, 0o600).catch(() => {});
 
     return NextResponse.json({
       success: true,
+      synthetic: true,
       pcapPath,
       bytesWritten: bytes,
       packetCount: packets.length
