@@ -492,7 +492,7 @@ spec:
       serviceAccountName: kctf-controller
       containers:
         - name: web
-          image: nginx:alpine
+          image: nginx:1.31.11-alpine # R44 (#74) pinned -- matches NGINX_IMAGE in engine/kctf.js
           ports:
             - containerPort: 80
               name: http

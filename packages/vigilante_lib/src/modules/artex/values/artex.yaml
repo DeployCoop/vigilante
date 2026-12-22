@@ -9,7 +9,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/baarai/artex
-  tag: latest
+  tag: "0.7.1" # R44 (#74) pinned -- matches ARTEX_IMAGE in modules/artex/index.js
   pullPolicy: IfNotPresent
 
 service:
