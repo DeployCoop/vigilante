@@ -588,12 +588,30 @@ export function verifyRulesSha256(content, expected) {
 }
 
 /**
- * Download or update Emerging Threats (ET Open) rules for Suricata
+ * Download or update Emerging Threats (ET Open) rules for Suricata.
+ *
+ * Operator pin workflow (#86 affordance; the FG-13 no-default-pin
+ * decision above stands — ET publishes no stable hash, so a shipped
+ * pin would break on their next publish):
+ *   1. Run an update unpinned (or read getSuricataRulesStatus()) and
+ *      note `remoteSha256` — the hash of exactly what was downloaded —
+ *      or `sha256`, the hash of what is currently on disk.
+ *   2. Vet that ruleset out of band.
+ *   3. Pin it: set $VIGILANTE_ET_RULES_SHA256=<hash> (or pass
+ *      options.expectedSha256). Later updates whose download does not
+ *      match the pin are refused and fall back to baseline/last-good;
+ *      a matching pin also unlocks pass/var rules (FG-13).
+ *   4. When ET republishes, the mismatch error and the new
+ *      `remoteSha256` in the result/provenance are the signal to
+ *      re-vet and re-pin — never auto-accept the new hash.
  * @param {Object} [options]
  * @param {string} [options.expectedSha256] Optional pinned SHA-256 of the
  *   remote ruleset (else $VIGILANTE_ET_RULES_SHA256); mismatch or a
  *   malformed pin fails closed to the baseline ruleset.
- * @returns {Promise<Object>}
+ * @returns {Promise<Object>} Includes `sha256` (hash of the ruleset
+ *   written to disk), `remoteSha256` (hash of the downloaded remote
+ *   ruleset, or null when no download happened/was readable — never
+ *   fabricated), and `expectedSha256` (the configured pin, or null).
  */
 export async function updateSuricataRules(options = {}) {
   await ensureVigilanteConfig();
@@ -751,6 +769,13 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
     fetchedAt,
     validated,
     sha256: rulesSha256,
+    // #86 affordance: surface what was downloaded and what pin was in
+    // force, not just what landed on disk, so an operator can pin
+    // exactly the ruleset they vetted (see pin workflow above).
+    // remoteSha256 is null when nothing was downloaded — honest, not
+    // a copy of the on-disk hash.
+    remoteSha256,
+    expectedSha256: pinCheck.expectedSha256,
     pinConfigured,
     pinMatched,
     keptLastGood,
@@ -759,4 +784,79 @@ alert ip any any -> [185.220.101.5] any (msg:"ET DROP Known Cobalt Strike C2 Tra
     error,
     provenanceFile
   };
+}
+
+/**
+ * Report the current on-disk ET ruleset status without downloading
+ * anything (#86 affordance): the SHA-256 of the rules file as it
+ * exists right now, plus the provenance recorded when it was written
+ * (source, remoteSha256 of the download it came from, pin state), so
+ * an operator can see exactly which hash to pin via
+ * $VIGILANTE_ET_RULES_SHA256 after vetting (pin workflow documented
+ * on updateSuricataRules). Honest absence: when no ruleset has been
+ * downloaded/written, `present` is false and every hash is null —
+ * never a fabricated or baseline-substituted value. A rules file
+ * whose bytes no longer match its provenance hash is reported as
+ * such (`hashMatchesProvenance: false`), not silently trusted.
+ * @returns {Promise<Object>}
+ */
+export async function getSuricataRulesStatus() {
+  const ctiDir = getVigilanteCtiDir();
+  const rulesFile = path.join(ctiDir, 'suricata-et-open.rules');
+  const provenanceFile = `${rulesFile}.provenance.json`;
+  const status = {
+    present: false,
+    filePath: rulesFile,
+    provenanceFile,
+    source: null,
+    status: null,
+    validated: null,
+    sha256: null,
+    provenanceSha256: null,
+    hashMatchesProvenance: null,
+    remoteSha256: null,
+    expectedSha256: null,
+    pinConfigured: null,
+    pinMatched: null,
+    pinEnvVar: ET_RULES_SHA256_ENV,
+    fetchedAt: null,
+    writtenAt: null,
+    sizeBytes: null,
+    error: null
+  };
+  let content = null;
+  try {
+    content = await fs.readFile(rulesFile, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') status.error = `Could not read ET ruleset: ${err.message}`;
+    return status;
+  }
+  status.present = true;
+  status.sha256 = crypto.createHash('sha256').update(content).digest('hex');
+  status.sizeBytes = Buffer.byteLength(content, 'utf8');
+  try {
+    const provenance = JSON.parse(await fs.readFile(provenanceFile, 'utf8'));
+    status.source = provenance.source ?? null;
+    status.status = provenance.status ?? null;
+    status.validated = provenance.validated ?? null;
+    status.provenanceSha256 = provenance.sha256 ?? null;
+    status.hashMatchesProvenance = status.provenanceSha256 !== null
+      ? status.provenanceSha256 === status.sha256
+      : null;
+    status.remoteSha256 = provenance.remoteSha256 ?? null;
+    status.expectedSha256 = provenance.expectedSha256 ?? null;
+    status.pinConfigured = provenance.pinConfigured ?? null;
+    status.pinMatched = provenance.pinMatched ?? null;
+    status.fetchedAt = provenance.fetchedAt ?? null;
+    status.writtenAt = provenance.writtenAt ?? null;
+    if (provenance.error) status.error = provenance.error;
+  } catch (err) {
+    // Rules exist but provenance is missing/corrupt: report the real
+    // on-disk hash and say provenance is unavailable — do not invent
+    // a source or pin state.
+    if (err.code !== 'ENOENT') {
+      status.error = `ET rules provenance unreadable: ${err.message}`;
+    }
+  }
+  return status;
 }

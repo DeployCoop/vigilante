@@ -20,6 +20,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # FG-8: no job pushes, so do not leave the token in
+          # .git/config for later steps (or a compromised dependency
+          # install script) to read.
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -44,6 +49,16 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
+
+      - name: Setup Helm (pinned)
+        # FG-18: test-artex hard-fails in CI without helm, and the
+        # runner image's preinstalled helm floats unpinned. Pin the
+        # action by SHA and helm to an exact version (v3.19.0 is the
+        # version the ARTEX chart render is verified against locally).
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.19.0
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -60,6 +75,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # FG-8: no job pushes, so do not leave the token in
+          # .git/config for later steps (or a compromised dependency
+          # install script) to read.
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -92,3 +112,87 @@ jobs:
 
       - name: Build apps/web
         run: pnpm --filter @vigilante/web build
+
+  build-githubio:
+    # FG-8/FG-18: apps/githubio only built in deploy-pages on pushes
+    # to main, so a docs/MDX breakage merged green and failed at
+    # deploy time. Gate the production build (next build + pagefind)
+    # on PRs too.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          run_install: false
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+
+      - name: Setup pnpm cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build apps/githubio
+        run: pnpm --filter githubio build
+
+  check-ink:
+    # FG-8/FG-18: apps/ink has no lint/typecheck script, so nothing in
+    # CI loaded its entrypoint. --help loads the bin + UI module graph
+    # and exits 0 without a TTY; that catches import/syntax breakage
+    # in the TUI tree (JSX included, via the real loader).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          run_install: false
+
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+
+      - name: Setup pnpm cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Ink entrypoint smoke (--help)
+        run: node apps/ink/bin/vigilante.js --help < /dev/null

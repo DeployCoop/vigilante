@@ -105,13 +105,14 @@ console.log('✔ Test 2 passed: Scenario commands are tokenized to argv; shell s
 // Test 3: OpenVAS GMP command — credentials and XML are quoted/escaped per context
 {
   // CDE-5: the password is never interpolated into the command — it is
-  // read from stdin (kubectl exec -i) into $GVM_PW. The old 3-arg call
-  // (username, password, xml) no longer exists.
+  // read from stdin (kubectl exec -i) into $GVM_PW and written to a
+  // 0600 mktemp config gvm-cli reads via --config; never in any argv.
   const cmd = gvmCliCommand('ad min', '<create_target/>');
-  assert.ok(cmd.includes(`--gmp-username='ad min'`), 'Username is a single quoted word');
+  assert.ok(cmd.includes(`'ad min'`), 'Username is a single quoted word (written into the config)');
+  assert.ok(!cmd.includes('--gmp-username'), 'Username is not in gvm-cli argv');
   assert.ok(cmd.includes('IFS= read -r GVM_PW'), 'Password is read from stdin, not argv');
-  assert.ok(cmd.includes('--gmp-password="$GVM_PW"'), 'Password comes from the stdin-read variable');
-  assert.ok(!cmd.includes(`--gmp-password='`), 'No literal password is embedded in the command');
+  assert.ok(!cmd.includes('--gmp-password'), 'No password flag in argv (CDE-5 residual closed)');
+  assert.ok(cmd.includes('--config="$GVM_CFG"'), 'Credentials are read from the mktemp config file');
   assert.ok(escapeXml('a</hosts><evil/>') === 'a&lt;/hosts&gt;&lt;evil/&gt;', 'Host value cannot break out of <hosts>');
 }
 console.log('✔ Test 3 passed: OpenVAS in-pod command quotes credentials and escapes the target XML.');

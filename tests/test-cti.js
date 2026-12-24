@@ -4,11 +4,13 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { getVigilanteCtiDir } from '../src/engine/config.js';
 import {
   syncFeodoTrackerC2,
   syncUrlhausThreats,
   matchCtiIndicators,
   updateSuricataRules,
+  getSuricataRulesStatus,
   validateSuricataRulesContent,
   fetchTextCapped,
   verifyRulesSha256,
@@ -235,7 +237,88 @@ async function runTests() {
   }
   console.log('✔ Test 9 passed: cache sanitizers keep only deduped IPs/http(s) URLs under the item cap, and bounded cache reads ignore oversized, stale, corrupt, and missing files.');
 
-  console.log('🎉 ALL 9 CTI & FEED SYNC TESTS PASSED SUCCESSFULLY!\n');
+  // Test 10: #86 affordance — ruleset SHA-256 surfacing for operator pinning
+  {
+    const ctiDir = getVigilanteCtiDir();
+    const rulesFile = path.join(ctiDir, 'suricata-et-open.rules');
+    const provenanceFile = `${rulesFile}.provenance.json`;
+    const moved = [];
+    for (const f of [rulesFile, provenanceFile]) {
+      try {
+        await fs.rename(f, `${f}.test10-bak`);
+        moved.push(f);
+      } catch { /* absent is fine — that is the case under test */ }
+    }
+    try {
+      const absent = await getSuricataRulesStatus();
+      assert.strictEqual(absent.present, false, 'No ruleset downloaded yet must report present:false');
+      assert.strictEqual(absent.sha256, null, 'Absent ruleset hash must be null, never fabricated');
+      assert.strictEqual(absent.remoteSha256, null);
+      assert.strictEqual(absent.pinEnvVar, 'VIGILANTE_ET_RULES_SHA256');
+
+      // Known content: status hash must be the hash of exactly these bytes.
+      const known = 'alert tcp any any -> any any (msg:"KNOWN"; sid:424242; rev:1;)\n';
+      const knownSha = crypto.createHash('sha256').update(known).digest('hex');
+      const knownRemoteSha = crypto.createHash('sha256').update('remote-bytes').digest('hex');
+      await fs.mkdir(ctiDir, { recursive: true });
+      await fs.writeFile(rulesFile, known, 'utf8');
+      await fs.writeFile(provenanceFile, JSON.stringify({
+        source: 'remote', status: 'synced', validated: true,
+        sha256: knownSha, remoteSha256: knownRemoteSha,
+        expectedSha256: null, pinConfigured: false, pinMatched: null,
+        fetchedAt: '2026-12-24T00:00:00.000Z', writtenAt: '2026-12-24T00:00:01.000Z',
+        error: null
+      }), 'utf8');
+      const knownStatus = await getSuricataRulesStatus();
+      assert.strictEqual(knownStatus.present, true);
+      assert.strictEqual(knownStatus.sha256, knownSha, 'Status must surface the exact on-disk hash to pin');
+      assert.strictEqual(knownStatus.remoteSha256, knownRemoteSha);
+      assert.strictEqual(knownStatus.hashMatchesProvenance, true);
+      assert.strictEqual(knownStatus.source, 'remote');
+
+      // Tampered bytes: hash follows the file, mismatch is reported.
+      const tampered = `${known}alert tcp any any -> any any (msg:"EXTRA"; sid:424243; rev:1;)\n`;
+      await fs.writeFile(rulesFile, tampered, 'utf8');
+      const tamperedStatus = await getSuricataRulesStatus();
+      assert.strictEqual(tamperedStatus.sha256,
+        crypto.createHash('sha256').update(tampered).digest('hex'));
+      assert.strictEqual(tamperedStatus.hashMatchesProvenance, false,
+        'Bytes that no longer match provenance must be flagged, not trusted');
+    } finally {
+      // Restore whatever Test 4/8 left behind.
+      for (const f of [rulesFile, provenanceFile]) {
+        await fs.rm(f, { force: true }).catch(() => {});
+      }
+      for (const f of moved) {
+        await fs.rename(`${f}.test10-bak`, f).catch(() => {});
+      }
+    }
+
+    // Update result shape: a well-formed but wrong pin surfaces the pin
+    // in force and either the downloaded hash (network reachable) or an
+    // honest null (download failed) — never the on-disk hash dressed up
+    // as the remote one.
+    const wrongPin = '0'.repeat(64);
+    const refused = await updateSuricataRules({ expectedSha256: wrongPin });
+    assert.strictEqual(refused.expectedSha256, wrongPin);
+    assert.strictEqual(refused.pinConfigured, true);
+    assert.ok(refused.remoteSha256 === null || /^[0-9a-f]{64}$/.test(refused.remoteSha256),
+      'remoteSha256 must be a real download hash or null');
+    if (refused.remoteSha256 !== null) {
+      assert.notStrictEqual(refused.remoteSha256, wrongPin);
+      assert.strictEqual(refused.pinMatched, false, 'Wrong pin must not match a real download');
+      assert.notStrictEqual(refused.sha256, refused.remoteSha256,
+        'Refused remote ruleset must not be what landed on disk');
+    }
+    const after = await getSuricataRulesStatus();
+    assert.strictEqual(after.present, true);
+    assert.strictEqual(after.sha256, refused.sha256,
+      'Status hash must agree with the update result on-disk hash');
+    assert.strictEqual(after.remoteSha256, refused.remoteSha256);
+    console.log('✔ Test 10 passed: getSuricataRulesStatus surfaces exact on-disk/remote hashes for pinning, honest nulls when absent, flags tampered bytes; update result carries remoteSha256/expectedSha256.');
+  }
+
+  console.log('🎉 ALL 10 CTI & FEED SYNC TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

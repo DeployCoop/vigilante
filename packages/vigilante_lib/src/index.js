@@ -228,7 +228,8 @@ export {
   syncFeodoTrackerC2,
   syncUrlhausThreats,
   matchCtiIndicators,
-  updateSuricataRules
+  updateSuricataRules,
+  getSuricataRulesStatus
 } from './engine/cti.js';
 
 export {

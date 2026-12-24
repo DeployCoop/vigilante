@@ -1,6 +1,8 @@
 import assert from 'node:assert';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { load as yamlLoad } from 'js-yaml';
 import {
@@ -14,7 +16,8 @@ import {
   getCvssSeverity,
   checkOpenVasStatus,
   runHostVulnerabilityScan,
-  listSavedOpenVasReports
+  listSavedOpenVasReports,
+  gvmCliCommand
 } from '../src/engine/openvas.js';
 import { createVigilanteMcpServer } from '../src/mcp/server.js';
 
@@ -162,6 +165,51 @@ async function runTests() {
   const legitReports = await listSavedOpenVasReports('test_openvas_net', '10.0.1.50');
   assert.ok(legitReports.length >= 1, 'The legitimate hostIp must still resolve its report');
   console.log('✔ Test 9 passed: listSavedOpenVasReports rejects traversal hostIp values.');
+
+  // Test 10: CDE-5 — execute the generated in-pod script against a stub
+  // gvm-cli: the stdin-fed password must land only in a 0600 mktemp
+  // config (with % doubled for configparser interpolation), never in
+  // argv, and the config must be gone after the script exits.
+  {
+    const stubDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-gvm-stub-'));
+    try {
+      const stub = [
+        '#!/bin/sh',
+        'printf "ARGV:%s\\n" "$*"',
+        'for a in "$@"; do case $a in --config=*) cfg=${a#--config=};; esac; done',
+        'printf "MODE:%s\\n" "$(stat -c %a "$cfg")"',
+        'printf "CONFIG-BEGIN\\n"; cat "$cfg"; printf "CONFIG-END\\n"',
+        'printf "CFG=%s\\n" "$cfg"',
+        'exit 7'
+      ].join('\n');
+      await fs.writeFile(path.join(stubDir, 'gvm-cli'), `${stub}\n`, { mode: 0o755 });
+      const cmd = gvmCliCommand('ad min%', '<get_version/>');
+      assert.ok(!cmd.includes('--gmp-password') && !cmd.includes('--gmp-username'),
+        'Neither credential flag may appear in the command');
+      const { stdout, code } = await new Promise((resolve) => {
+        const child = execFile('sh', ['-c', cmd], {
+          env: { ...process.env, PATH: `${stubDir}:${process.env.PATH}`, TMPDIR: stubDir }
+        }, (err, out) => resolve({ stdout: out, code: err ? err.code : 0 }));
+        child.stdin.end('p%ss word!$\n');
+      });
+      assert.strictEqual(code, 7, 'gvm-cli exit code must propagate through the trap cleanup');
+      const argvLine = stdout.split('\n').find(l => l.startsWith('ARGV:'));
+      assert.ok(argvLine && !argvLine.includes('p%ss') && !argvLine.includes('ad min'),
+        'Stub argv must carry neither credential');
+      assert.ok(stdout.includes('MODE:600'), 'Config file must be mode 0600 while gvm-cli runs');
+      assert.ok(stdout.includes('[gmp]'), 'Config must carry the [gmp] section');
+      assert.ok(stdout.includes('username=ad min%%'), 'Username % must be doubled for interpolation');
+      assert.ok(stdout.includes('password' + '=p%%ss word!$'),
+        'Stdin password must land in the config with % doubled, other bytes intact');
+      const cfgPath = stdout.split('\n').find(l => l.startsWith('CFG=')).slice(4);
+      await assert.rejects(fs.access(cfgPath), 'Config file must be removed after exit (trap)');
+      assert.throws(() => gvmCliCommand('bad\nname', '<get_version/>'), /newline/,
+        'A newline username must be refused, not written into the config');
+      console.log('✔ Test 10 passed: CDE-5 script feeds credentials via 0600 mktemp config only; argv clean, % escaped, config removed, exit code propagated.');
+    } finally {
+      await fs.rm(stubDir, { recursive: true, force: true });
+    }
+  }
 
   console.log('\n🎉 All OpenVAS / Greenbone Community Edition Module tests passed successfully!\n');
 }
