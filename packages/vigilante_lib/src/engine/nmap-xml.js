@@ -1,8 +1,14 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
-import { getVigilanteNmapsDir, ensureVigilanteConfig, resolvePathInside } from './config.js';
+import { getVigilanteNmapsDir, ensureVigilanteConfig } from './config.js';
 import { logger } from '../utils/logger.js';
+import {
+  collectSavedScanFiles,
+  attachListingMeta,
+  resolveContainedRealPath,
+  MAX_SCAN_FILE_BYTES
+} from './nmap.js';
 import { parseNmapXml as nastymapParse } from './nastymap/parser.js';
 import { generateTopology } from './nastymap/topology.js';
 import { compareNmapScans } from './nastymap/diff.js';
@@ -51,16 +57,24 @@ export function parseNmapXml(xmlContent, filename = '') {
         product: p.service?.product || '',
         version: p.service?.version || '',
         extraInfo: p.service?.extrainfo || '',
+        // B-54: keep every CPE (cpes[]); cpe stays as first for compat.
+        cpes: p.service?.cpe ? (Array.isArray(p.service.cpe) ? [...p.service.cpe] : [p.service.cpe]) : [],
         cpe: p.service?.cpe ? (Array.isArray(p.service.cpe) ? p.service.cpe[0] : p.service.cpe) : null,
         scripts: p.scripts || []
       }));
 
       const openPorts = ports.filter((p) => p.state === 'open');
+      // B-54: OS matches sorted by accuracy so bestOsMatch is the best.
       const osMatches = (h.osMatch || []).map((m) => ({
         name: m.name,
         accuracy: m.accuracy,
         line: m.line || ''
-      }));
+      })).sort((a, b) => (Number(b.accuracy) || 0) - (Number(a.accuracy) || 0));
+      // Host scripts if the underlying parser ever exposes them (it does
+      // not today — nastymap/parser.js drops <hostscript>; flagged for the
+      // nastymap owner). Counted in totalScripts when present (B-54).
+      const rawHostScripts = h.hostScripts || h.hostscript || h.scripts || [];
+      const hostScripts = Array.isArray(rawHostScripts) ? rawHostScripts : [rawHostScripts];
 
       return {
         ...h,
@@ -70,6 +84,7 @@ export function parseNmapXml(xmlContent, filename = '') {
         openPorts,
         openPortsCount: openPorts.length,
         osMatches,
+        hostScripts,
         bestOsMatch: osMatches.length > 0 ? osMatches[0] : null,
         status: {
           state: h.status?.state || (h.isUp ? 'up' : 'down'),
@@ -80,7 +95,9 @@ export function parseNmapXml(xmlContent, filename = '') {
     });
 
     const totalOpenPorts = hosts.reduce((acc, h) => acc + h.openPortsCount, 0);
-    const totalScripts = hosts.reduce((acc, h) => acc + (h.ports || []).reduce((pAcc, p) => pAcc + (p.scripts?.length || 0), 0), 0);
+    const totalPortScripts = hosts.reduce((acc, h) => acc + (h.ports || []).reduce((pAcc, p) => pAcc + (p.scripts?.length || 0), 0), 0);
+    const totalHostScripts = hosts.reduce((acc, h) => acc + (h.hostScripts?.length || 0), 0);
+    const totalScripts = totalPortScripts + totalHostScripts;
     const isCidr = parsed.target.includes('/') || hosts.length > 1 || (parsed.runStats?.hosts?.total && parsed.runStats.hosts.total > 1);
 
     return {
@@ -89,6 +106,8 @@ export function parseNmapXml(xmlContent, filename = '') {
       liveHosts: hosts.filter((h) => h.isUp),
       totalOpenPorts,
       totalScripts,
+      totalPortScripts,
+      totalHostScripts,
       isCidr,
       summary: isCidr
         ? `${hosts.filter((h) => h.isUp).length} active hosts (${totalOpenPorts} open ports, ${totalScripts} script findings)`
@@ -110,41 +129,36 @@ export function parseNmapXml(xmlContent, filename = '') {
  * List all saved Nmap XML reports in $XDG_CONFIG_HOME/vigilante/nmaps/
  * @returns {Promise<Array<Object>>}
  */
-export async function listSavedXmlScans() {
+export async function listSavedXmlScans(options = {}) {
   await ensureVigilanteConfig();
   const nmapsDir = getVigilanteNmapsDir();
+  // B-21/B-16/B-54: stat-first bounded listing; oversize, symlink-escape,
+  // unreadable, and invalid scans are reported in .skipped, not dropped.
+  const listing = await collectSavedScanFiles(nmapsDir, ['.xml'], options);
   const xmlScans = [];
-
-  try {
-    const files = await fs.readdir(nmapsDir);
-    const xmlFiles = files.filter(f => f.endsWith('.xml'));
-
-    for (const file of xmlFiles) {
-      const filePath = path.join(nmapsDir, file);
-      try {
-        const stats = await fs.stat(filePath);
-        const content = await fs.readFile(filePath, 'utf8');
-        const parsed = parseNmapXml(content, file);
-
-        if (parsed.isValid) {
-          xmlScans.push({
-            ...parsed,
-            id: file.replace(/\.xml$/, ''),
-            filePath,
-            sizeBytes: stats.size,
-            mtime: stats.mtime,
-            createdAt: stats.birthtime || stats.mtime
-          });
-        }
-      } catch (err) {
-        logger.warn('NMAP_XML:LIST', `Failed to parse XML scan ${file}: ${err.message}`);
+  const skipped = [...listing.skipped];
+  for (const { file, filePath, stats } of listing.entries) {
+    try {
+      const content = await fs.readFile(filePath, 'utf8');
+      const parsed = parseNmapXml(content, file);
+      if (parsed.isValid) {
+        xmlScans.push({
+          ...parsed,
+          id: file.replace(/\.xml$/, ''),
+          filePath,
+          sizeBytes: stats.size,
+          mtime: stats.mtime,
+          createdAt: stats.birthtime || stats.mtime
+        });
+      } else {
+        skipped.push({ file, error: parsed.error || 'invalid XML scan' });
       }
+    } catch (err) {
+      skipped.push({ file, error: err.message });
+      logger.warn('NMAP_XML:LIST', `Failed to parse XML scan ${file}: ${err.message}`);
     }
-  } catch (err) {
-    logger.warn('NMAP_XML:LIST', `Failed to read XML files from nmaps dir: ${err.message}`);
   }
-
-  return xmlScans.sort((a, b) => b.mtime - a.mtime);
+  return attachListingMeta(xmlScans, { ...listing, skipped, truncated: listing.truncated || skipped.length > listing.skipped.length });
 }
 
 /**
@@ -156,7 +170,11 @@ export async function readXmlScan(filePath) {
   // Saved XML scans live in the XDG nmaps directory. MCP diff/topology
   // handlers forward caller-supplied names here when a listing lookup
   // misses, so an uncontained path would be an arbitrary file read.
-  const targetPath = resolvePathInside(getVigilanteNmapsDir(), filePath);
+  const targetPath = await resolveContainedRealPath(getVigilanteNmapsDir(), filePath);
+  const stats = await fs.stat(targetPath);
+  if (stats.size > MAX_SCAN_FILE_BYTES) {
+    throw new Error(`Scan file too large to read (${stats.size} bytes > ${MAX_SCAN_FILE_BYTES} cap)`);
+  }
   const content = await fs.readFile(targetPath, 'utf8');
   return parseNmapXml(content, path.basename(targetPath));
 }

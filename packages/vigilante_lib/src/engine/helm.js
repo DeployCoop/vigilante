@@ -1,8 +1,31 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { getVigilanteValuesDir, getInstanceValuesDir, sanitizePathComponent } from './config.js';
+
+// A-9: substituted values land raw in YAML text helm consumes. A value
+// carrying a newline + indentation injects arbitrary values keys, and
+// '$&'-style replacement patterns re-insert the placeholder. Validate each
+// value against the charset its kind actually allows (fail closed) and
+// substitute via a replacer function so '$' sequences stay literal.
+const DNS_LABEL = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+const DNS_HOSTNAME = /^[a-zA-Z0-9]([-a-zA-Z0-9]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]*[a-zA-Z0-9])?)*$/;
+const DNS_SUBDOMAIN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
+// Cluster names are operator-chosen identifiers (k3d/k3s names), not YAML
+// structure: word chars, dot, dash, underscore only.
+const CLUSTER_NAME = /^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+
+function assertSubstitutionValue(field, value, pattern, kind, maxLength) {
+  if (typeof value !== 'string' || value.length > maxLength || !pattern.test(value)) {
+    throw new Error(
+      `Invalid ${field} for Helm values substitution: ${JSON.stringify(value)} is not a valid ${kind}; ` +
+      'refusing to render values with an unvalidated substitution (YAML injection guard)'
+    );
+  }
+  return value;
+}
 
 /**
  * Replace template placeholders in values content
@@ -11,23 +34,45 @@ import { getVigilanteValuesDir, getInstanceValuesDir, sanitizePathComponent } fr
  * @returns {string}
  */
 export function renderTemplate(content, context = {}) {
-  let rendered = content;
   const placeholders = {
-    '{{DOMAIN}}': context.domain || 'vigilante.local',
-    '{{TLS_SECRET}}': context.tlsSecretName || 'vigil-soc-tls',
-    '{{NAMESPACE}}': context.namespace || 'default',
-    '{{CLUSTER_NAME}}': context.clusterName || 'vigilante-dev'
+    '{{DOMAIN}}': assertSubstitutionValue('domain', context.domain || 'vigilante.local', DNS_HOSTNAME, 'DNS hostname', 253),
+    '{{TLS_SECRET}}': assertSubstitutionValue('tlsSecretName', context.tlsSecretName || 'vigil-soc-tls', DNS_SUBDOMAIN, 'Kubernetes secret name (DNS subdomain)', 253),
+    '{{NAMESPACE}}': assertSubstitutionValue('namespace', context.namespace || 'default', DNS_LABEL, 'Kubernetes namespace (DNS label)', 63),
+    '{{CLUSTER_NAME}}': assertSubstitutionValue('clusterName', context.clusterName || 'vigilante-dev', CLUSTER_NAME, 'cluster name', 253)
   };
 
+  let rendered = content;
   for (const [key, val] of Object.entries(placeholders)) {
-    rendered = rendered.replaceAll(key, val);
+    rendered = rendered.replaceAll(key, () => val);
   }
 
   return rendered;
 }
 
 /**
- * Resolve Helm values arguments (-f default -f custom) for a chart
+ * Resolve Helm values arguments (-f default -f custom) for a chart.
+ *
+ * A-8 hardening:
+ * - namespace/moduleId/chartName are sanitized before becoming path
+ *   components of candidate override paths, so a '../' in any of them
+ *   cannot read an arbitrary YAML file outside the values trees.
+ * - A defaultValuesPath that cannot be read/rendered THROWS (fail closed)
+ *   instead of warning and installing with chart defaults. Likewise an
+ *   existing custom override that cannot be read/rendered throws instead
+ *   of being silently skipped. Only a genuinely absent candidate is
+ *   skipped.
+ * - Rendered files (which may carry user secrets from custom values) are
+ *   written 0600 into a private mkdtemp dir. The returned args array
+ *   carries a cleanup handle — `await args.cleanup()` removes the temp
+ *   dir, `args.tempDir` / `args.renderedFiles` name what it holds — so
+ *   callers can unlink after helm runs. Callers that spread the array
+ *   (`...valuesArgs`) keep the reference and can still call cleanup.
+ *   Self-cleanup options: `cleanupOnExit: true` removes the dir on
+ *   process exit; `cleanupAfterMs: <ms>` schedules an unref'd timer.
+ *   Neither is on by default: helm installs can run for many minutes and
+ *   deleting values mid-install would break them, so the caller that
+ *   knows when helm finished owns the unlink.
+ *
  * @param {Object} params
  * @param {string} params.moduleId - e.g. 'vigil-soc'
  * @param {string} params.chartName - e.g. 'opensearch' or 'opensearch-dashboards'
@@ -39,7 +84,10 @@ export function renderTemplate(content, context = {}) {
  * @param {string} [params.namespace='default']
  * @param {string} [params.clusterName='vigilante-dev']
  * @param {Function} [params.onLog] - Optional logger
+ * @param {boolean} [params.cleanupOnExit=false] - Remove rendered values on process exit
+ * @param {number} [params.cleanupAfterMs] - Remove rendered values after this many ms (unref'd)
  * @returns {Promise<string[]>} Helm CLI args array (e.g. ['-f', 'path1', '-f', 'path2'])
+ *   with .cleanup(), .tempDir and .renderedFiles attached.
  */
 export async function resolveChartValuesArgs({
   moduleId,
@@ -51,145 +99,152 @@ export async function resolveChartValuesArgs({
   tlsSecretName = 'vigil-soc-tls',
   namespace = 'default',
   clusterName = 'vigilante-dev',
-  onLog = null
+  onLog = null,
+  cleanupOnExit = false,
+  cleanupAfterMs = null
 }) {
   const args = [];
   const cwd = process.cwd();
+
+  // Sanitized single path components for every candidate path below.
+  const safeNamespace = namespace ? sanitizePathComponent(namespace) : namespace;
+  const safeModuleId = sanitizePathComponent(moduleId);
+  const safeChartName = sanitizePathComponent(chartName);
+  const hasNamespace = Boolean(namespace && namespace !== 'default');
 
   // Rendered values go to a private per-call temp directory with sanitized
   // filenames: moduleId/chartName are data, and embedding them raw in a
   // fixed shared-/tmp filename allowed '../' escapes, collisions between
   // concurrent runs, and pre-planted symlink following.
   let tempDir = null;
+  const renderedFiles = [];
   const getTempDir = async () => {
     if (!tempDir) {
       tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-helm-values-'));
     }
     return tempDir;
   };
-  const renderedName = (suffix) =>
-    `${sanitizePathComponent(moduleId)}-${sanitizePathComponent(chartName)}-${suffix}`;
+  const renderedName = (suffix) => `${safeModuleId}-${safeChartName}-${suffix}`;
+  const writeRendered = async (suffix, content) => {
+    const renderedFilePath = path.join(await getTempDir(), renderedName(suffix));
+    await fs.writeFile(renderedFilePath, content, { encoding: 'utf8', mode: 0o600 });
+    renderedFiles.push(renderedFilePath);
+    return renderedFilePath;
+  };
+  let cleanedUp = false;
+  const cleanup = async () => {
+    if (cleanedUp || !tempDir) return;
+    cleanedUp = true;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  };
 
-  // 1. Render default values template if available
-  if (defaultValuesPath) {
-    try {
-      await fs.access(defaultValuesPath);
-      const rawContent = await fs.readFile(defaultValuesPath, 'utf8');
-      const renderedContent = renderTemplate(rawContent, {
-        domain,
-        tlsSecretName,
-        namespace,
-        clusterName
-      });
-
-      const renderedFilePath = path.join(await getTempDir(), renderedName('rendered.yaml'));
-      await fs.writeFile(renderedFilePath, renderedContent, 'utf8');
-
-      args.push('-f', renderedFilePath);
-    } catch (err) {
-      if (onLog) onLog(`[helm] Warning: Could not read default values at ${defaultValuesPath}: ${err.message}`);
+  try {
+    // 1. Render default values template. Fail closed: a caller that named
+    // a default values file expects those defaults applied; proceeding
+    // without them silently installs chart defaults instead.
+    if (defaultValuesPath) {
+      let renderedContent;
+      try {
+        const rawContent = await fs.readFile(defaultValuesPath, 'utf8');
+        renderedContent = renderTemplate(rawContent, {
+          domain,
+          tlsSecretName,
+          namespace,
+          clusterName
+        });
+      } catch (err) {
+        throw new Error(`Could not read/render default Helm values at ${defaultValuesPath}: ${err.message} (refusing to install without module defaults)`);
+      }
+      args.push('-f', await writeRendered('rendered.yaml', renderedContent));
     }
-  }
 
-  // 2. Discover user custom override files
-  const candidatePaths = [];
+    // 2. Discover user custom override files. Every namespace/module/chart
+    // component is sanitized, so candidates stay inside their base tree.
+    const candidatePaths = [];
+    const addCandidates = (baseDir) => {
+      if (hasNamespace) {
+        candidatePaths.push(path.resolve(baseDir, safeNamespace, safeModuleId, `${safeChartName}.yaml`));
+        candidatePaths.push(path.resolve(baseDir, safeNamespace, safeModuleId, `${safeChartName}.yml`));
+        candidatePaths.push(path.resolve(baseDir, safeNamespace, `${safeChartName}.yaml`));
+        candidatePaths.push(path.resolve(baseDir, safeNamespace, `${safeChartName}.yml`));
+      }
+      candidatePaths.push(path.resolve(baseDir, safeModuleId, `${safeChartName}.yaml`));
+      candidatePaths.push(path.resolve(baseDir, safeModuleId, `${safeChartName}.yml`));
+      candidatePaths.push(path.resolve(baseDir, `${safeChartName}.yaml`));
+      candidatePaths.push(path.resolve(baseDir, `${safeChartName}.yml`));
+    };
 
-  // A. Explicit CLI file passed
-  if (customValuesPath) {
-    candidatePaths.push(path.resolve(cwd, customValuesPath));
-  }
-
-  // B. Instance values dir: $XDG_CONFIG_HOME/.vigilante/instances/<clusterName>/values/<namespace>/<module>/<chart>.yaml
-  if (clusterName) {
-    const instValuesDir = getInstanceValuesDir(clusterName);
-    if (namespace && namespace !== 'default') {
-      candidatePaths.push(path.resolve(instValuesDir, namespace, moduleId, `${chartName}.yaml`));
-      candidatePaths.push(path.resolve(instValuesDir, namespace, moduleId, `${chartName}.yml`));
-      candidatePaths.push(path.resolve(instValuesDir, namespace, `${chartName}.yaml`));
-      candidatePaths.push(path.resolve(instValuesDir, namespace, `${chartName}.yml`));
+    // A. Explicit CLI file passed (operator-named path, used as given)
+    if (customValuesPath) {
+      candidatePaths.push(path.resolve(cwd, customValuesPath));
     }
-    candidatePaths.push(path.resolve(instValuesDir, moduleId, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(instValuesDir, moduleId, `${chartName}.yml`));
-    candidatePaths.push(path.resolve(instValuesDir, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(instValuesDir, `${chartName}.yml`));
-  }
 
-  // C. Explicit CLI directory passed
-  if (customValuesDir) {
-    if (namespace && namespace !== 'default') {
-      candidatePaths.push(path.resolve(cwd, customValuesDir, namespace, moduleId, `${chartName}.yaml`));
-      candidatePaths.push(path.resolve(cwd, customValuesDir, namespace, moduleId, `${chartName}.yml`));
-      candidatePaths.push(path.resolve(cwd, customValuesDir, namespace, `${chartName}.yaml`));
-      candidatePaths.push(path.resolve(cwd, customValuesDir, namespace, `${chartName}.yml`));
+    // B. Instance values dir: $XDG_CONFIG_HOME/.vigilante/instances/<clusterName>/values/<namespace>/<module>/<chart>.yaml
+    // (getInstanceValuesDir sanitizes clusterName into a single component.)
+    if (clusterName) {
+      addCandidates(getInstanceValuesDir(clusterName));
     }
-    candidatePaths.push(path.resolve(cwd, customValuesDir, moduleId, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(cwd, customValuesDir, moduleId, `${chartName}.yml`));
-    candidatePaths.push(path.resolve(cwd, customValuesDir, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(cwd, customValuesDir, `${chartName}.yml`));
-  }
 
-  // D. Workspace ./values/<namespace>/<module>/<chart>.yaml or ./values/<module>/<chart>.yaml
-  if (namespace && namespace !== 'default') {
-    candidatePaths.push(path.resolve(cwd, 'values', namespace, moduleId, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(cwd, 'values', namespace, moduleId, `${chartName}.yml`));
-    candidatePaths.push(path.resolve(cwd, 'values', namespace, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(cwd, 'values', namespace, `${chartName}.yml`));
-  }
-  candidatePaths.push(path.resolve(cwd, 'values', moduleId, `${chartName}.yaml`));
-  candidatePaths.push(path.resolve(cwd, 'values', moduleId, `${chartName}.yml`));
-  candidatePaths.push(path.resolve(cwd, 'values', `${chartName}.yaml`));
-  candidatePaths.push(path.resolve(cwd, 'values', `${chartName}.yml`));
+    // C. Explicit CLI directory passed
+    if (customValuesDir) {
+      addCandidates(path.resolve(cwd, customValuesDir));
+    }
 
-  // E. Workspace ./config/values/<namespace>/<module>/<chart>.yaml
-  if (namespace && namespace !== 'default') {
-    candidatePaths.push(path.resolve(cwd, 'config', 'values', namespace, moduleId, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(cwd, 'config', 'values', namespace, moduleId, `${chartName}.yml`));
-    candidatePaths.push(path.resolve(cwd, 'config', 'values', namespace, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(cwd, 'config', 'values', namespace, `${chartName}.yml`));
-  }
-  candidatePaths.push(path.resolve(cwd, 'config', 'values', moduleId, `${chartName}.yaml`));
-  candidatePaths.push(path.resolve(cwd, 'config', 'values', moduleId, `${chartName}.yml`));
-  candidatePaths.push(path.resolve(cwd, 'config', 'values', `${chartName}.yaml`));
-  candidatePaths.push(path.resolve(cwd, 'config', 'values', `${chartName}.yml`));
+    // D. Workspace ./values/<namespace>/<module>/<chart>.yaml or ./values/<module>/<chart>.yaml
+    addCandidates(path.resolve(cwd, 'values'));
 
-  // F. XDG User Directory: $XDG_CONFIG_HOME/vigilante/values/<namespace>/<module>/<chart>.yaml
-  const xdgValuesDir = getVigilanteValuesDir();
-  if (namespace && namespace !== 'default') {
-    candidatePaths.push(path.resolve(xdgValuesDir, namespace, moduleId, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(xdgValuesDir, namespace, moduleId, `${chartName}.yml`));
-    candidatePaths.push(path.resolve(xdgValuesDir, namespace, `${chartName}.yaml`));
-    candidatePaths.push(path.resolve(xdgValuesDir, namespace, `${chartName}.yml`));
-  }
-  candidatePaths.push(path.resolve(xdgValuesDir, moduleId, `${chartName}.yaml`));
-  candidatePaths.push(path.resolve(xdgValuesDir, moduleId, `${chartName}.yml`));
-  candidatePaths.push(path.resolve(xdgValuesDir, `${chartName}.yaml`));
-  candidatePaths.push(path.resolve(xdgValuesDir, `${chartName}.yml`));
+    // E. Workspace ./config/values/<namespace>/<module>/<chart>.yaml
+    addCandidates(path.resolve(cwd, 'config', 'values'));
 
-  // Find first existing user custom file
-  let appliedCustom = false;
-  for (const candidate of candidatePaths) {
-    try {
-      await fs.access(candidate);
+    // F. XDG User Directory: $XDG_CONFIG_HOME/vigilante/values/<namespace>/<module>/<chart>.yaml
+    addCandidates(getVigilanteValuesDir());
+
+    // Find first existing user custom file. Absent candidates are skipped;
+    // an existing candidate that cannot be read/rendered fails closed
+    // rather than silently falling through to another file or none.
+    for (const candidate of candidatePaths) {
+      try {
+        await fs.access(candidate);
+      } catch (err) {
+        if (err.code === 'ENOENT' || err.code === 'ENOTDIR') continue;
+        throw new Error(`Could not access custom Helm values candidate ${candidate}: ${err.message}`);
+      }
       if (onLog) onLog(`[helm] Applying custom values override: ${path.relative(cwd, candidate)}`);
 
       // Always render user custom file as well to resolve any {{DOMAIN}}, {{TLS_SECRET}}, etc.
-      const rawUserContent = await fs.readFile(candidate, 'utf8');
-      const renderedUserContent = renderTemplate(rawUserContent, {
-        domain,
-        tlsSecretName,
-        namespace,
-        clusterName
-      });
+      let renderedUserContent;
+      try {
+        const rawUserContent = await fs.readFile(candidate, 'utf8');
+        renderedUserContent = renderTemplate(rawUserContent, {
+          domain,
+          tlsSecretName,
+          namespace,
+          clusterName
+        });
+      } catch (err) {
+        throw new Error(`Could not read/render custom Helm values override ${candidate}: ${err.message} (refusing to silently skip an existing override)`);
+      }
 
-      const userRenderedFilePath = path.join(await getTempDir(), renderedName('user-rendered.yaml'));
-      await fs.writeFile(userRenderedFilePath, renderedUserContent, 'utf8');
-
-      args.push('-f', userRenderedFilePath);
-      appliedCustom = true;
+      args.push('-f', await writeRendered('user-rendered.yaml', renderedUserContent));
       break;
-    } catch {
-      // File does not exist, check next candidate
     }
+  } catch (err) {
+    await cleanup().catch(() => {});
+    throw err;
+  }
+
+  // Cleanup handle + optional self-cleanup. Attached as properties so the
+  // array stays spreadable into helm argv exactly as before.
+  args.cleanup = cleanup;
+  args.tempDir = tempDir;
+  args.renderedFiles = renderedFiles;
+  if (tempDir && cleanupOnExit) {
+    process.once('exit', () => {
+      try { fsSync.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    });
+  }
+  if (tempDir && Number.isFinite(cleanupAfterMs) && cleanupAfterMs > 0) {
+    setTimeout(() => { cleanup().catch(() => {}); }, cleanupAfterMs).unref();
   }
 
   return args;
@@ -243,8 +298,8 @@ export async function exportStarterValues({
         const rawContent = await fs.readFile(srcPath, 'utf8');
         const rendered = renderTemplate(rawContent, {
           domain,
-          tlsSecretName: `${mod}-tls`,
-          namespace: mod,
+          tlsSecretName: `${safeMod}-tls`,
+          namespace: safeMod,
           clusterName
         });
 
@@ -255,6 +310,9 @@ export async function exportStarterValues({
         if (onLog) onLog(`✔ Exported starter values: ${path.relative(cwd, destPath)}`);
       }
     } catch (err) {
+      // A module the caller named explicitly must fail closed; in
+      // discover-all mode a module without values is just skipped.
+      if (moduleId) throw err;
       if (onLog) onLog(`[helm] Note: No default values found for module '${mod}' (${err.message})`);
     }
   }

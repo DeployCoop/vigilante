@@ -11,8 +11,34 @@ import { logger } from '../utils/logger.js';
  * @param {Array<Object|number|string>} flowEvents - Events with timestamps or numeric timestamps
  * @returns {Object} Interval statistics
  */
+function parseTimestampMs(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return null;
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+
 export function calculateInterArrivalTime(flowEvents = []) {
-  if (!flowEvents || flowEvents.length < 2) {
+  const input = Array.isArray(flowEvents) ? flowEvents : [];
+  // Invalid/missing timestamps are dropped and counted — never replaced
+  // with Date.now(), which would fabricate intervals.
+  const timestamps = [];
+  let droppedInvalidCount = 0;
+  for (const evt of input) {
+    let ts = null;
+    if (typeof evt === 'number' || typeof evt === 'string') ts = parseTimestampMs(evt);
+    else if (evt && typeof evt === 'object') ts = parseTimestampMs(evt.timestamp ?? evt.time);
+    if (ts === null) droppedInvalidCount++;
+    else timestamps.push(ts);
+  }
+  timestamps.sort((a, b) => a - b);
+
+  if (timestamps.length < 2) {
     return {
       intervals: [],
       mean: 0,
@@ -20,23 +46,16 @@ export function calculateInterArrivalTime(flowEvents = []) {
       stdDev: 0,
       min: 0,
       max: 0,
-      count: 0
+      count: 0,
+      inputCount: input.length,
+      validCount: timestamps.length,
+      droppedInvalidCount
     };
   }
 
-  // Extract epoch milliseconds
-  const timestamps = flowEvents.map(evt => {
-    if (typeof evt === 'number') return evt;
-    if (typeof evt === 'string') return Date.parse(evt) || Number(evt);
-    if (evt && evt.timestamp) return Date.parse(evt.timestamp) || Number(evt.timestamp);
-    if (evt && evt.time) return Date.parse(evt.time) || Number(evt.time);
-    return Date.now();
-  }).sort((a, b) => a - b);
-
   const intervals = [];
   for (let i = 1; i < timestamps.length; i++) {
-    const deltaSec = Math.max(0.001, (timestamps[i] - timestamps[i - 1]) / 1000);
-    intervals.push(deltaSec);
+    intervals.push((timestamps[i] - timestamps[i - 1]) / 1000);
   }
 
   const count = intervals.length;
@@ -53,6 +72,26 @@ export function calculateInterArrivalTime(flowEvents = []) {
     stdDev: Number(stdDev.toFixed(2)),
     min: Number(Math.min(...intervals).toFixed(2)),
     max: Number(Math.max(...intervals).toFixed(2)),
+    count,
+    inputCount: input.length,
+    validCount: timestamps.length,
+    droppedInvalidCount
+  };
+}
+
+function statsFromIntervals(intervals) {
+  const count = intervals.length;
+  const mean = count > 0 ? intervals.reduce((a, b) => a + b, 0) / count : 0;
+  const variance = count > 0
+    ? intervals.reduce((acc, v) => acc + Math.pow(v - mean, 2), 0) / count
+    : 0;
+  return {
+    intervals,
+    mean,
+    variance,
+    stdDev: Math.sqrt(variance),
+    min: count > 0 ? Math.min(...intervals) : 0,
+    max: count > 0 ? Math.max(...intervals) : 0,
     count
   };
 }
@@ -66,20 +105,25 @@ export function calculateInterArrivalTime(flowEvents = []) {
 export function detectBeaconingPeriodicity(intervalsOrStats = [], options = {}) {
   let stats;
   let intervals;
+  let droppedInvalidCount = 0;
 
   if (Array.isArray(intervalsOrStats)) {
-    intervals = intervalsOrStats;
-    stats = calculateInterArrivalTime(intervals.map((delta, i) => i * 1000 + delta * 1000));
-    stats.intervals = intervals;
-    const sum = intervals.reduce((a, b) => a + b, 0);
-    stats.mean = intervals.length > 0 ? sum / intervals.length : 0;
-    stats.variance = intervals.length > 0
-      ? intervals.reduce((acc, v) => acc + Math.pow(v - stats.mean, 2), 0) / intervals.length
-      : 0;
-    stats.stdDev = Math.sqrt(stats.variance);
+    // Array input is intervals in seconds. Stats (incl. min/max) are
+    // computed from the intervals themselves; invalid entries dropped.
+    intervals = intervalsOrStats.filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+    droppedInvalidCount = intervalsOrStats.length - intervals.length;
+    stats = statsFromIntervals(intervals);
   } else {
-    stats = intervalsOrStats || {};
-    intervals = stats.intervals || [];
+    const provided = intervalsOrStats || {};
+    droppedInvalidCount = provided.droppedInvalidCount || 0;
+    if (Array.isArray(provided.intervals) && provided.intervals.length > 0) {
+      intervals = provided.intervals.filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+      droppedInvalidCount += provided.intervals.length - intervals.length;
+      stats = statsFromIntervals(intervals);
+    } else {
+      stats = provided;
+      intervals = [];
+    }
   }
 
   if (!intervals || intervals.length < 3) {
@@ -88,6 +132,7 @@ export function detectBeaconingPeriodicity(intervalsOrStats = [], options = {}) 
       confidence: 0,
       dominantIntervalSec: 0,
       jitterPercent: 0,
+      droppedInvalidCount,
       reason: 'Insufficient samples for statistical periodicity calculation (minimum 3 intervals required)'
     };
   }
@@ -119,27 +164,34 @@ export function detectBeaconingPeriodicity(intervalsOrStats = [], options = {}) 
     }
   }
 
-  const spectralConcentration = totalEnergy > 0 ? (maxMagnitude * maxMagnitude) / totalEnergy : 0;
+  // Zero spectral energy means (near-)constant intervals: there is no
+  // variation to distribute across frequencies, which is itself the
+  // strongest periodicity signal, so concentration is treated as 1.
+  const spectralConcentration = totalEnergy > 0 ? (maxMagnitude * maxMagnitude) / totalEnergy : 1;
 
-  // 3. Composite Confidence Scoring
-  // Low jitter (e.g. < 20%) + high consistency -> High beacon confidence
-  let confidence = 0;
+  // 3. Composite Confidence Scoring: jitter tier, adjusted by DFT
+  // spectral concentration. Periodically-modulated jitter (energy
+  // concentrated at one frequency) raises confidence; spectrally flat
+  // (stochastic) variation lowers it. Adjustment bounded to ±10.
+  let jitterConfidence = 0;
   if (jitterRatio <= 0.05) {
-    confidence = 98; // virtually zero jitter = robotic beacon
+    jitterConfidence = 98; // virtually zero jitter = robotic beacon
   } else if (jitterRatio <= 0.15) {
-    confidence = 90; // typical C2 jitter (10-15%)
+    jitterConfidence = 90; // typical C2 jitter (10-15%)
   } else if (jitterRatio <= 0.30) {
-    confidence = 78; // moderate jitter (20-30%)
+    jitterConfidence = 78; // moderate jitter (20-30%)
   } else if (jitterRatio <= 0.45) {
-    confidence = 55; // high jitter or noisy traffic
+    jitterConfidence = 55; // high jitter or noisy traffic
   } else {
-    confidence = Math.max(0, Math.round(40 * (1 - jitterRatio)));
+    jitterConfidence = Math.max(0, Math.round(40 * (1 - jitterRatio)));
   }
+  const spectralAdjustment = Math.round((spectralConcentration - 0.5) * 20);
+  let confidence = Math.max(0, Math.min(100, jitterConfidence + spectralAdjustment));
 
   // Adjust by sample count
   if (N >= 8) confidence = Math.min(100, confidence + 5);
 
-  const isBeaconing = confidence >= (options.minConfidence || 65);
+  const isBeaconing = confidence >= (options.minConfidence ?? 65);
   const dominantIntervalSec = Number(stats.mean.toFixed(2));
 
   let severity = 'LOW';
@@ -150,9 +202,14 @@ export function detectBeaconingPeriodicity(intervalsOrStats = [], options = {}) 
   return {
     isBeaconing,
     confidence,
+    jitterConfidence,
+    spectralConcentration: Number(spectralConcentration.toFixed(3)),
+    spectralAdjustment,
+    dominantFrequencyIndex: dominantFreqIdx,
     dominantIntervalSec,
     jitterPercent,
     sampleCount: N,
+    droppedInvalidCount,
     stats: {
       mean: stats.mean,
       stdDev: stats.stdDev,
@@ -162,8 +219,8 @@ export function detectBeaconingPeriodicity(intervalsOrStats = [], options = {}) 
     severity,
     mitreTechnique: 'T1071.001',
     description: isBeaconing
-      ? `Persistent periodic beaconing detected with ~${dominantIntervalSec}s interval (±${jitterPercent}% jitter, ${confidence}% confidence)`
-      : `Traffic intervals appear stochastic/irregular (Jitter: ${jitterPercent}%)`
+      ? `Persistent periodic beaconing detected with ~${dominantIntervalSec}s interval (±${jitterPercent}% jitter, spectral concentration ${spectralConcentration.toFixed(2)}, ${confidence}% confidence)`
+      : `Traffic intervals appear stochastic/irregular (Jitter: ${jitterPercent}%, spectral concentration ${spectralConcentration.toFixed(2)})`
   };
 }
 

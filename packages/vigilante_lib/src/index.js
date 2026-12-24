@@ -93,7 +93,9 @@ export {
 } from './engine/zap.js';
 export {
   parseSuricataEve,
+  parseSuricataEveFile,
   parseZeekConnLogs,
+  parseZeekConnLogsFile,
   summarizeTrafficAlerts,
   replayPcap,
   listPcapRecordings
@@ -410,6 +412,9 @@ export {
 } from './engine/vectorcti.js';
 
 export {
+  isLegacyLedgerEntry,
+  LEDGER_HASH_VERSION,
+  getLedgerWriteChainCount,
   initAuditLedger,
   appendLedgerEntry,
   getLedgerEntries,

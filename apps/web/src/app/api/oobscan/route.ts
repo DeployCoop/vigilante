@@ -25,7 +25,9 @@ export async function GET(request: Request) {
 
     const oobscanInfo = await checkOobscanInstalled();
     const targets = detectOobTargets({ ip, domain });
-    const scans = await listSavedOobScans().catch(() => []);
+    const scans = (await listSavedOobScans().catch(() =>
+      Object.assign([], { skipped: [], totalFiles: 0, truncated: false })
+    )) as unknown[] & { skipped?: unknown[]; totalFiles?: number; truncated?: boolean };
 
     return NextResponse.json({
       success: true,
@@ -36,7 +38,12 @@ export async function GET(request: Request) {
         name: p.name,
         description: p.description
       })),
-      scans
+      scans,
+      // Listing metadata is attached to the array by the engine and
+      // would be dropped by JSON serialization; surface it explicitly.
+      skipped: scans.skipped ?? [],
+      totalFiles: scans.totalFiles ?? scans.length,
+      truncated: !!scans.truncated
     });
   } catch (err: unknown) {
     return NextResponse.json(

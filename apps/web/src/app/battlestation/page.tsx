@@ -9,6 +9,8 @@ import {
   Network,
 } from 'lucide-react';
 
+import { NoSourceBanner } from '@/components/honest-state';
+
 interface BattleEvent {
   id?: string;
   severity: string;
@@ -26,11 +28,30 @@ export default function BattleStationPage() {
   const [isStreaming, setIsStreaming] = useState<boolean>(true);
   const [severityFilter, setSeverityFilter] = useState<string>('ALL');
   const [selectedEvent, setSelectedEvent] = useState<BattleEvent | null>(null);
+  // The stream route is heartbeat-only until a real telemetry source is
+  // wired (dataSource: 'none'). Surface that instead of presenting the
+  // quiet panes as live detection with nothing to report.
+  const [noSourceMessage, setNoSourceMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isStreaming) return;
 
     const eventSource = new EventSource('/api/events/stream');
+
+    eventSource.addEventListener('heartbeat', (e) => {
+      try {
+        const item = JSON.parse(e.data);
+        if (item.dataSource === 'none') {
+          setNoSourceMessage(
+            item.message || 'No live telemetry source is wired to this stream.'
+          );
+        } else {
+          setNoSourceMessage(null);
+        }
+      } catch {
+        // Ignore parse error
+      }
+    });
 
     eventSource.addEventListener('telemetry', (e) => {
       try {
@@ -64,13 +85,19 @@ export default function BattleStationPage() {
           </div>
           <div>
             <h1 className="text-xl font-bold text-white flex items-center gap-2">
-              BattleStation Live SOC Telemetry
+              BattleStation SOC Telemetry
               <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-rose-950 border border-rose-800 text-rose-300">
-                {isStreaming ? 'STREAMING ACTIVE' : 'PAUSED'}
+                {!isStreaming
+                  ? 'PAUSED'
+                  : noSourceMessage
+                    ? 'NO LIVE SOURCE WIRED'
+                    : events.length > 0
+                      ? 'STREAMING ACTIVE'
+                      : 'CONNECTING'}
               </span>
             </h1>
             <p className="text-xs text-slate-400">
-              Correlating kernel-level eBPF syscalls with live Zeek & Suricata network flow telemetry.
+              Falco eBPF syscall events alongside Zeek & Suricata network flow telemetry, when a live source is wired.
             </p>
           </div>
         </div>
@@ -103,6 +130,12 @@ export default function BattleStationPage() {
           </button>
         </div>
       </div>
+
+      {isStreaming && noSourceMessage && (
+        <NoSourceBanner
+          message={`${noSourceMessage} The panes below are empty because nothing is being ingested — not because detection is running and quiet.`}
+        />
+      )}
 
       {/* Dual Pane Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 min-h-[550px]">
@@ -143,7 +176,9 @@ export default function BattleStationPage() {
               </div>
             ))}
             {falcoEvents.length === 0 && (
-              <div className="text-slate-500 text-xs italic text-center py-12">Listening for container syscall anomalies...</div>
+              <div className="text-slate-500 text-xs italic text-center py-12">
+                {noSourceMessage ? 'No Falco source wired — no events are being ingested.' : 'Listening for container syscall anomalies...'}
+              </div>
             )}
           </div>
         </div>
@@ -187,7 +222,9 @@ export default function BattleStationPage() {
               </div>
             ))}
             {networkEvents.length === 0 && (
-              <div className="text-slate-500 text-xs italic text-center py-12">Monitoring packet streams for signatures...</div>
+              <div className="text-slate-500 text-xs italic text-center py-12">
+                {noSourceMessage ? 'No Zeek/Suricata source wired — no alerts are being ingested.' : 'Monitoring packet streams for signatures...'}
+              </div>
             )}
           </div>
         </div>

@@ -56,4 +56,59 @@ assert.ok(dnsResults.length > 0);
 assert.strictEqual(dnsResults[0].id, 'T1071.004');
 console.log(`✔ Test 5 passed: semanticThreatSearch accurately mapped "${dnsQuery}" to ${dnsResults[0].id} (${dnsResults[0].name}).`);
 
+// Test 6: B-50 — honest labelling, no confidencePercent, similarity kept
+const labelled = semanticThreatSearch('ransomware encrypted volumes', { limit: 3 });
+assert.ok(labelled.length > 0);
+for (const r of labelled) {
+  assert.strictEqual(r.method, 'hash-ngram');
+  assert.strictEqual(r.synthetic, true);
+  assert.strictEqual(r.runner, 'none');
+  assert.strictEqual('confidencePercent' in r, false, 'confidencePercent must be dropped');
+  assert.strictEqual(typeof r.similarityScore, 'number');
+  assert.strictEqual(r.similarity, r.similarityScore);
+}
+console.log('✔ Test 6 passed: results labelled method hash-ngram/synthetic/runner none, no confidencePercent.');
+
+// Test 7: B-50 — topK alias honoured (ink/MCP shape), limit/topK conflict rejected
+assert.strictEqual(semanticThreatSearch('shell container', { topK: 1, minSimilarity: 0 }).length, 1);
+assert.strictEqual(semanticThreatSearch('shell container', { topK: 2, minSimilarity: 0 }).length, 2);
+assert.throws(() => semanticThreatSearch('shell', { limit: 1, topK: 2 }), /Conflicting limit/);
+console.log('✔ Test 7 passed: topK alias honoured, conflicting limit/topK rejected.');
+
+// Test 8: B-50 — ?? semantics + range validation (0 honoured, negatives rejected)
+assert.strictEqual(semanticThreatSearch('shell container', { limit: 0 }).length, 0);
+const zeroFloor = semanticThreatSearch('shell container', { limit: 100, minSimilarity: 0 });
+assert.strictEqual(zeroFloor.length, catalog.length, 'minSimilarity 0 must return the whole corpus');
+assert.throws(() => semanticThreatSearch('shell', { limit: -1 }), RangeError);
+assert.throws(() => semanticThreatSearch('shell', { limit: 1.5 }), RangeError);
+assert.throws(() => semanticThreatSearch('shell', { limit: NaN }), RangeError);
+assert.throws(() => semanticThreatSearch('shell', { minSimilarity: 2 }), RangeError);
+assert.throws(() => semanticThreatSearch('shell', { minSimilarity: NaN }), RangeError);
+assert.deepStrictEqual(semanticThreatSearch(''), []);
+assert.deepStrictEqual(semanticThreatSearch('   ', { minSimilarity: 0 }), []);
+console.log('✔ Test 8 passed: limit/minSimilarity validated, 0 honoured, empty query returns [].');
+
+// Test 9: B-67 — catalog copies: caller mutation cannot poison later searches
+const poisoned = initSemanticThreatCatalog();
+poisoned[0].name = 'POISONED';
+poisoned[0].embedding.fill(999);
+poisoned.length = 0;
+const fresh = initSemanticThreatCatalog();
+assert.ok(fresh.length >= 8);
+assert.notStrictEqual(fresh[0].name, 'POISONED');
+assert.ok(Math.abs(fresh[0].embedding[0]) <= 1);
+const afterPoison = semanticThreatSearch(memoryQuery, { limit: 1 });
+assert.strictEqual(afterPoison[0].id, 'T1003.001');
+assert.ok(fresh.every(c => c.synthetic === true && c.runner === 'none' && c.method === 'hash-ngram'));
+console.log('✔ Test 9 passed: catalog returns isolated copies; mutation does not poison searches.');
+
+// Test 10: B-67 — dimensions bounds
+assert.throws(() => generateLocalEmbedding('x', -1), RangeError);
+assert.throws(() => generateLocalEmbedding('x', 0), RangeError);
+assert.throws(() => generateLocalEmbedding('x', 1.5), RangeError);
+assert.throws(() => generateLocalEmbedding('x', 100000), RangeError);
+assert.strictEqual(generateLocalEmbedding('x', 8).length, 8);
+assert.strictEqual(cosineSimilarity([NaN, 1], [1, 1]), 0);
+console.log('✔ Test 10 passed: dimensions bounded, non-finite cosine fails to 0.');
+
 console.log('🎉 All Local Offline Semantic CTI & Vector Threat Search tests passed successfully!\n');

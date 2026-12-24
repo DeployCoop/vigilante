@@ -146,19 +146,22 @@ export class FalcoModule extends BaseModule {
       clusterName,
       onLog
     });
+    try {
+      const helmArgs = [
+        'upgrade', '--install', '--wait', releaseName, chartPath,
+        '--version', FALCO_CHART_VERSION,
+        '--namespace', targetNamespace,
+        '--kube-context', kubeContext,
+        ...valuesArgs,
+        '--set', `ingress.hosts[0].host=${ingressHost}`,
+        '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
+        '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+      ];
 
-    const helmArgs = [
-      'upgrade', '--install', '--wait', releaseName, chartPath,
-      '--version', FALCO_CHART_VERSION,
-      '--namespace', targetNamespace,
-      '--kube-context', kubeContext,
-      ...valuesArgs,
-      '--set', `ingress.hosts[0].host=${ingressHost}`,
-      '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
-    ];
-
-    await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+      await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+    } finally {
+      await valuesArgs.cleanup();
+    }
 
     if (onLog) {
       onLog(`[falco] Successfully deployed Falco in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);

@@ -34,6 +34,9 @@ export const DataCollectionView = memo(function DataCollectionView({
   const [selectedProfileIdx, setSelectedProfileIdx] = useState(0);
   const [feedback, setFeedback] = useState(null);
   const [nmapInfo, setNmapInfo] = useState({ installed: true, version: '' });
+  // D-9 (CDE-20 pattern): pending destructive action ({kind:'delete-scan', scan})
+  // awaiting [y] confirmation. A single keypress must not delete a saved scan.
+  const [pendingDestructive, setPendingDestructive] = useState(null);
   
   // Custom CIDR / Target Input Mode State
   const [isInputMode, setIsInputMode] = useState(false);
@@ -74,7 +77,10 @@ export const DataCollectionView = memo(function DataCollectionView({
   }, []);
 
   useEffect(() => {
-    checkNmapInstalled().then(setNmapInfo);
+    // D-14: catch → feedback line instead of an unhandled rejection.
+    checkNmapInstalled().then(setNmapInfo).catch((err) => {
+      setFeedback({ type: 'error', text: `✖ Could not check nmap installation: ${err.message}` });
+    });
     loadScans();
   }, [loadScans]);
 
@@ -225,6 +231,18 @@ export const DataCollectionView = memo(function DataCollectionView({
     // ---------------------------------------------------------
     // Mode 2: Standard Navigation & Actions
     // ---------------------------------------------------------
+    // Confirmation gate: only [y] executes, anything else cancels.
+    if (pendingDestructive) {
+      const pending = pendingDestructive;
+      setPendingDestructive(null);
+      if ((input || '').toLowerCase() === 'y') {
+        await handleDeleteScan(pending.scan);
+      } else {
+        setFeedback({ type: 'info', text: `Delete of '${pending.scan.filename}' cancelled.` });
+      }
+      return;
+    }
+
     if (key.tab && onNavigate) {
       onNavigate('menu');
       return;
@@ -319,11 +337,12 @@ export const DataCollectionView = memo(function DataCollectionView({
       return;
     }
 
-    // [d] -> Delete scan
+    // [d] -> Delete scan — only arms the confirmation; [y] deletes.
     if (keyChar === 'd') {
       const scan = scans[cursor];
       if (scan) {
-        await handleDeleteScan(scan);
+        setPendingDestructive({ kind: 'delete-scan', scan });
+        setFeedback(null);
       }
       return;
     }
@@ -482,6 +501,19 @@ export const DataCollectionView = memo(function DataCollectionView({
             scanLogs.slice(-8).map((log, i) =>
               React.createElement(Text, { key: i, color: theme.muted }, log)
             )
+          )
+        )
+      : null,
+
+    // D-9 confirmation banner
+    pendingDestructive
+      ? React.createElement(
+          Box,
+          { marginY: 1, paddingX: 1, borderStyle: 'single', borderColor: theme.error || 'red' },
+          React.createElement(
+            Text,
+            { color: theme.error || 'red', bold: true },
+            `⚠ Delete saved scan '${pendingDestructive.scan.filename}'? Press [y] to confirm, any other key to cancel.`
           )
         )
       : null,

@@ -74,7 +74,11 @@ export const VulnView = memo(function VulnView({
   // Handle selected dossier switch
   useEffect(() => {
     if (dossiers[dossierCursor]) {
-      getHostDossier(dossiers[dossierCursor].target).then(setSelectedDossier);
+      const target = dossiers[dossierCursor].target;
+      // D-14: catch → feedback line instead of an unhandled rejection.
+      getHostDossier(target).then(setSelectedDossier).catch((err) => {
+        setFeedback({ type: 'error', message: `✖ Could not load dossier for ${target}: ${err.message}` });
+      });
     }
   }, [dossierCursor, dossiers]);
 
@@ -113,9 +117,12 @@ export const VulnView = memo(function VulnView({
     if (input === 'r' || input === 'R') {
       setFeedback({ type: 'info', message: 'Re-compiling host dossier...' });
       if (selectedDossier) {
+        // D-14: catch → feedback line instead of an unhandled rejection.
         buildHostDossier(selectedDossier.target).then(refreshed => {
           setSelectedDossier(refreshed);
           setFeedback({ type: 'success', message: `Refreshed dossier for ${refreshed.target}` });
+        }).catch((err) => {
+          setFeedback({ type: 'error', message: `✖ Could not refresh dossier for ${selectedDossier.target}: ${err.message}` });
         });
       }
       return;

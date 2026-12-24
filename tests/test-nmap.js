@@ -14,6 +14,8 @@ import {
   SCAN_PROFILES,
   normalizeCustomArgs,
   validateCustomArgs,
+  parseNmapReportContent,
+  clampScanTimeoutMs,
   NMAP_CUSTOM_ARGS_SPEC,
   MAX_SCAN_OUTPUT_CHARS
 } from '../src/engine/nmap.js';
@@ -233,7 +235,7 @@ async function runTests() {
     {
       const fakeBinDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-fake-nmap-cap-'));
       const fakeNmap = path.join(fakeBinDir, 'nmap');
-      await fs.writeFile(fakeNmap, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Nmap version 7.95"; exit 0; fi\nhead -c 2000000 /dev/zero | tr \'\\0\' \'A\'; echo\n', 'utf8');
+      await fs.writeFile(fakeNmap, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Nmap version 7.95"; exit 0; fi\nwhile [ $# -gt 0 ]; do case "$1" in -oN|-oX) printf "Nmap scan report for 127.0.0.1\\nHost is up.\\nNmap done: 1 IP address (1 host up) scanned in 0.10 seconds\\n" > "$2"; shift 2;; *) shift;; esac; done\nhead -c 2000000 /dev/zero | tr "\\000" "A"; echo\n', 'utf8');
       await fs.chmod(fakeNmap, 0o755);
       const origPath = process.env.PATH;
       process.env.PATH = `${fakeBinDir}:${origPath}`;
@@ -247,6 +249,67 @@ async function runTests() {
         process.env.PATH = origPath;
         await fs.rm(fakeBinDir, { recursive: true, force: true });
       }
+    }
+
+
+    // Test 12: B-14 parser honesty — empty/truncated input is incomplete
+    // with null totals, isCidr from target/total not filename "_",
+    // scanner hostsUp authoritative, down hosts visible.
+    {
+      const empty = parseNmapReportContent('', 'nmap-127.0.0.1-123.nmap');
+      assert.strictEqual(empty.complete, false);
+      assert.strictEqual(empty.totalScanned, null);
+      assert.strictEqual(empty.hostsUp, null);
+      assert.match(empty.summary, /Incomplete/);
+      const trunc = parseNmapReportContent('Nmap scan report for 10.0.0.5\nHost is up (0.001s latency).\n80/tcp open http\n', 'nmap-10.0.0.5-123.nmap');
+      assert.strictEqual(trunc.complete, false);
+      assert.strictEqual(trunc.isCidr, false);
+      assert.strictEqual(trunc.discoveredHostsCount, 1);
+      const single = parseNmapReportContent('Nmap scan report for host (127.0.0.1)\nHost is up.\nNmap done: 1 IP address (1 host up) scanned in 0.10 seconds\n', 'nmap-fe80__1-1234567890.nmap');
+      assert.strictEqual(single.complete, true);
+      assert.strictEqual(single.isCidr, false, 'underscore in filename must not imply CIDR');
+      const cidr = parseNmapReportContent('Nmap scan report for 10.0.1.1\nHost is up.\nNmap scan report for 10.0.1.2\nNote: Host seems down.\nNmap done: 256 IP addresses (1 host up) scanned in 2.00 seconds\n', 'nmap-10.0.1.0_24-1234567890.nmap');
+      assert.strictEqual(cidr.isCidr, true);
+      assert.strictEqual(cidr.hostsUp, 1, 'scanner count authoritative');
+      assert.strictEqual(cidr.hosts.length, 2, 'down host must not vanish');
+      assert.strictEqual(cidr.hosts[1].state, 'down');
+      console.log('✔ Test 12 passed: B-14 incomplete/null totals, isCidr, authoritative counts, down hosts.');
+    }
+
+    // Test 13: B-12 unknown profile throws; B-23 timeout clamp;
+    // B-56c hardcoded subnets marked synthetic/not-detected.
+    {
+      await assert.rejects(runNmapScan({ target: '127.0.0.1', profile: 'bogus' }), /Unknown nmap scan profile/);
+      assert.strictEqual(clampScanTimeoutMs(0), 50);
+      assert.strictEqual(clampScanTimeoutMs(NaN), 600000);
+      assert.strictEqual(clampScanTimeoutMs(10 ** 12), 3600000);
+      assert.strictEqual(clampScanTimeoutMs(200), 200);
+      const subs = detectNetworkSubnets();
+      const hardcoded = subs.filter((x) => x.source === 'hardcoded-default');
+      assert.ok(hardcoded.length >= 1 && hardcoded.every((x) => x.synthetic === true && x.detected === false && /not detected/i.test(x.label)));
+      console.log('✔ Test 13 passed: unknown profile throws, timeout clamped, hardcoded subnets labelled.');
+    }
+
+    // Test 14: B-16 symlink escape refused; B-21 listing caps + skipped.
+    {
+      const { getVigilanteNmapsDir } = await import('../src/engine/config.js');
+      const dir = getVigilanteNmapsDir();
+      const outside = path.join(os.tmpdir(), `vigilante-outside-${Date.now()}.txt`);
+      await fs.writeFile(outside, 'SECRET-OUTSIDE', 'utf8');
+      const link = path.join(dir, 'nmap-link-1.nmap');
+      await fs.symlink(outside, link).catch(() => {});
+      await assert.rejects(readSavedScan(link), /symlink|escapes/);
+      for (let i = 0; i < 3; i++) {
+        await fs.writeFile(path.join(dir, `nmap-cap-${i}.nmap`), 'Nmap done: 1 IP address (0 hosts up) scanned in 0.10 seconds\n', 'utf8');
+      }
+      const capped = await listSavedNmapScans({ limit: 2 });
+      assert.strictEqual(capped.length, 2);
+      assert.ok(Array.isArray(capped.skipped) && capped.skipped.length >= 1, 'skipped must be reported');
+      assert.ok(capped.skipped.some((x) => /symlink|limit/.test(x.error)));
+      assert.strictEqual(capped[0].complete, true);
+      await fs.unlink(link).catch(() => {});
+      await fs.unlink(outside).catch(() => {});
+      console.log('✔ Test 14 passed: symlink escape refused, listing capped with skipped[] reporting.');
     }
 
     console.log('🎉 All Data Collection & Nmap tests passed successfully!');

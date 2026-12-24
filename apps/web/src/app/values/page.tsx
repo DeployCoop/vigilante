@@ -8,6 +8,7 @@ import {
   Download,
   FileCode,
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface ChartItem {
   // Opaque handle from GET; the API no longer discloses filesystem
@@ -25,6 +26,7 @@ export default function ValuesPage() {
   const [selectedChart, setSelectedChart] = useState<ChartItem | null>(null);
   const [editorContent, setEditorContent] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -33,9 +35,12 @@ export default function ValuesPage() {
   const autoSelectedRef = useRef(false);
   const fetchValues = useCallback(() => {
     fetch('/api/values')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.success) {
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setLoadError(describeLoadFailure(res.status, data, 'Values request failed'));
+        } else {
+          setLoadError(null);
           setCharts(data.charts || []);
           if (data.charts?.length > 0 && !autoSelectedRef.current) {
             autoSelectedRef.current = true;
@@ -53,7 +58,7 @@ export default function ValuesPage() {
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Values request failed'); setLoading(false); });
   }, []);
 
   useEffect(() => {
@@ -158,6 +163,8 @@ export default function ValuesPage() {
           </button>
         </div>
       </div>
+
+      {loadError && <LoadErrorBanner label="Helm values" message={loadError} />}
 
       {statusMessage && (
         <div className="p-3 rounded-lg bg-teal-950/60 border border-teal-800 text-teal-300 font-mono text-xs">

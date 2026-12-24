@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { errorMessage } from '@/lib/envelope';
+import { LoadErrorBanner, NoSourceBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface PortInfo {
   port: number;
@@ -23,13 +24,18 @@ interface PortInfo {
 }
 
 interface GeoInfo {
-  city?: string;
-  country?: string;
-  countryCode?: string;
-  isp?: string;
-  latitude?: number;
-  longitude?: number;
+  // B-15: unknown/private geo fields are null (synthetic, runner
+  // 'none'); coordinates are lat/lon, not latitude/longitude.
+  city?: string | null;
+  country?: string | null;
+  countryCode?: string | null;
+  isp?: string | null;
+  lat?: number | null;
+  lon?: number | null;
   isPrivate?: boolean;
+  synthetic?: boolean;
+  runner?: string;
+  geoSource?: string;
 }
 
 interface Host {
@@ -63,6 +69,9 @@ interface TopoNode {
   primaryHostname?: string;
   primaryOs?: string;
   geo?: GeoInfo | null;
+  // B-39: raw dossier is no longer embedded in the graph.
+  dossierSummary?: { riskScore: number; riskTier: string } | null;
+  dossierError?: string;
 }
 
 interface SelectedNode {
@@ -82,6 +91,8 @@ interface SelectedNode {
   primaryHostname?: string;
   primaryOs?: string;
   geo?: GeoInfo | null;
+  dossierSummary?: { riskScore: number; riskTier: string } | null;
+  dossierError?: string;
   isUp?: boolean;
   openPortsCount?: number;
   vulnerabilitiesCount?: number;
@@ -97,9 +108,13 @@ interface TopoLink {
 interface TopologyData {
   topology?: { nodes: TopoNode[]; links: TopoLink[] };
   geocodedHosts?: Host[];
-  scanTarget?: string;
+  scanTarget?: string | null;
   totalHosts?: number;
   totalOpenPorts?: number;
+  // 'none' = no saved scan exists (honest empty, CDE-11);
+  // 'saved-scan' = real scan data.
+  dataSource?: string;
+  synthetic?: boolean;
 }
 
 interface Scan {
@@ -121,6 +136,7 @@ export default function NastyMapPage() {
   const [selectedScanId, setSelectedScanId] = useState<string>('');
   const [topologyData, setTopologyData] = useState<TopologyData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedNode, setSelectedNode] = useState<SelectedNode | null>(null);
   const [filterMode, setFilterMode] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -134,8 +150,12 @@ export default function NastyMapPage() {
   // Load scans on mount
   useEffect(() => {
     fetch('/api/scans')
-      .then((res) => res.json())
-      .then((data) => {
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || data.success === false) {
+          setLoadError(describeLoadFailure(res.status, data, 'Scan list request failed'));
+          return;
+        }
         if (data.scans) {
           setScans(data.scans);
           if (data.scans.length > 0) {
@@ -147,7 +167,7 @@ export default function NastyMapPage() {
           }
         }
       })
-      .catch(() => {});
+      .catch(() => setLoadError('Scan list request failed'));
   }, []);
 
   // Load topology whenever selectedScanId changes. The async IIFE keeps
@@ -160,10 +180,14 @@ export default function NastyMapPage() {
         : `/api/nastymap/topology?layout=force2d`;
       try {
         const res = await fetch(url);
-        const data = await res.json();
-        setTopologyData(data);
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || data.success === false) {
+          setLoadError(describeLoadFailure(res.status, data, 'Topology request failed'));
+        } else {
+          setTopologyData(data);
+        }
       } catch {
-        // keep prior topology on failure
+        setLoadError('Topology request failed');
       } finally {
         setLoading(false);
       }
@@ -256,7 +280,7 @@ export default function NastyMapPage() {
                 </span>
               </h1>
               <p className="text-xs text-slate-400">
-                Target: <span className="font-mono text-cyan-300">{topologyData?.scanTarget || 'Loading network...'}</span> | Total Hosts: <span className="font-mono text-white">{topologyData?.totalHosts || 0}</span> | Open Ports: <span className="font-mono text-white">{topologyData?.totalOpenPorts || 0}</span>
+                Target: <span className="font-mono text-cyan-300">{loading ? 'Loading…' : topologyData?.dataSource === 'none' ? 'no saved scan' : topologyData?.scanTarget || '—'}</span> | Total Hosts: <span className="font-mono text-white">{topologyData?.totalHosts ?? '—'}</span> | Open Ports: <span className="font-mono text-white">{topologyData?.totalOpenPorts ?? '—'}</span>
               </p>
             </div>
           </div>
@@ -305,6 +329,11 @@ export default function NastyMapPage() {
           </button>
         </div>
       </div>
+
+      {loadError && <LoadErrorBanner label="NastyMap data" message={loadError} />}
+      {!loadError && !loading && topologyData?.dataSource === 'none' && (
+        <NoSourceBanner message="No saved scan exists yet — the map is empty because nothing has been scanned, not because the network is clean. Run or upload a scan to populate it." />
+      )}
 
       {/* View Switcher Tabs */}
       <div className="flex items-center justify-between border-b border-slate-800/80">
@@ -445,7 +474,7 @@ export default function NastyMapPage() {
                     const targetNode = topologyData.topology.nodes.find((n) => n.id === (typeof link.target === 'object' ? link.target.id : link.target));
                     if (!sourceNode || !targetNode) return null;
 
-                    const isLateral = link.type === 'lateral-attack-path';
+                    const isLateral = link.type === 'potential-lateral-exposure';
                     const isTraceroute = link.type === 'traceroute';
 
                     return (
@@ -544,7 +573,7 @@ export default function NastyMapPage() {
                             fontWeight="bold"
                             textAnchor="middle"
                           >
-                            {node.riskScore}/100 [{node.riskTier || 'CLEAN'}]
+                            {node.riskScore}/100 [{node.riskTier || 'UNKNOWN'}]
                           </text>
                         )}
                       </g>
@@ -587,9 +616,11 @@ export default function NastyMapPage() {
                     <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${
                       selectedNode.riskTier === 'CRITICAL' ? 'bg-rose-950 text-rose-400 border border-rose-800' :
                       selectedNode.riskTier === 'HIGH' ? 'bg-amber-950 text-amber-400 border border-amber-800' :
-                      'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                      selectedNode.riskTier === 'MEDIUM' ? 'bg-yellow-950 text-yellow-400 border border-yellow-800' :
+                      selectedNode.riskTier === 'LOW' || selectedNode.riskTier === 'CLEAN' ? 'bg-emerald-950 text-emerald-400 border border-emerald-800' :
+                      'bg-slate-800 text-slate-300 border border-slate-700'
                     }`}>
-                      {selectedNode.riskScore || 0}/100 [{selectedNode.riskTier || 'CLEAN'}]
+                      {selectedNode.dossierSummary?.riskScore ?? selectedNode.riskScore ?? '—'}/100 [{selectedNode.dossierSummary?.riskTier || selectedNode.riskTier || 'UNKNOWN — not assessed'}]{selectedNode.dossierError ? ` (dossier error: ${selectedNode.dossierError})` : ''}
                     </span>
                   </div>
                 </div>
@@ -620,8 +651,8 @@ export default function NastyMapPage() {
               {selectedNode.geo && (
                 <div className="pt-2 border-t border-slate-800 text-xs font-mono space-y-1">
                   <div className="text-slate-400 font-semibold">GeoIP Location</div>
-                  <div className="text-slate-300">{selectedNode.geo.city || 'Private LAN'}, {selectedNode.geo.country || 'RFC 1918'}</div>
-                  <div className="text-slate-500 text-[10px]">ISP: {selectedNode.geo.isp || 'Internal Network'}</div>
+                  <div className="text-slate-300">{selectedNode.geo.city || (selectedNode.geo.isPrivate ? 'Private LAN' : 'Unknown location')}, {selectedNode.geo.country || (selectedNode.geo.isPrivate ? 'RFC 1918' : 'unknown')}</div>
+                  <div className="text-slate-500 text-[10px]">ISP: {selectedNode.geo.isp || 'unknown'}{selectedNode.geo.lat == null || selectedNode.geo.lon == null ? ' \u00b7 coordinates unknown' : ` \u00b7 ${selectedNode.geo.lat}, ${selectedNode.geo.lon}`}</div>
                 </div>
               )}
             </div>
@@ -677,10 +708,12 @@ export default function NastyMapPage() {
 
               {/* Host Markers */}
               {hosts.map((h, i: number) => {
-                const isPrivate = h.geo?.isPrivate || !h.geo?.latitude;
-                // Place private LAN hosts in a clustered datacenter representation
-                const cx = isPrivate ? 200 + (i * 35) % 150 : 500 + ((h.geo.longitude || 0) * 2.5);
-                const cy = isPrivate ? 200 + (i * 25) % 100 : 250 - ((h.geo.latitude || 0) * 2.5);
+                const hasCoords = h.geo?.lat != null && h.geo?.lon != null;
+                const isPrivate = h.geo?.isPrivate || !hasCoords;
+                // Place private/unknown-geo hosts in a clustered
+                // representation; never plot null coords as 0,0.
+                const cx = isPrivate ? 200 + (i * 35) % 150 : 500 + ((h.geo?.lon ?? 0) * 2.5);
+                const cy = isPrivate ? 200 + (i * 25) % 100 : 250 - ((h.geo?.lat ?? 0) * 2.5);
                 const isCrit = h.riskTier === 'CRITICAL';
 
                 return (
@@ -705,7 +738,7 @@ export default function NastyMapPage() {
                       textAnchor="middle"
                       className="opacity-0 group-hover:opacity-100 transition-opacity"
                     >
-                      {h.ip} ({h.geo?.country || 'LAN'})
+                      {h.ip} ({h.geo?.country || (h.geo?.isPrivate ? 'LAN' : 'geo unknown')})
                     </text>
                   </g>
                 );
@@ -718,9 +751,9 @@ export default function NastyMapPage() {
                 <div key={i} className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 text-xs font-mono">
                   <div className="flex items-center justify-between text-white font-semibold">
                     <span>{h.ip}</span>
-                    <span className="text-[10px] text-cyan-400">{h.geo?.countryCode || 'LAN'}</span>
+                    <span className="text-[10px] text-cyan-400">{h.geo?.countryCode || (h.geo?.isPrivate ? 'LAN' : 'unknown')}</span>
                   </div>
-                  <div className="text-slate-400 text-[11px] truncate">{h.geo?.city || 'Internal Subnet'}, {h.geo?.country || 'RFC 1918'}</div>
+                  <div className="text-slate-400 text-[11px] truncate">{h.geo?.city || (h.geo?.isPrivate ? 'Internal Subnet' : 'Unknown location')}, {h.geo?.country || (h.geo?.isPrivate ? 'RFC 1918' : 'unknown')}</div>
                   <div className="text-slate-500 text-[10px] pt-1">Open: {h.openPortsCount} ports</div>
                 </div>
               ))}
@@ -791,10 +824,14 @@ export default function NastyMapPage() {
                             ? 'bg-rose-950 text-rose-400 border border-rose-800'
                             : h.riskTier === 'HIGH'
                             ? 'bg-amber-950 text-amber-400 border border-amber-800'
-                            : 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                            : h.riskTier === 'MEDIUM'
+                            ? 'bg-yellow-950 text-yellow-400 border border-yellow-800'
+                            : h.riskTier === 'LOW' || h.riskTier === 'CLEAN'
+                            ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                            : 'bg-slate-800 text-slate-300 border border-slate-700'
                         }`}
                       >
-                        {h.riskScore || 0}/100 [{h.riskTier || 'CLEAN'}]
+                        {h.riskScore ?? '—'}/100 [{h.riskTier || 'UNKNOWN'}]
                       </span>
                     </td>
                   </tr>

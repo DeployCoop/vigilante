@@ -7,15 +7,18 @@ function compareHostPorts(portsA = [], portsB = []) {
   const mapA = new Map();
   const mapB = new Map();
 
-  for (const p of portsA) mapA.set(p.portid, p);
-  for (const p of portsB) mapB.set(p.portid, p);
+  // B-42: key by protocol/portid — 53/tcp and 53/udp are different ports.
+  const portKey = (p) => `${String(p.protocol || 'tcp').toLowerCase()}/${p.portid ?? p.port}`;
+  for (const p of portsA) mapA.set(portKey(p), p);
+  for (const p of portsB) mapB.set(portKey(p), p);
 
-  const allPortIds = Array.from(new Set([...mapA.keys(), ...mapB.keys()])).sort((a, b) => a - b);
+  const allPortKeys = Array.from(new Set([...mapA.keys(), ...mapB.keys()])).sort();
   const diffs = [];
 
-  for (const pid of allPortIds) {
-    const pA = mapA.get(pid);
-    const pB = mapB.get(pid);
+  for (const pkey of allPortKeys) {
+    const pA = mapA.get(pkey);
+    const pB = mapB.get(pkey);
+    const pid = (pB || pA).portid ?? (pB || pA).port;
 
     if (!pA && pB) {
       // Port was added in scan B
@@ -38,15 +41,17 @@ function compareHostPorts(portsA = [], portsB = []) {
       const stateChanged = pA.state !== pB.state;
       const serviceChanged = (pA.service?.name || '') !== (pB.service?.name || '');
       const versionChanged = (pA.service?.version || '') !== (pB.service?.version || '');
+      const productChanged = String(pA.service?.product || '') !== String(pB.service?.product || '');
+      const extrainfoChanged = String(pA.service?.extrainfo || '') !== String(pB.service?.extrainfo || '');
 
-      if (stateChanged || serviceChanged || versionChanged) {
+      if (stateChanged || serviceChanged || versionChanged || productChanged || extrainfoChanged) {
         diffs.push({
           portid: pid,
           protocol: pB.protocol,
           changeType: 'modified',
           oldPort: pA,
           newPort: pB,
-          details: { stateChanged, serviceChanged, versionChanged }
+          details: { stateChanged, serviceChanged, versionChanged, productChanged, extrainfoChanged }
         });
       } else {
         diffs.push({
@@ -74,18 +79,21 @@ export function compareNmapScans(scanA, scanB) {
     throw new Error('Both baseline scan (scanA) and target scan (scanB) are required for comparison.');
   }
 
-  const mapA = new Map();
-  const mapB = new Map();
-
-  for (const h of scanA.hosts || []) {
-    const key = h.ipv4 || h.ipv6 || h.id;
-    mapA.set(key, h);
-  }
-
-  for (const h of scanB.hosts || []) {
-    const key = h.ipv4 || h.ipv6 || h.id;
-    mapB.set(key, h);
-  }
+  // B-42: duplicate IPs and IP-less hosts must not silently merge.
+  // Hosts sharing a key are paired by occurrence index; extras are
+  // reported added/removed. IP-less hosts get unique keys.
+  const hostKey = (h, idx) => h.ipv4 || h.ipv6 || h.mac || h.id || `unknown-host-${idx}`;
+  const buildMap = (hosts) => {
+    const map = new Map();
+    (hosts || []).forEach((h, idx) => {
+      const base = hostKey(h, idx);
+      const seen = [...map.keys()].filter((k) => k === base || k.startsWith(`${base}#`)).length;
+      map.set(seen === 0 ? base : `${base}#${seen + 1}`, h);
+    });
+    return map;
+  };
+  const mapA = buildMap(scanA.hosts);
+  const mapB = buildMap(scanB.hosts);
 
   const allHostKeys = Array.from(new Set([...mapA.keys(), ...mapB.keys()]));
 

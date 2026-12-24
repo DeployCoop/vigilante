@@ -73,4 +73,38 @@ assert.ok(dnsTunnelResult.anomalies[0].query.includes('tunnel.darkc2.com'));
 assert.strictEqual(dnsTunnelResult.anomalies[0].mitreTechnique, 'T1071.004');
 console.log(`✔ Test 4 passed: detectDnsTunneling accurately flagged encoded DNS exfiltration payload.`);
 
+// Test 5 (A-16): invalid timestamps dropped+counted, never fabricated
+const withInvalid = calculateInterArrivalTime([
+  baseEpoch,
+  'not-a-timestamp',
+  { timestamp: null },
+  {},
+  baseEpoch + 60000,
+  baseEpoch + 120000
+]);
+assert.strictEqual(withInvalid.droppedInvalidCount, 3);
+assert.strictEqual(withInvalid.validCount, 3);
+assert.deepStrictEqual(withInvalid.intervals, [60, 60]);
+console.log('✔ Test 5 passed: invalid timestamps dropped and counted, no Date.now fabrication.');
+
+// Test 6 (A-16): array-input min/max recomputed from intervals; DFT in confidence
+const arrayResult = detectBeaconingPeriodicity([10, 20, 30, 40]);
+assert.strictEqual(arrayResult.stats.min, 10);
+assert.strictEqual(arrayResult.stats.max, 40);
+assert.strictEqual(arrayResult.stats.mean, 25);
+assert.strictEqual(typeof arrayResult.spectralConcentration, 'number');
+assert.ok(arrayResult.spectralConcentration >= 0 && arrayResult.spectralConcentration <= 1);
+
+// Periodically modulated jitter (spectrally concentrated) must score
+// higher than same-magnitude shuffled jitter at equal jitter ratio.
+const modulated = Array.from({ length: 16 }, (_, i) => 60 + 12 * Math.sin((2 * Math.PI * i) / 4));
+const shuffled = [72, 48, 60, 60, 48, 72, 60, 60, 60, 72, 48, 60, 60, 48, 72, 60];
+const modResult = detectBeaconingPeriodicity(modulated);
+const shufResult = detectBeaconingPeriodicity(shuffled);
+assert.ok(modResult.spectralConcentration > shufResult.spectralConcentration,
+  `modulated concentration ${modResult.spectralConcentration} > shuffled ${shufResult.spectralConcentration}`);
+assert.ok(modResult.confidence > shufResult.confidence,
+  `DFT must affect confidence: modulated ${modResult.confidence} > shuffled ${shufResult.confidence}`);
+console.log('✔ Test 6 passed: min/max from intervals; spectral concentration incorporated into confidence.');
+
 console.log('🎉 All Statistical C2 Beaconing & FFT Frequency Detector tests passed successfully!\n');

@@ -93,11 +93,12 @@ console.log('✔ Test 1 passed: Sigma and datalake queries treat rule values as 
   // End to end: a hostile step cannot create a file on the host
   const marker = path.join(tmpRoot, 'scenario-pwned');
   const engine = new ScenarioEngine({ scenarioDir: tmpRoot });
-  engine.executeKubectl(`get pods; touch ${marker}`, 'default');
-  engine.executeKubectl(`get pods $(touch ${marker})`, 'default');
+  // B-7: step failures now propagate instead of being masked.
+  assert.throws(() => engine.executeKubectl(`get pods; touch ${marker}`, 'default'));
+  assert.throws(() => engine.executeKubectl(`get pods $(touch ${marker})`, 'default'));
   assert.strictEqual(fsSync.existsSync(marker), false, 'Hostile scenario step created a host file');
   // Invalid namespace is rejected before execution
-  engine.executeKubectl('get pods', 'bad;namespace');
+  assert.throws(() => engine.executeKubectl('get pods', 'bad;namespace'));
   assert.strictEqual(fsSync.existsSync(marker), false);
 }
 console.log('✔ Test 2 passed: Scenario commands are tokenized to argv; shell syntax is inert.');

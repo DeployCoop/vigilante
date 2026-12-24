@@ -15,6 +15,7 @@ spec:
       labels:
         {{- include "opencti.componentLabels" (dict "context" . "component" "minio") | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: minio
           image: {{ include "opencti.image" (dict "context" . "component" "minio") | quote }}

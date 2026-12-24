@@ -145,12 +145,12 @@ console.log('✔ Test 4 passed: Evidence bundles verify the token signature and 
 {
   const outDir = path.join(tmpRoot, 'snapshots');
   await assert.rejects(
-    () => snap.createForensicsSnapshot({ podName: 'web-pod', containerId: 'cid123456', pid: 999999 }, { outputDir: outDir }),
+    () => snap.createForensicsSnapshot({ podName: 'web-pod', containerId: 'cid123456', pid: process.pid }, { outputDir: outDir }),
     /Snapshot sealing key is not configured/
   );
 
   process.env.VIGILANTE_SNAPSHOT_KEY = 'suite-snapshot-key';
-  const created = await snap.createForensicsSnapshot({ podName: 'web-pod', containerId: 'cid123456', pid: 999999 }, { outputDir: outDir });
+  const created = await snap.createForensicsSnapshot({ podName: 'web-pod', containerId: 'cid123456', pid: process.pid }, { outputDir: outDir });
   assert.ok(created.manifest.sealSignature, 'Manifest carries a seal signature');
   const pristine = await snap.verifySnapshotIntegrity(created.snapshotDir);
   assert.strictEqual(pristine.valid, true, 'Pristine snapshot verifies');

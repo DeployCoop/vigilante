@@ -106,6 +106,44 @@ async function runTests() {
     }
     console.log('✔ Test 4 passed: readXmlScan parsed individual XML report file correctly.');
 
+
+    // Test 5: B-54 aggregation — all CPEs, OS accuracy sort, host+port
+    // scripts; B-21/B-16 listing skipped + symlink escape.
+    {
+      const aggXml = SAMPLE_SINGLE_HOST_XML
+        .replace('<cpe>cpe:/a:igor_sysoev:nginx:1.24.0</cpe>', '<cpe>cpe:/a:igor_sysoev:nginx:1.24.0</cpe><cpe>cpe:/o:linux:linux_kernel</cpe>')
+        .replace('<osmatch name="Linux 5.15 - 6.5" accuracy="98" line="1024"/>',
+          '<osmatch name="Weak Guess" accuracy="80" line="1"/><osmatch name="Linux 5.15 - 6.5" accuracy="98" line="1024"/>')
+        .replace('<times', '<hostscript><script id="smb-os-discovery" output="x"/></hostscript><times');
+      const agg = parseNmapXml(aggXml, 'agg.xml');
+      if (!agg.isValid) throw new Error(`agg parse failed: ${agg.error}`);
+      const port80 = agg.hosts[0].ports.find((x) => x.portid === 80);
+      if (!port80.cpes || port80.cpes.length !== 2) throw new Error(`Expected 2 CPEs kept, got ${JSON.stringify(port80.cpes)}`);
+      if (agg.hosts[0].bestOsMatch?.accuracy !== 98) throw new Error('bestOsMatch must be highest accuracy, not first');
+      if (agg.totalPortScripts !== 2) throw new Error(`Expected 2 port scripts, got ${agg.totalPortScripts}`);
+      // Host scripts counted when the underlying parser exposes them.
+      if (agg.hosts[0].hostScripts.length > 0 && agg.totalScripts !== agg.totalPortScripts + agg.totalHostScripts) {
+        throw new Error('totalScripts must include host scripts');
+      }
+      await fs.writeFile(path.join(xmlDir, 'broken.xml'), 'not xml at all <<<', 'utf8');
+      const outside = path.join(os.tmpdir(), `vigilante-xml-outside-${Date.now()}.xml`);
+      await fs.writeFile(outside, SAMPLE_SINGLE_HOST_XML, 'utf8');
+      const link = path.join(xmlDir, 'link.xml');
+      await fs.symlink(outside, link).catch(() => {});
+      const listed = await listSavedXmlScans();
+      if (!Array.isArray(listed.skipped)) throw new Error('listSavedXmlScans must report skipped[]');
+      if (!listed.skipped.some((x) => x.file === 'broken.xml')) throw new Error('invalid XML must be in skipped, not silently dropped');
+      if (!listed.skipped.some((x) => x.file === 'link.xml')) throw new Error('symlink escape must be in skipped');
+      let threw = false;
+      try { await readXmlScan(link); } catch { threw = true; }
+      if (!threw) throw new Error('readXmlScan must refuse symlink escape');
+      const capped = await listSavedXmlScans({ limit: 2 });
+      if (capped.length > 2 || capped.skipped.length < 1 || !capped.skipped.some((x) => /limit|symlink|invalid|not xml/i.test(x.error) || x.file === 'broken.xml')) throw new Error('listing limit + skipped reporting failed');
+      await fs.unlink(link).catch(() => {});
+      await fs.unlink(outside).catch(() => {});
+      console.log('✔ Test 5 passed: B-54 CPEs/OS-sort/scripts, B-21 skipped[], B-16 symlink refusal.');
+    }
+
     console.log('🎉 All Nmap XML Parser & Backend tests passed successfully!');
   } finally {
     try {

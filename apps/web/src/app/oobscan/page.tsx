@@ -8,6 +8,7 @@ import {
   Server,
   Hash,
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface OobTarget {
   value: string;
@@ -93,6 +94,7 @@ interface OobData {
 export default function OobscanPage() {
   const [data, setData] = useState<OobData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [scanning, setScanning] = useState<boolean>(false);
   const [selectedTarget, setSelectedTarget] = useState<string>('127.0.0.1');
   const [customTarget, setCustomTarget] = useState<string>('');
@@ -105,8 +107,14 @@ export default function OobscanPage() {
 
   const fetchOobData = useCallback(() => {
     fetch('/api/oobscan')
-      .then((res) => res.json())
-      .then((d) => {
+      .then(async (res) => {
+        const d = await res.json().catch(() => null);
+        if (!res.ok || !d || d.success === false) {
+          setLoadError(describeLoadFailure(res.status, d, 'OOBscan request failed'));
+          setLoading(false);
+          return;
+        }
+        setLoadError(null);
         setData(d);
         // The target list never contains the hardcoded '127.0.0.1'
         // default (it starts with ff02::1); a default outside the list
@@ -124,7 +132,7 @@ export default function OobscanPage() {
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('OOBscan request failed'); setLoading(false); });
   }, []);
 
   useEffect(() => {
@@ -158,6 +166,8 @@ export default function OobscanPage() {
 
   return (
     <div className="space-y-6">
+      {loadError && <LoadErrorBanner label="OOBscan" message={loadError} />}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-3">

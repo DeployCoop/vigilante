@@ -21,6 +21,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: postgres
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: postgres
           image: "{{ .Values.postgres.image.repository }}{{ if .Values.postgres.image.digest }}@{{ .Values.postgres.image.digest }}{{ else }}:{{ .Values.postgres.image.tag }}{{ end }}"
@@ -31,7 +32,10 @@ spec:
             - name: POSTGRES_USER
               value: {{ .Values.postgres.username | quote }}
             - name: POSTGRES_PASSWORD
-              value: {{ required "postgres.password is required: set it in your values override (install generates one when unset)" .Values.postgres.password | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bloodhound.fullname" . }}-credentials
+                  key: postgres-password
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
           ports:

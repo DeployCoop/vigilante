@@ -17,6 +17,7 @@ spec:
       annotations:
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: platform
           image: {{ include "opencti.image" (dict "context" . "component" "platform") | quote }}

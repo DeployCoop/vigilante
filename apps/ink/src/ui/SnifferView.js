@@ -1,39 +1,57 @@
 /**
- * VIGILANTE Interactive Terminal Live Packet Sniffer & Dissector View
+ * VIGILANTE Interactive Terminal Packet Sniffer & Dissector View
  * React Ink Wireshark-in-Terminal UI:
- * Live streaming packet list, hierarchical protocol layer tree,
+ * Packet list, hierarchical protocol layer tree,
  * and side-by-side Hex + ASCII packet inspection pane.
  */
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useMemo } from 'react';
 import { Box, Text, useInput, useApp } from 'ink';
 import { useTheme } from './theme.js';
 import {
   dissectFullPacket,
   filterPacket,
   formatHexDump,
-  generateSyntheticPacketStream,
   exportToPcap
 } from '../engine/sniffer.js';
-import path from 'node:path';
-import os from 'node:os';
 
-export function SnifferView({ onReturn = null, initialPackets = null }) {
+/**
+ * D-4: this view previously generated a synthetic packet stream when
+ * no packets were supplied — which is how App wires it — and presented
+ * it under a `[LIVE]` header ("Capturing live network packets..."),
+ * with `[s]` exporting the invented packets to a real .pcap that could
+ * be mistaken for captured evidence. The synthetic generation is
+ * deleted: with no `initialPackets` the view shows an honest
+ * no-capture-source state. This view has no live capture mechanism,
+ * so supplied packets are labelled as a provided capture, never LIVE.
+ * Callers passing synthetic/demo packets must say so via
+ * `synthetic: true`; synthetic captures are bannered and PCAP export
+ * is blocked for them (fail-closed: no synthetic pcap as evidence).
+ */
+export function SnifferView({ onReturn = null, initialPackets = null, synthetic = false }) {
   const theme = useTheme();
   const { exit } = useApp();
 
-  const [packets, setPackets] = useState(() => {
-    if (initialPackets && initialPackets.length > 0) {
-      return initialPackets.map((buf, i) => dissectFullPacket(buf, i + 1));
-    }
-    const synthetic = generateSyntheticPacketStream(6);
-    return synthetic.map((buf, i) => dissectFullPacket(buf, i + 1));
-  });
+  const hasPackets = Array.isArray(initialPackets) && initialPackets.length > 0;
+  // Synthetic buffers self-mark (synthetic:true); derive from them too
+  // so a caller that forgets the prop cannot present demo packets as a
+  // real capture.
+  const isSynthetic = synthetic === true || (hasPackets && initialPackets.some(b => b?.synthetic === true));
 
-  const [isPaused, setIsPaused] = useState(false);
+  const packets = useMemo(() => {
+    if (!hasPackets) return [];
+    return initialPackets.map((buf, i) => dissectFullPacket(buf, i + 1));
+  }, [hasPackets, initialPackets]);
+
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [activeFilter, setActiveFilter] = useState('');
-  const [statusMessage, setStatusMessage] = useState('Capturing live network packets...');
+  const [statusMessage, setStatusMessage] = useState(
+    !hasPackets
+      ? 'No capture source connected — no packets. Provide initialPackets from a real capture to dissect them here.'
+      : isSynthetic
+        ? `Loaded ${initialPackets.length} SYNTHETIC demo packet(s). Not a capture; PCAP export is disabled.`
+        : `Loaded ${initialPackets.length} packet(s) from provided capture (not a live capture).`
+  );
 
   // Filtered packets
   const filteredPackets = useMemo(() => {
@@ -57,13 +75,7 @@ export function SnifferView({ onReturn = null, initialPackets = null }) {
       setSelectedIndex(idx => Math.max(0, idx - 1));
     }
     if (key.downArrow || input === 'j') {
-      setSelectedIndex(idx => Math.min(filteredPackets.length - 1, idx + 1));
-    }
-
-    // Toggle Pause
-    if (input === ' ') {
-      setIsPaused(p => !p);
-      setStatusMessage(!isPaused ? 'Capture PAUSED' : 'Capturing live network packets...');
+      setSelectedIndex(idx => Math.min(Math.max(0, filteredPackets.length - 1), idx + 1));
     }
 
     // Cycle filter
@@ -72,13 +84,25 @@ export function SnifferView({ onReturn = null, initialPackets = null }) {
       else if (activeFilter === 'dns') setActiveFilter('tls');
       else if (activeFilter === 'tls') setActiveFilter('tcp');
       else setActiveFilter('');
+      setSelectedIndex(0);
     }
 
-    // Save capture to PCAP
+    // Save capture to PCAP — real provided captures only. Synthetic
+    // packets must never be written out as a .pcap evidence file, and
+    // with no packets there is nothing to export.
     if (input === 's' || input === 'S') {
-      const pcapPath = path.join(os.tmpdir(), `vigilante-capture-${Date.now()}.pcap`);
-      exportToPcap(packets, pcapPath).then(bytes => {
-        setStatusMessage(`Saved ${packets.length} packets (${bytes} bytes) to ${pcapPath}`);
+      if (isSynthetic) {
+        setStatusMessage('✖ PCAP export blocked: these packets are SYNTHETIC demo data, not a capture.');
+        return;
+      }
+      if (packets.length === 0) {
+        setStatusMessage('✖ PCAP export blocked: no capture source connected, nothing to export.');
+        return;
+      }
+      // Random name in the private pcap dir (engine wx/0600), not a
+      // predictable tmp path.
+      exportToPcap(packets, null, { returnDetails: true }).then(({ bytesWritten, filePath }) => {
+        setStatusMessage(`Saved ${packets.length} packets (${bytesWritten} bytes) to ${filePath}`);
       }).catch(err => {
         setStatusMessage(`Error saving PCAP: ${err.message}`);
       });
@@ -101,6 +125,12 @@ export function SnifferView({ onReturn = null, initialPackets = null }) {
     return formatHexDump(selectedPacket.rawBuffer, 128);
   }, [selectedPacket]);
 
+  const sourceTag = !hasPackets
+    ? '[NO SOURCE]'
+    : isSynthetic
+      ? '[SYNTHETIC]'
+      : '[PROVIDED CAPTURE]';
+
   return React.createElement(
     Box,
     { flexDirection: 'column', width: '100%' },
@@ -118,32 +148,74 @@ export function SnifferView({ onReturn = null, initialPackets = null }) {
       React.createElement(
         Box,
         null,
-        React.createElement(Text, { bold: true, color: 'cyan' }, '🦈 VIGILANTE TERMINAL LIVE PACKET SNIFFER '),
+        React.createElement(Text, { bold: true, color: 'cyan' }, '🦈 VIGILANTE TERMINAL PACKET SNIFFER '),
         React.createElement(Text, { color: 'gray' }, '| Deep Protocol Dissector')
       ),
       React.createElement(
         Box,
         null,
-        React.createElement(Text, { color: isPaused ? 'red' : 'green', bold: true }, `[${isPaused ? 'PAUSED' : 'LIVE'}] `),
+        React.createElement(
+          Text,
+          { color: hasPackets && !isSynthetic ? 'green' : 'yellow', bold: true },
+          `${sourceTag} `
+        ),
         React.createElement(Text, { color: 'yellow', bold: true }, `Packets: ${packets.length} `),
         React.createElement(Text, { color: 'gray' }, `| Filter: ${activeFilter || 'ALL'}`)
       )
     ),
 
-    // Hotkey Banner
+    isSynthetic && hasPackets
+      ? React.createElement(
+          Box,
+          { borderStyle: 'single', borderColor: 'yellow', paddingX: 1, marginBottom: 1 },
+          React.createElement(
+            Text,
+            { color: 'yellow', bold: true },
+            '⚠ SYNTHETIC PACKETS: demo data, not captured traffic. PCAP export is disabled.'
+          )
+        )
+      : null,
+
+    // Hotkey Banner — only keys this view handles. (The old [Space]
+    // Pause/Resume toggled a flag on a stream that never streamed.)
     React.createElement(
       Box,
       { flexDirection: 'row', paddingX: 1, marginBottom: 1 },
-      React.createElement(Text, { color: 'yellow', bold: true }, '[Space] '),
-      React.createElement(Text, { color: 'white' }, `${isPaused ? 'Resume' : 'Pause'}  `),
       React.createElement(Text, { color: 'yellow', bold: true }, '[↑/↓ or j/k] '),
       React.createElement(Text, { color: 'white' }, 'Select Packet  '),
       React.createElement(Text, { color: 'cyan', bold: true }, '[f] '),
       React.createElement(Text, { color: 'white' }, `Filter (${activeFilter || 'None'})  `),
-      React.createElement(Text, { color: 'green', bold: true }, '[s] '),
-      React.createElement(Text, { color: 'white' }, 'Export PCAP  '),
+      React.createElement(Text, { color: isSynthetic || !hasPackets ? 'gray' : 'green', bold: true }, '[s] '),
+      React.createElement(
+        Text,
+        { color: isSynthetic || !hasPackets ? 'gray' : 'white' },
+        isSynthetic ? 'Export PCAP (disabled: synthetic)  ' : 'Export PCAP  '
+      ),
       React.createElement(Text, { color: 'gray' }, '[q/Esc] Return to Hub')
     ),
+
+    !hasPackets
+      ? React.createElement(
+          Box,
+          { borderStyle: 'double', borderColor: 'yellow', flexDirection: 'column', padding: 1, marginBottom: 1 },
+          React.createElement(
+            Text,
+            { color: 'yellow', bold: true },
+            '⚠ NO CAPTURE SOURCE CONNECTED'
+          ),
+          React.createElement(
+            Text,
+            { color: 'white' },
+            'This view does not capture live traffic and no packets have been ' +
+              'provided to it, so there is nothing to dissect or export.'
+          ),
+          React.createElement(
+            Text,
+            { color: 'gray' },
+            'Pass `initialPackets` (raw frame buffers) from a real capture to inspect them here.'
+          )
+        )
+      : null,
 
     // Top Pane: Packet List Table
     React.createElement(
@@ -164,8 +236,15 @@ export function SnifferView({ onReturn = null, initialPackets = null }) {
         React.createElement(Text, { bold: true, color: 'gray', width: '22%' }, 'DESTINATION'),
         React.createElement(Text, { bold: true, color: 'gray', width: '36%' }, 'INFO')
       ),
+      filteredPackets.length === 0
+        ? React.createElement(
+            Text,
+            { color: 'gray' },
+            hasPackets ? 'No packets match the active filter.' : 'No packets.'
+          )
+        : null,
       filteredPackets.slice(0, 8).map((pkt, idx) => {
-        const isSelected = idx === selectedIndex;
+        const isSelected = selectedPacket && pkt.index === selectedPacket.index;
         const protoColor = getProtocolColor(pkt.protocol);
 
         return React.createElement(

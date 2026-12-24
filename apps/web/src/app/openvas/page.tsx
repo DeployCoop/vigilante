@@ -11,6 +11,7 @@ import {
   FileText,
   ChevronRight,
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface Finding {
   name: string;
@@ -63,14 +64,19 @@ export default function OpenVASPage() {
   const [customHost, setCustomHost] = useState<string>('');
   const [selectedProfile, setSelectedProfile] = useState<string>('full-and-fast');
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [scanning, setScanning] = useState<boolean>(false);
   const [activeReport, setActiveReport] = useState<ScanReport | null>(null);
 
   const fetchStatus = useCallback(() => {
     fetch('/api/openvas?action=status')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.success) {
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setLoadError(describeLoadFailure(res.status, data, 'OpenVAS status request failed'));
+          setStatus(null);
+        } else {
+          setLoadError(null);
           setStatus(data.status);
           setCredentials(data.credentials);
           setProfiles(data.profiles || []);
@@ -93,7 +99,7 @@ export default function OpenVASPage() {
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('OpenVAS status request failed'); setLoading(false); });
   }, []);
 
   useEffect(() => {
@@ -130,6 +136,8 @@ export default function OpenVASPage() {
 
   return (
     <div className="space-y-6">
+      {loadError && <LoadErrorBanner label="OpenVAS status" message={loadError} />}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-3">
@@ -175,18 +183,18 @@ export default function OpenVASPage() {
         <div className="flex items-center gap-3">
           <div
             className={`w-3 h-3 rounded-full ${
-              status?.ready ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+              status?.ready ? 'bg-emerald-500 animate-pulse' : loadError ? 'bg-rose-500' : 'bg-amber-500'
             }`}
           />
           <div>
             <div className="text-sm font-bold text-white flex items-center gap-2">
               <span>GVM Daemon & Scanner Service</span>
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-800">
-                {status?.ready ? 'READY / OPERATIONAL' : 'INITIALIZING'}
+                {status?.ready ? 'READY / OPERATIONAL' : loading ? 'LOADING' : loadError ? 'STATUS UNKNOWN — LOAD FAILED' : status ? 'NOT READY' : 'STATUS UNKNOWN'}
               </span>
             </div>
             <div className="text-xs text-slate-400 font-mono pt-0.5">
-              Namespace: <code>{status?.namespace || 'default'}</code> | Pods:{' '}
+              Namespace: <code>{status?.namespace || '—'}</code> | Pods:{' '}
               {status?.pods?.length ?? '—'} active
             </div>
           </div>
@@ -297,7 +305,7 @@ export default function OpenVASPage() {
                   >
                     <div>
                       <div className="font-bold text-slate-200">{rep.targetHost || rep.host?.ip || 'Host'}</div>
-                      <div className="text-[10px] text-slate-500">{rep.timestamp || 'Recent'}</div>
+                      <div className="text-[10px] text-slate-500">{rep.timestamp || '—'}</div>
                     </div>
                     <span className="text-xs font-bold text-rose-400">{rep.findings?.length || 0} CVEs</span>
                   </div>

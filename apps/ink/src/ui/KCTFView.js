@@ -51,6 +51,10 @@ export const KCTFView = memo(function KCTFView({
   const [testResult, setTestResult] = useState(null);
   const [isTesting, setIsTesting] = useState(false);
   const [logContent, setLogContent] = useState(null);
+  // D-9 (CDE-20 pattern): pending destructive action
+  // ({kind:'delete'|'toggle', chal}) awaiting [y] confirmation. A single
+  // keypress must not delete or pause/resume a deployed challenge.
+  const [pendingDestructive, setPendingDestructive] = useState(null);
 
   // Tournament & Solver state
   // tournamentMode is a VIEW filter over the live standings (jeopardy /
@@ -223,12 +227,18 @@ export const KCTFView = memo(function KCTFView({
   const handleViewLogs = async (chal) => {
     if (!chal) return;
     setFeedback(`Fetching logs for ${chal.name}...`);
-    const logs = await getChallengeLogs({ challengeName: chal.name, namespace, clusterName, lines: 60 });
+    // D-14: called fire-and-forget from useInput — a rejection here must
+    // land in the feedback line, not kill the TUI.
     try {
-      await openInSystemPager(logs, `kctf-${chal.name}.log`);
-    } catch {
-      setLogContent(logs);
-      setActiveTab('logs');
+      const logs = await getChallengeLogs({ challengeName: chal.name, namespace, clusterName, lines: 60 });
+      try {
+        await openInSystemPager(logs, `kctf-${chal.name}.log`);
+      } catch {
+        setLogContent(logs);
+        setActiveTab('logs');
+      }
+    } catch (err) {
+      setFeedback(`✖ Failed to fetch logs for ${chal.name}: ${err.message}`);
     }
   };
 
@@ -237,14 +247,20 @@ export const KCTFView = memo(function KCTFView({
     if (!chal) return;
     setFeedback(`🗑️ Deleting challenge '${chal.name}'...`);
     setIsLoading(true);
-    const res = await deleteChallenge({ challengeName: chal.name, namespace, clusterName });
-    if (res.success) {
-      setFeedback(`✔ Challenge '${chal.name}' deleted.`);
-      await refreshChallenges();
-    } else {
-      setFeedback(`✖ Failed to delete: ${res.error}`);
+    // D-14: try/catch → feedback; finally clears the loading state.
+    try {
+      const res = await deleteChallenge({ challengeName: chal.name, namespace, clusterName });
+      if (res.success) {
+        setFeedback(`✔ Challenge '${chal.name}' deleted.`);
+        await refreshChallenges();
+      } else {
+        setFeedback(`✖ Failed to delete: ${res.error}`);
+      }
+    } catch (err) {
+      setFeedback(`✖ Failed to delete: ${err.message}`);
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
   // Action: Toggle challenge status
@@ -252,17 +268,22 @@ export const KCTFView = memo(function KCTFView({
     if (!chal) return;
     const newStatus = !chal.deployed;
     setFeedback(`Updating challenge status to ${newStatus ? 'DEPLOYED' : 'PAUSED'}...`);
-    const res = await toggleChallengeStatus({
-      challengeName: chal.name,
-      deployed: newStatus,
-      namespace,
-      clusterName
-    });
-    if (res.success) {
-      setFeedback(`✔ Challenge '${chal.name}' is now ${newStatus ? 'Active' : 'Paused'}.`);
-      await refreshChallenges();
-    } else {
-      setFeedback(`✖ Error updating status: ${res.error}`);
+    // D-14: try/catch → feedback line.
+    try {
+      const res = await toggleChallengeStatus({
+        challengeName: chal.name,
+        deployed: newStatus,
+        namespace,
+        clusterName
+      });
+      if (res.success) {
+        setFeedback(`✔ Challenge '${chal.name}' is now ${newStatus ? 'Active' : 'Paused'}.`);
+        await refreshChallenges();
+      } else {
+        setFeedback(`✖ Error updating status: ${res.error}`);
+      }
+    } catch (err) {
+      setFeedback(`✖ Error updating status: ${err.message}`);
     }
   };
 
@@ -280,6 +301,22 @@ export const KCTFView = memo(function KCTFView({
 
   // Input Handling
   useInput((input, key) => {
+    // Confirmation gate: only [y] executes, anything else cancels.
+    if (pendingDestructive) {
+      const pending = pendingDestructive;
+      setPendingDestructive(null);
+      if ((input || '').toLowerCase() === 'y') {
+        if (pending.kind === 'delete') {
+          handleDeleteChallenge(pending.chal);
+        } else {
+          handleToggleChallenge(pending.chal);
+        }
+      } else {
+        setFeedback(`${pending.kind === 'delete' ? 'Delete' : 'Toggle deployed/paused'} of '${pending.chal.name}' cancelled.`);
+      }
+      return;
+    }
+
     // Dismiss modals with Esc or q
     if (activeTab === 'details' || activeTab === 'logs') {
       if (key.escape || input === 'q' || input === 'Q') {
@@ -391,15 +428,17 @@ export const KCTFView = memo(function KCTFView({
         return;
       }
 
-      // Delete challenge
-      if (input === 'd' || input === 'D') {
-        handleDeleteChallenge(activeChal);
+      // Delete challenge — [d] only arms the confirmation; [y] deletes.
+      if ((input === 'd' || input === 'D') && activeChal) {
+        setPendingDestructive({ kind: 'delete', chal: activeChal });
+        setFeedback(null);
         return;
       }
 
-      // Toggle deployed/paused
-      if (input === 'x' || input === 'X') {
-        handleToggleChallenge(activeChal);
+      // Toggle deployed/paused — [x] only arms the confirmation; [y] toggles.
+      if ((input === 'x' || input === 'X') && activeChal) {
+        setPendingDestructive({ kind: 'toggle', chal: activeChal });
+        setFeedback(null);
         return;
       }
 
@@ -579,6 +618,21 @@ export const KCTFView = memo(function KCTFView({
         )
       )
     ),
+
+    // D-9 confirmation banner
+    pendingDestructive
+      ? React.createElement(
+          Box,
+          { marginBottom: 1, paddingX: 1, borderStyle: 'single', borderColor: theme.error || 'red' },
+          React.createElement(
+            Text,
+            { color: theme.error || 'red', bold: true },
+            pendingDestructive.kind === 'delete'
+              ? `⚠ Delete challenge '${pendingDestructive.chal.name}'? Press [y] to confirm, any other key to cancel.`
+              : `⚠ ${pendingDestructive.chal.deployed ? 'Pause' : 'Resume/deploy'} challenge '${pendingDestructive.chal.name}'? Press [y] to confirm, any other key to cancel.`
+          )
+        )
+      : null,
 
     // Feedback banner
     feedback

@@ -13,7 +13,6 @@ import crypto from 'node:crypto';
 import {
   listSavedXmlScans,
   readXmlScan,
-  parseNmapXml,
   generateTopology,
   generateHeadlessSvg,
   generateHtmlReport,
@@ -120,7 +119,7 @@ import { queryDataLake, runRetrospectiveThreatHunt, getDataLakeBackend } from '.
 import { auditWorkloadIdentity, auditCloudStorageExposure, calculateCloudRiskScore, generateCloudSecReport } from '../engine/cloudsec.js';
 import { listCarvedFiles } from '../engine/forensics.js';
 import { transpileSigmaToSql, runSigmaThreatHunt } from '../engine/sigma.js';
-import { simulateDynamicAttackChain } from '../engine/adversary.js';
+import { simulateDynamicAttackChain, buildAttackGraphFromBloodhound } from '../engine/adversary.js';
 import { detectMemoryAnomalies, parseProcessMemoryMaps } from '../engine/memdump.js';
 import { generateCloudHoneytoken, startCanaryWebhookListener } from '../engine/deception.js';
 import { generateCycloneDxSbom, generateSpdxSbom, verifyCosignSignature } from '../engine/supplychain.js';
@@ -374,7 +373,7 @@ function requireToolConfirmation(name, args) {
 // is returned verbatim only when the operator launches the server with
 // VIGILANTE_MCP_ALLOW_RAW_RESOURCES=1 — an env the LLM cannot set.
 // -------------------------------------------------------------------
-const SECRET_KEY_RE = /(api[-_]?key|access[-_]?key|secret|token|password|passwd|credential|private[-_]?key|signing[-_]?key|bearer|session[-_]?id|cookie|^flag$|custom[-_]?flag|flag[-_]?value|rakp[-_]?hash|^hash$|hash[-_]?value|default[-_]?cred)/i;
+const SECRET_KEY_RE = /(api[-_]?key|access[-_]?key|secret|token|password|passwd|credential|private[-_]?key|signing[-_]?key|bearer|session[-_]?id|cookie|^flag$|custom[-_]?flag|flag[-_]?value|rakp[-_]?hash|^hash$|hash[-_]?value|default[-_]?cred|^pass$)/i;
 const SECRET_SHAPE_RES = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bsk-[A-Za-z0-9_-]{16,}\b/,
@@ -513,7 +512,9 @@ function splitShellWords(value) {
 const NMAP_CUSTOM_ARGS = {
   flags: new Set([
     '-T0', '-T1', '-T2', '-T3', '-T4', '-T5',
-    '-sV', '-sS', '-sT', '-sU', '-sA', '-Pn', '-n', '-v', '-vv', '-vvv'
+    // Mirrors engine NMAP_CUSTOM_ARGS_SPEC (B-56b): no -sA/--min-rate/--max-rate.
+    '-F', '-sV', '-sS', '-sT', '-sU', '-sn', '-Pn', '-n', '-v', '-vv',
+    '--open', '-O', '--reason', '-sP'
   ]),
   // Value-taking flags (keys only — the value shapes are enforced by
   // validateCustomArgsValue below; '-p' needs a port-list shape + range
@@ -522,9 +523,7 @@ const NMAP_CUSTOM_ARGS = {
     '-p': 'portList',
     '--top-ports': /^\d+$/,
     '--max-retries': /^\d+$/,
-    '--host-timeout': /^\d+[smh]$/,
-    '--min-rate': /^\d+$/,
-    '--max-rate': /^\d+$/
+    '--host-timeout': /^\d+[smh]$/
   }
 };
 const OOBSCAN_CUSTOM_ARGS = {
@@ -546,7 +545,6 @@ function validateCustomArgsValue(flag, value, toolName) {
   if (flag === '-p') return isValidPortList(value);
   if (flag === '--top-ports') return /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65535;
   if (flag === '--max-retries') return /^\d+$/.test(value) && Number(value) <= 100;
-  if (flag === '--min-rate' || flag === '--max-rate') return /^\d+$/.test(value) && Number(value) >= 1;
   if (flag === '--host-timeout') return /^\d+[smh]$/.test(value);
   throw new Error(`Custom args rejected for ${toolName}: unknown value flag '${flag}'`);
 }
@@ -1543,7 +1541,7 @@ export function createVigilanteMcpServer() {
               },
               customArgs: {
                 type: 'string',
-                description: 'Custom Nmap command-line arguments when using profile="custom". Accepts a string (shell-word split) or an array; only a small allowlist is accepted (timing -T0..-T5, scan types -sS/-sT/-sU/-sA, -sV, port selection -p/--top-ports, --max-retries, --host-timeout, --min-rate/--max-rate, -Pn, -n, -v). Output (-o*), script (--script, -sC, -A), input-file (-iL), and target arguments are rejected.'
+                description: 'Custom Nmap command-line arguments when using profile="custom". Accepts a string (shell-word split) or an array; only a small allowlist is accepted (flags -F, -sV, -sS, -sT, -sU, -sn, -Pn, -n, -v, -vv, --open, -O, --reason, -sP; timing -T0..-T5; valued --top-ports, -p, --max-retries, --host-timeout). Output (-o*), script (--script, -sC, -A), input-file (-iL), and target arguments are rejected.'
               }
             },
             required: ['target']
@@ -2341,8 +2339,8 @@ export function createVigilanteMcpServer() {
               },
               profile: {
                 type: 'string',
-                description: 'Scan profile: quick, standard, ipmi, ipv6, passive',
-                enum: ['quick', 'standard', 'ipmi', 'ipv6', 'passive']
+                description: 'Scan profile: standard, quick, ipmi-full, link-local, passive, custom',
+                enum: ['standard', 'quick', 'ipmi-full', 'link-local', 'passive', 'custom']
               },
               customArgs: {
                 type: 'string',
@@ -3052,7 +3050,7 @@ export function createVigilanteMcpServer() {
         },
         {
           name: 'verify_cosign_signature',
-          description: 'Verify digital signatures and Rekor transparency log receipts on container images using Cosign/Sigstore.',
+          description: 'Verify a Cosign/Sigstore signature envelope against a caller-supplied, unpinned public key (trust: caller-supplied-key-unpinned; no Rekor transparency-log lookup is performed).',
           inputSchema: {
             type: 'object',
             properties: {
@@ -3208,7 +3206,7 @@ export function createVigilanteMcpServer() {
         },
         {
           name: 'convene_agent_warroom',
-          description: 'Convene an autonomous multi-agent incident war room (Forensics, Threat Intel, SRE Blast Radius, Incident Commander) to debate consensus containment verdict.',
+          description: 'Score caller-supplied incident evidence with a synthetic heuristic war-room scorer (runner: none); returns NO_DATA without evidence and never executes containment.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -3319,7 +3317,7 @@ export function createVigilanteMcpServer() {
           inputSchema: {
             type: 'object',
             properties: {
-              events: { type: 'array', description: 'Array of security alert/telemetry event objects' }
+              events: { type: 'array', maxItems: 5000, description: 'Array of security alert/telemetry event objects (capped at 5000)' }
             },
             required: ['events']
           }
@@ -3390,7 +3388,7 @@ export function createVigilanteMcpServer() {
               podName: { type: 'string', description: 'Kubernetes pod name' },
               containerId: { type: 'string', description: 'Container ID' },
               pid: { type: 'number', description: 'Target process PID' },
-              rootfsDir: { type: 'string', description: 'Optional overlayfs upper rootfs directory' }
+              rootfsDir: { type: 'string', description: 'Optional overlayfs upper rootfs directory; honoured only inside operator-configured VIGILANTE_SNAPSHOT_ROOTFS_BASE bases' }
             },
             required: ['podName']
           }
@@ -3775,10 +3773,10 @@ export function createVigilanteMcpServer() {
           result = await runPing(host, count);
           break;
         case 'mtr':
-          result = await runMtr(host);
+          result = await runMtr(host, { count });
           break;
         case 'curl':
-          result = await runCurlHeaders(host, { port: port || 80, isHttps: port === 443 });
+          result = await runCurlHeaders(host, { port: port || 80, isHttps: port === 443, path: httpPath });
           break;
         case 'dns':
           result = await runDnsLookup(host);
@@ -3787,7 +3785,7 @@ export function createVigilanteMcpServer() {
           result = await runTlsCertDump(host, port || 443);
           break;
         case 'ab':
-          result = await runBenchmark(host, { port: port || 80, path: httpPath, count: count || 100, concurrency: 10 });
+          result = await runBenchmark(host, { port: port || 80, path: httpPath, requests: count || 100, concurrency: 10 });
           break;
         case 'arp':
           result = await runArpCheck(host);
@@ -3826,7 +3824,7 @@ export function createVigilanteMcpServer() {
     // Tool: run_triage_capture
     if (name === 'run_triage_capture') {
       const { network, host, ports = [] } = args;
-      const triage = await runFullTriageCapture(host, { ports, networkCidr: network || 'default' });
+      const triage = await runFullTriageCapture(host, { port: ports[0] ?? null, networkCidr: network || 'default' });
 
       return {
         content: [
@@ -3855,7 +3853,7 @@ export function createVigilanteMcpServer() {
       let parsed = null;
       if (scanRes.xmlFilePath) {
         try {
-          parsed = await parseNmapXml(scanRes.xmlFilePath);
+          parsed = await readXmlScan(scanRes.xmlFilePath);
         } catch {
           // Ignore
         }
@@ -5348,7 +5346,13 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: run_dynamic_adversary_simulation
     if (name === 'run_dynamic_adversary_simulation') {
       const { attackGraph, targetPrincipal, autoContain = false } = args;
-      const result = await simulateDynamicAttackChain(attackGraph, targetPrincipal, { apply: autoContain });
+      // Engine takes (attackPath, { autoContain }); a nodes/edges graph must
+      // be reduced to a path first, and no path is an error, not a 0-hop run.
+      const attackPath = Array.isArray(attackGraph?.hops)
+        ? attackGraph
+        : buildAttackGraphFromBloodhound(attackGraph || {}, targetPrincipal)[0];
+      if (!attackPath) throw new Error(`No attack path to '${targetPrincipal}' in supplied graph`);
+      const result = await simulateDynamicAttackChain(attackPath, { autoContain });
       return {
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }]
       };
@@ -5532,8 +5536,8 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
     // Tool: convene_agent_warroom
     if (name === 'convene_agent_warroom') {
       const session = await conveneIncidentWarRoom(
-        { incidentId: args.incidentId, evidence: args.evidence },
-        args
+        { incidentId: args.incidentId, ...(args.evidence && typeof args.evidence === 'object' ? args.evidence : {}), evidence: args.evidence },
+        { quorumThreshold: args.quorumThreshold }
       );
       const transcript = generateWarRoomTranscript(session);
       return {
@@ -5608,13 +5612,14 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
       const kallsyms = args.kallsymsContent ? parseKallsyms(args.kallsymsContent) : [];
       const syscalls = detectSyscallHooking(kallsyms);
       const hidden = detectHiddenModules(args.procModulesContent || '', args.sysModuleList || []);
-      const taint = analyzeKernelTaint(args.taintValue != null ? args.taintValue : 0);
+      const taint = analyzeKernelTaint(args.taintValue);
       const artifacts = scanRootkitArtifacts();
       const report = generateRootkitReport({
         syscallAnomalies: syscalls,
         hiddenModules: hidden.hiddenModules,
         taintAssessment: taint,
-        artifacts
+        artifacts,
+        coverage: { syscall: syscalls.coverage, hiddenModules: hidden.coverage, artifacts: artifacts.coverage }
       });
       return {
         content: [{ type: 'text', text: JSON.stringify(report, null, 2) }]
@@ -5643,7 +5648,13 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: synthesize_attack_dag
     if (name === 'synthesize_attack_dag') {
-      const dag = buildCausalTimeline(args.events || []);
+      if (!Array.isArray(args.events)) {
+        return { content: [{ type: 'text', text: JSON.stringify({ error: 'events must be an array' }) }], isError: true };
+      }
+      if (args.events.length > 5000) {
+        return { content: [{ type: 'text', text: JSON.stringify({ error: `events capped at 5000 (got ${args.events.length}); split the incident window` }) }], isError: true };
+      }
+      const dag = buildCausalTimeline(args.events);
       const rootCause = identifyRootCause(dag);
       const dwell = calculateDwellTime(dag);
       const ascii = renderAsciiTimeline(dag);
@@ -5654,7 +5665,10 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: run_swarm_duel
     if (name === 'run_swarm_duel') {
-      const sim = runFullDuelSimulation(args);
+      // Strip force*/allowForcedOutcomes at the boundary: only the schema
+      // fields are forwarded, so a caller cannot rig duel outcomes.
+      const { maxRounds, crownJewel, stealthMode } = args;
+      const sim = runFullDuelSimulation({ maxRounds, crownJewel, stealthMode });
       return {
         content: [{ type: 'text', text: JSON.stringify({ metrics: sim.metrics, transcript: sim.transcript }, null, 2) }]
       };
@@ -5696,10 +5710,26 @@ ${observation ? `Observation noted: ${observation}` : ''}`;
 
     // Tool: capture_container_snapshot
     if (name === 'capture_container_snapshot') {
-      const snap = await createForensicsSnapshot(args);
-      return {
-        content: [{ type: 'text', text: JSON.stringify(snap, null, 2) }]
-      };
+      // Containment: never forward raw args (a caller could otherwise set
+      // allowedRootfsBases/allowSynthetic/outputDir/sealingKey). rootfsDir is
+      // honoured only when the operator configured allowed bases via
+      // VIGILANTE_SNAPSHOT_ROOTFS_BASE, which the engine then enforces;
+      // without it a supplied rootfsDir is refused, not silently captured.
+      try {
+        const { podName, containerId, pid, rootfsDir } = args;
+        if (rootfsDir && !process.env.VIGILANTE_SNAPSHOT_ROOTFS_BASE) {
+          throw new Error('rootfsDir capture refused: operator has not configured VIGILANTE_SNAPSHOT_ROOTFS_BASE allowed bases');
+        }
+        const snap = await createForensicsSnapshot({ podName, containerId, pid, rootfsDir });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(snap, null, 2) }]
+        };
+      } catch (err) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ success: false, error: err.message }, null, 2) }],
+          isError: true
+        };
+      }
     }
 
     // Tool: export_rfc3161_evidence_pack

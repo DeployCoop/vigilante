@@ -1,4 +1,5 @@
-import { runPing, runBenchmark, runMtr, runCurlHeaders, runDnsLookup, isBinaryAvailable } from '../src/engine/diagnostics.js';
+import assert from 'node:assert';
+import { runPing, runBenchmark, runMtr, runCurlHeaders, runDnsLookup, runTlsCertDump, runFullTriageCapture, isBinaryAvailable } from '../src/engine/diagnostics.js';
 
 async function runTests() {
   console.log('🧪 Testing Host Network Diagnostics Engine (ping, ab, mtr, curl, dig)...');
@@ -45,6 +46,38 @@ async function runTests() {
     throw new Error('MTR target incorrect');
   }
   console.log(`✔ Test 6 passed: runMtr executed route trace (${mtrRes.tool}).`);
+
+
+  // Test 7 (A-4 regression): URL-component injection and unbounded
+  // numerics are rejected before any probe runs.
+  const injectionHost = 'expected.example@169.254.169.254/latest/meta-data#';
+  await assert.rejects(() => runBenchmark(injectionHost), /bare hostname/, 'benchmark host injection must throw');
+  await assert.rejects(() => runCurlHeaders(injectionHost), /bare hostname/, 'curl host injection must throw');
+  await assert.rejects(() => runTlsCertDump(injectionHost), /bare hostname/, 'tls host injection must throw');
+  await assert.rejects(() => runBenchmark('127.0.0.1:2375'), /bare hostname/, 'embedded port in host must throw');
+  await assert.rejects(() => runCurlHeaders('127.0.0.1', { port: 70000 }), /Invalid port/);
+  await assert.rejects(() => runCurlHeaders('127.0.0.1', { port: 0 }), /Invalid port/);
+  await assert.rejects(() => runTlsCertDump('127.0.0.1', 'https'), /Invalid port/);
+  await assert.rejects(() => runPing('127.0.0.1', 1000000000), /Invalid ping count/, 'unbounded ping count must throw');
+  await assert.rejects(() => runPing('127.0.0.1', 0), /Invalid ping count/);
+  await assert.rejects(() => runMtr('127.0.0.1', { count: 9999 }), /Invalid mtr count/);
+  await assert.rejects(() => runBenchmark('127.0.0.1', { requests: 100000 }), /Invalid benchmark requests/);
+  await assert.rejects(() => runBenchmark('127.0.0.1', { concurrency: 5000 }), /Invalid benchmark concurrency/);
+  await assert.rejects(() => runBenchmark('127.0.0.1', { path: 'http://169.254.169.254/' }), /Invalid HTTP path/);
+  console.log('✔ Test 7 passed: A-4 host/port/count/request bounds reject injection and unbounded probes.');
+
+  // Test 8 (A-21 regression): a benchmark where every probe fails reports
+  // success:false (closed port on loopback; curl fallback or ab either way).
+  const deadBench = await runBenchmark('127.0.0.1', { port: 59999, requests: 5, concurrency: 2 });
+  if (deadBench.success) throw new Error(`All-failed benchmark must not report success: ${JSON.stringify(deadBench)}`);
+  console.log(`✔ Test 8 passed: all-failed benchmark reports success:false (${deadBench.tool}).`);
+
+  // Test 9 (A-21 regression): triage capture where every host-directed
+  // probe fails reports success:false. .invalid never resolves (RFC 2606).
+  const deadTriage = await runFullTriageCapture('nonexistent.invalid', { networkCidr: '127.0.0.0/8' });
+  if (deadTriage.success) throw new Error(`All-failed triage must not report success: probesSucceeded=${deadTriage.probesSucceeded}`);
+  if (deadTriage.probesSucceeded !== 0) throw new Error(`Expected 0 succeeded host probes, got ${deadTriage.probesSucceeded}`);
+  console.log('✔ Test 9 passed: all-failed triage capture reports success:false with probe counts.');
 
   console.log('🎉 All Host Network Diagnostics Engine tests passed successfully!');
 }

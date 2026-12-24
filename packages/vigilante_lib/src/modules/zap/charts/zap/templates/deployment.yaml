@@ -17,10 +17,23 @@ spec:
         app.kubernetes.io/name: {{ include "zap.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: zap
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: ZAP_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.api.existingSecret | default (printf "%s-api" (include "zap.fullname" .)) }}
+                  key: {{ .Values.api.existingSecretKey }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           command:
             - zap.sh
             - -daemon
@@ -29,9 +42,9 @@ spec:
             - -port
             - "8080"
             - -config
-            - api.disablekey=true
+            - api.key=$(ZAP_API_KEY)
             - -config
-            - api.addrs.addr.name=.*
+            - api.addrs.addr.name={{ .Values.api.allowedAddrs }}
             - -config
             - api.addrs.addr.regex=true
           ports:

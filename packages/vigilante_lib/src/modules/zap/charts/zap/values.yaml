@@ -7,8 +7,23 @@ service:
   type: ClusterIP
   port: 8080
 
-ingress:
+# D-2: API key required (chart-generated Secret unless api.key /
+# api.existingSecret set); ingress off by default — the API can launch
+# scans against arbitrary targets, TLS alone does not authenticate.
+api:
+  key: ""
+  existingSecret: ""
+  existingSecretKey: api-key
+  # ZAP api.addrs allowlist (client address/name regex). The key is
+  # the authentication gate; narrow this to known callers if possible.
+  allowedAddrs: ".*"
+
+networkPolicy:
   enabled: true
+  ingressControllerNamespace: kube-system
+
+ingress:
+  enabled: false
   annotations: {}
   hosts:
     - host: zap.vigilante.local

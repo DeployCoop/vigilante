@@ -244,7 +244,7 @@ export default function ArtexPage() {
             )}
           </div>
           <div className="mt-1 text-xs text-slate-400">
-            {statusData?.connection?.url || 'http://localhost:8787'} (MITM Proxy :{statusData?.runtime?.proxyPort || 8788})
+            {statusData?.connection?.url ? `${statusData.connection.url} (MITM Proxy :${statusData?.runtime?.proxyPort ?? '—'})` : '— (no connection coordinates reported)'}
           </div>
         </div>
 

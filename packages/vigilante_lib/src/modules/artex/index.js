@@ -298,7 +298,11 @@ export class ArtexModule extends BaseModule {
         '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
       ];
 
-      await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+      try {
+        await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+      } finally {
+        await valuesArgs.cleanup();
+      }
 
       if (onLog) {
         onLog(`[artex] Successfully deployed ARTEX in namespace '${targetNamespace}' (helm --wait passed)!`);

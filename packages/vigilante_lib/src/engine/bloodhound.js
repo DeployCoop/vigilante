@@ -1,27 +1,128 @@
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import {
   getVigilanteBloodhoundDir,
   ensureVigilanteConfig,
-  getHostEvidenceDir
+  getHostEvidenceDir,
+  writePrivateFile
 } from './config.js';
 import { autoSignIfConfigured } from './gpg.js';
 import { saveEvidenceFile } from './evidence.js';
 import { logger } from '../utils/logger.js';
 
+const METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata',
+  'instance-data'
+]);
+
+function ipv4Octets(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const octets = m.slice(1).map(Number);
+  return octets.every(o => o <= 255) ? octets : null;
+}
+
+/**
+ * URL policy for the BloodHound health probe (fail-closed, A-14):
+ * - http/https only, no embedded credentials, no redirects (a redirect
+ *   could bounce the probe at a metadata endpoint);
+ * - cloud metadata and link-local targets are always blocked
+ *   (169.254.0.0/16, fe80::/10, 100.100.100.200, fd00:ec2::254,
+ *   metadata.google.internal), even with allowRemoteHost;
+ * - by default only loopback/private/link-local-free local targets are
+ *   probed: loopback, RFC1918, CGNAT, ULA, localhost, *.local/*.lan/
+ *   *.internal/*.home.arpa, and single-label intranet names. A public
+ *   host requires the explicit `allowRemoteHost: true` opt-in.
+ * Note: hostname checks are lexical; a local name that resolves to a
+ * metadata address via hostile DNS is not pinned here.
+ * @returns {string|null} Block reason, or null when allowed
+ */
+function bloodhoundUrlBlockReason(parsed, allowRemoteHost) {
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return `protocol '${parsed.protocol}' is not allowed (http/https only)`;
+  }
+  if (parsed.username || parsed.password) {
+    return 'URLs with embedded credentials are not allowed';
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return 'URL has no host';
+  if (METADATA_HOSTS.has(host)) return `metadata host '${host}' is blocked`;
+
+  const v4 = ipv4Octets(host);
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 169 && b === 254) return 'link-local/metadata address is blocked';
+    if (host === '100.100.100.200') return 'cloud metadata address is blocked';
+    if (a === 0) return 'unspecified address is blocked';
+    const isLocal =
+      a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+    if (!isLocal && !allowRemoteHost) {
+      return `public host '${host}' requires allowRemoteHost: true`;
+    }
+    return null;
+  }
+
+  if (host.includes(':')) {
+    // IPv6 literal (URL parser has normalized it).
+    if (host.startsWith('fe8') || host.startsWith('fe9') ||
+        host.startsWith('fea') || host.startsWith('feb')) {
+      return 'link-local address is blocked';
+    }
+    if (host === 'fd00:ec2::254') return 'cloud metadata address is blocked';
+    // IPv4-mapped forms normalize to hex hextets (::ffff:a9fe:a9fe is
+    // 169.254.169.254); treat mapped addresses as non-local so they need
+    // the explicit opt-in rather than slipping past the IPv4 checks.
+    if (host.startsWith('::ffff:')) {
+      if (host.startsWith('::ffff:a9fe:')) return 'link-local/metadata address is blocked';
+      if (!allowRemoteHost) return `public host '${host}' requires allowRemoteHost: true`;
+      return null;
+    }
+    if (host === '::' ) return 'unspecified address is blocked';
+    const isLocal = host === '::1' || host.startsWith('fc') || host.startsWith('fd');
+    if (!isLocal && !allowRemoteHost) {
+      return `public host '${host}' requires allowRemoteHost: true`;
+    }
+    return null;
+  }
+
+  const isLocalName =
+    host === 'localhost' || !host.includes('.') ||
+    /\.(local|lan|internal|home\.arpa)$/.test(host);
+  if (!isLocalName && !allowRemoteHost) {
+    return `public host '${host}' requires allowRemoteHost: true`;
+  }
+  return null;
+}
+
 /**
  * Check if BloodHound CE API endpoint is reachable
  * @param {Object} [options]
  * @param {string} [options.url]
- * @returns {Promise<{ reachable: boolean, endpoint: string, error?: string }>}
+ * @param {boolean} [options.allowRemoteHost] Explicit opt-in to probe a
+ *   public (non-loopback/private/local-name) host. Metadata/link-local
+ *   targets stay blocked regardless. See bloodhoundUrlBlockReason.
+ * @returns {Promise<{ reachable: boolean, endpoint: string, blocked?: boolean, error?: string }>}
  */
 export async function checkBloodhoundAvailable(options = {}) {
   const url = options.url || 'http://127.0.0.1:8080/api/v2/health';
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { reachable: false, endpoint: url, blocked: true, error: 'Invalid URL' };
+  }
+  const blockReason = bloodhoundUrlBlockReason(parsed, options.allowRemoteHost === true);
+  if (blockReason) {
+    return { reachable: false, endpoint: url, blocked: true, error: `Blocked BloodHound URL: ${blockReason}` };
+  }
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2000);
-    const resp = await fetch(url, { signal: controller.signal });
+    const resp = await fetch(parsed, { signal: controller.signal, redirect: 'error' });
     clearTimeout(timeout);
     return { reachable: resp.ok, endpoint: url, status: resp.status };
   } catch (err) {
@@ -228,7 +329,8 @@ export async function ingestBloodhoundData(fileOrData, options = {}) {
     flamingoCredentials: options.flamingoCredentials || []
   });
 
-  const recordId = `bh-${Date.now()}`;
+  // Random suffix: same-millisecond ingests must not collide/overwrite.
+  const recordId = `bh-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
   const record = {
     id: recordId,
     timestamp: new Date().toISOString(),
@@ -243,17 +345,37 @@ export async function ingestBloodhoundData(fileOrData, options = {}) {
   };
 
   const savePath = path.join(bloodhoundDir, `${recordId}.json`);
-  await fs.writeFile(savePath, JSON.stringify(record, null, 2), 'utf8');
+  // Parsed AD graph is sensitive identity data: owner-only.
+  await writePrivateFile(savePath, JSON.stringify(record, null, 2), 'utf8');
 
+  // Evidence-save failure is surfaced on the result, never swallowed
+  // behind a success return (A-14). The local record above still exists;
+  // `success` reflects the full ingest including signed evidence.
+  let evidenceSaved = false;
+  let evidenceError = null;
+  let evidenceSigned = false;
   try {
-    await saveEvidenceFile('bloodhound', 'identity-graph', `${recordId}.json`, JSON.stringify(record, null, 2));
-    await autoSignIfConfigured(path.join(getHostEvidenceDir('bloodhound', 'identity-graph'), `${recordId}.json`));
+    const evidenceRes = await saveEvidenceFile('bloodhound', 'identity-graph', `${recordId}.json`, JSON.stringify(record, null, 2));
+    evidenceSigned = Boolean(evidenceRes?.isSigned);
+    const signRes = await autoSignIfConfigured(path.join(getHostEvidenceDir('bloodhound', 'identity-graph'), `${recordId}.json`));
+    if (signRes?.error) {
+      throw new Error(`Evidence signing failed: ${signRes.error}`);
+    }
+    evidenceSigned = evidenceSigned || Boolean(signRes?.isSigned);
+    evidenceSaved = true;
   } catch (err) {
+    evidenceError = err.message;
     logger.warn('BLOODHOUND', `Failed to save signed evidence: ${err.message}`);
   }
 
   logger.info('BLOODHOUND', `Ingested identity graph data record: ${recordId}`);
-  return record;
+  return {
+    ...record,
+    success: evidenceSaved,
+    evidenceSaved,
+    evidenceSigned,
+    evidenceError
+  };
 }
 
 /**

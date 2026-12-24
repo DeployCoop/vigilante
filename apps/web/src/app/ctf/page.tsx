@@ -109,6 +109,40 @@ interface ScoreboardHill {
   pointsPerTick: number;
 }
 
+interface DetectionTrainingEvent {
+  label: 'malicious' | 'benign';
+  event: Record<string, string | number | boolean | null>;
+}
+
+interface DetectionChallenge {
+  id: string;
+  challengeId: string;
+  title: string;
+  difficulty: string;
+  description: string;
+  brief: string;
+  synthetic: boolean;
+  points: number;
+  currentPoints: number;
+  solvesCount: number;
+  firstBlood: string | null;
+  solved: boolean;
+  thresholds: { precision: number; recall: number };
+  trainingEvents: DetectionTrainingEvent[];
+  ruleSkeleton: string;
+}
+
+interface DetectionFeedback {
+  solved: boolean;
+  truePositives: number;
+  falsePositives: number;
+  falseNegatives: number;
+  trueNegatives: number;
+  precision: number;
+  recall: number;
+  thresholds: { precision: number; recall: number };
+}
+
 interface ScoreboardData {
   tournament: {
     id: string;
@@ -166,6 +200,17 @@ export default function CTFArenaPage() {
   const [regError, setRegError] = useState<string | null>(null);
   const [regLoading, setRegLoading] = useState<boolean>(false);
   const [regCopied, setRegCopied] = useState<boolean>(false);
+
+  // Detection-rule challenge state. Public metadata includes labelled
+  // training events only; grading feedback is aggregate metrics from the
+  // server-side held-out set.
+  const [detections, setDetections] = useState<DetectionChallenge[]>([]);
+  const [detectionChallengeId, setDetectionChallengeId] = useState<string>('');
+  const [detectionRule, setDetectionRule] = useState<string>('');
+  const [detectionFeedback, setDetectionFeedback] = useState<DetectionFeedback | null>(null);
+  const [detectionResult, setDetectionResult] = useState<string | null>(null);
+  const [detectionError, setDetectionError] = useState<string | null>(null);
+  const [detectionLoading, setDetectionLoading] = useState<boolean>(false);
 
   // Socratic Mentor modal state
   const [mentorOpen, setMentorOpen] = useState<boolean>(false);
@@ -237,6 +282,35 @@ export default function CTFArenaPage() {
     }
   };
 
+  const handleSubmitDetectionRule = async () => {
+    if (!detectionChallengeId || !detectionRule.trim()) return;
+    setDetectionLoading(true);
+    setDetectionResult(null);
+    setDetectionError(null);
+    setDetectionFeedback(null);
+    try {
+      const res = await fetch('/api/ctf/challenges', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challengeId: detectionChallengeId, rule: detectionRule })
+      });
+      const data = await res.json();
+      if (data.feedback) {
+        setDetectionFeedback(data.feedback as DetectionFeedback);
+      }
+      if (res.ok && data.success) {
+        setDetectionResult(`Detection rule accepted — ${data.points ?? 0} points for ${data.teamName || 'your team'}`);
+        fetchScoreboard();
+      } else {
+        setDetectionError(data.reason || data.error || `Detection rule submission failed (${res.status})`);
+      }
+    } catch {
+      setDetectionError('Detection rule submission failed — could not reach the API');
+    } finally {
+      setDetectionLoading(false);
+    }
+  };
+
   const handleRegisterTeam = async () => {
     if (!regName.trim()) return;
     setRegLoading(true);
@@ -290,6 +364,12 @@ export default function CTFArenaPage() {
       .then((data) => {
         setCategories(data.categories || []);
         setChallenges(data.challenges || []);
+        const loadedDetections = (data.detections || []) as DetectionChallenge[];
+        setDetections(loadedDetections);
+        if (loadedDetections.length > 0) {
+          setDetectionChallengeId((current) => current || loadedDetections[0].challengeId);
+          setDetectionRule((current) => current || loadedDetections[0].ruleSkeleton || '');
+        }
         setLoading(false);
       })
       .catch(() => setLoading(false));
@@ -382,6 +462,7 @@ export default function CTFArenaPage() {
     if (activeCategory === 'all') return true;
     return c.category === activeCategory;
   });
+  const selectedDetection = detections.find((d) => d.challengeId === detectionChallengeId) || detections[0] || null;
 
   return (
     <div className="space-y-6">
@@ -694,6 +775,127 @@ export default function CTFArenaPage() {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Detection-rule challenges — public brief/training data from
+          GET /api/ctf/challenges; held-out grading stays server-side. */}
+      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+          <h2 className="text-base font-bold text-white">🛡️ Detection Rule Challenges</h2>
+          {selectedDetection && (
+            <span className="text-[11px] font-mono text-slate-400">
+              {selectedDetection.currentPoints} pts · precision ≥ {selectedDetection.thresholds.precision} · recall ≥ {selectedDetection.thresholds.recall}
+              {selectedDetection.solved ? ' · solved' : ''}
+            </span>
+          )}
+        </div>
+
+        {detections.length === 0 ? (
+          <p className="text-xs font-mono text-slate-400">No detection challenges are currently loaded.</p>
+        ) : (
+          <>
+            <select
+              value={selectedDetection?.challengeId || ''}
+              onChange={(e) => {
+                const next = detections.find((d) => d.challengeId === e.target.value);
+                setDetectionChallengeId(e.target.value);
+                setDetectionRule(next?.ruleSkeleton || '');
+                setDetectionFeedback(null);
+                setDetectionResult(null);
+                setDetectionError(null);
+              }}
+              className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 outline-none focus:border-emerald-500"
+            >
+              {detections.map((detection) => (
+                <option key={detection.challengeId} value={detection.challengeId}>
+                  {detection.title} ({detection.difficulty}, {detection.currentPoints} pts)
+                </option>
+              ))}
+            </select>
+
+            {selectedDetection && (
+              <>
+                <div className="space-y-2">
+                  <p className="text-xs text-slate-300 leading-relaxed">{selectedDetection.description}</p>
+                  <div className="text-xs text-slate-400 leading-relaxed whitespace-pre-wrap">{selectedDetection.brief}</div>
+                  <p className="text-[11px] font-mono text-slate-500">
+                    Synthetic training data · {selectedDetection.solvesCount} solve(s)
+                    {selectedDetection.firstBlood ? ` · first blood: ${selectedDetection.firstBlood}` : ''}
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold text-slate-300 font-mono">Labelled Training Events</h3>
+                  <div className="overflow-x-auto border border-slate-800 rounded-lg">
+                    <table className="w-full text-[11px] font-mono">
+                      <thead>
+                        <tr className="text-left text-slate-500 border-b border-slate-800">
+                          <th className="py-1.5 px-2">Label</th>
+                          <th className="py-1.5 px-2">Event</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {selectedDetection.trainingEvents.map((entry, index) => (
+                          <tr key={`${entry.label}-${index}`} className="border-b border-slate-800/60 text-slate-300 align-top">
+                            <td className={`py-1.5 px-2 font-bold ${entry.label === 'malicious' ? 'text-rose-300' : 'text-emerald-300'}`}>
+                              {entry.label}
+                            </td>
+                            <td className="py-1.5 px-2">
+                              <code className="whitespace-pre-wrap break-all">{JSON.stringify(entry.event)}</code>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="text-xs font-bold text-slate-300 font-mono" htmlFor="detection-rule-editor">
+                    Sigma-subset YAML rule
+                  </label>
+                  <textarea
+                    id="detection-rule-editor"
+                    value={detectionRule}
+                    onChange={(e) => setDetectionRule(e.target.value)}
+                    maxLength={16384}
+                    spellCheck={false}
+                    className="w-full h-72 bg-slate-900 border border-slate-800 rounded-lg p-3 text-xs font-mono text-slate-200 outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    onClick={handleSubmitDetectionRule}
+                    disabled={detectionLoading || !detectionChallengeId || !detectionRule.trim()}
+                    className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs font-mono transition-colors disabled:opacity-50"
+                  >
+                    {detectionLoading ? 'Grading…' : 'Submit Detection Rule'}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {detectionFeedback && (
+              <div className="p-3 rounded-xl border border-cyan-800 bg-cyan-950/40 text-cyan-200 font-mono text-xs space-y-1">
+                <div className="font-bold">Held-out aggregate feedback</div>
+                <div>
+                  TP {detectionFeedback.truePositives} · FP {detectionFeedback.falsePositives} · FN {detectionFeedback.falseNegatives} · TN {detectionFeedback.trueNegatives}
+                </div>
+                <div>
+                  Precision {detectionFeedback.precision.toFixed(3)} / {detectionFeedback.thresholds.precision} · Recall {detectionFeedback.recall.toFixed(3)} / {detectionFeedback.thresholds.recall}
+                </div>
+              </div>
+            )}
+            {detectionResult && (
+              <div className="p-3 rounded-xl border border-emerald-800 bg-emerald-950/40 text-emerald-300 font-mono text-xs">
+                {detectionResult}
+              </div>
+            )}
+            {detectionError && (
+              <div className="p-3 rounded-xl border border-rose-800 bg-rose-950/40 text-rose-300 font-mono text-xs">
+                {detectionError}
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       {/* Category Filter Pills */}

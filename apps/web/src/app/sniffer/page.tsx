@@ -9,6 +9,7 @@ import {
   Download,
   ChevronDown,
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface EthernetInfo {
   srcMac?: string;
@@ -77,12 +78,16 @@ export default function SnifferPage() {
   const [filter, setFilter] = useState<string>('');
   const [exportedStatus, setExportedStatus] = useState<string | null>(null);
   const [synthetic, setSynthetic] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const fetchPackets = useCallback(() => {
     fetch(`/api/sniffer?filter=${filter}`)
-      .then((res) => res.json())
-      .then((d) => {
-        if (d.success) {
+      .then(async (res) => {
+        const d = await res.json().catch(() => null);
+        if (!res.ok || !d?.success) {
+          setLoadError(describeLoadFailure(res.status, d, 'Sniffer request failed'));
+        } else {
+          setLoadError(null);
           setPackets(d.packets || []);
           setSynthetic(Boolean(d.synthetic));
           setSelectedPacket((prev) => {
@@ -98,7 +103,7 @@ export default function SnifferPage() {
           });
         }
       })
-      .catch(() => {});
+      .catch(() => setLoadError('Sniffer request failed'));
   }, [filter]);
 
   useEffect(() => {
@@ -147,6 +152,8 @@ export default function SnifferPage() {
 
   return (
     <div className="space-y-6">
+      {loadError && <LoadErrorBanner label="Sniffer" message={loadError} />}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-3">

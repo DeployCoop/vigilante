@@ -25,14 +25,14 @@ async function runTests() {
   console.log('✔ Test 1 passed: Sandboxed WebAssembly plugin loaded and validated.');
 
   // Test 2: Execute Wasm detector on normal traffic
-  const cleanVerdict = executeWasmDetector(plugin, { destPort: 80, rate: 10 });
+  const cleanVerdict = await executeWasmDetector(plugin, { destPort: 80, rate: 10 });
   if (cleanVerdict.verdict !== 'CLEAN' || cleanVerdict.rawScore !== 90) {
     throw new Error(`Unexpected clean verdict: ${JSON.stringify(cleanVerdict)}`);
   }
   console.log(`✔ Test 2 passed: Normal event evaluated by Wasm: [${cleanVerdict.verdict}] (Score: ${cleanVerdict.rawScore}).`);
 
   // Test 3: Execute Wasm detector on anomalous traffic
-  const threatVerdict = executeWasmDetector(plugin, { destPort: 445, rate: 800 });
+  const threatVerdict = await executeWasmDetector(plugin, { destPort: 445, rate: 800 });
   if (threatVerdict.verdict !== 'CRITICAL_ANOMALY' || threatVerdict.rawScore !== 1245) {
     throw new Error(`Unexpected threat verdict: ${JSON.stringify(threatVerdict)}`);
   }
@@ -72,7 +72,7 @@ async function runTests() {
   const memProbe = await loadWasmPlugin(memProbeBytes, {
     env: { memory: new WebAssembly.Memory({ initial: 99, maximum: 99 }) }
   });
-  if (typeof memProbe.exports.mem_pages !== 'function' || memProbe.exports.mem_pages() !== 1) {
+  if (typeof memProbe.exports.mem_pages !== 'function' || await memProbe.exports.mem_pages() !== 1) {
     throw new Error('Caller-supplied env.memory overrode the host memory');
   }
   console.log('✔ Test 6 passed: Caller env.memory cannot override the host memory (mem_pages() == 1).');
@@ -99,7 +99,48 @@ async function runTests() {
   }
   console.log('✔ Test 7 passed: Oversized plugins refused at load and install.');
 
-  console.log('🎉 ALL 7 WASM PLUGIN TESTS PASSED SUCCESSFULLY!\n');
+  // Test 8 (B-5/B-46/B-47/B-69/B-70): bounds, honesty, fail-closed
+  const { decompileWasmToWat } = await import('../src/engine/wasm.js');
+  let nullErr = null;
+  try { await loadWasmPlugin(null); } catch (e) { nullErr = e; }
+  if (!nullErr) throw new Error('loadWasmPlugin(null) must not substitute the default detector');
+  let importErr = null;
+  try { await loadWasmPlugin(DEFAULT_DETECTOR_WASM_BYTES, { evil: { run: () => 1 } }); } catch (e) { importErr = e; }
+  if (!importErr) throw new Error('caller host imports must be refused by default');
+  const unknownVerdict = await executeWasmDetector(plugin, { destPort: 'x', rate: NaN });
+  if (unknownVerdict.verdict !== 'UNKNOWN') throw new Error(`invalid event must be UNKNOWN, got ${unknownVerdict.verdict}`);
+  // Infinite-loop detector: (func (export "detect_threat") (param i32 i32) (result i32) (loop (br 0)) (i32.const 0))
+  const loopBytes = new Uint8Array([
+    0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,
+    0x01,0x07,0x01,0x60,0x02,0x7f,0x7f,0x01,0x7f,
+    0x03,0x02,0x01,0x00,
+    0x07,0x11,0x01,0x0d,0x64,0x65,0x74,0x65,0x63,0x74,0x5f,0x74,0x68,0x72,0x65,0x61,0x74,0x00,0x00,
+    0x0a,0x0b,0x01,0x09,0x00,0x03,0x40,0x0c,0x00,0x0b,0x41,0x00,0x0b
+  ]);
+  const loopPlugin = await loadWasmPlugin(loopBytes);
+  const t0 = Date.now();
+  let timeoutErr = null;
+  try { await executeWasmDetector(loopPlugin, { destPort: 80, rate: 1 }, { timeoutMs: 500 }); } catch (e) { timeoutErr = e; }
+  if (!timeoutErr || !/timed out/.test(timeoutErr.message)) throw new Error(`looping detector must time out, got ${timeoutErr}`);
+  if (Date.now() - t0 > 10000) throw new Error('looping detector was not terminated promptly');
+  const decompiled = await decompileWasmToWat(DEFAULT_DETECTOR_WASM_BYTES);
+  if (decompiled.synthetic !== true || !decompiled.exports.includes('detect_threat')) {
+    throw new Error('decompile must be a labelled skeleton with real exports');
+  }
+  if (decompiled.wat.includes('i32.add')) throw new Error('decompile must not fabricate function bodies');
+  // Crafted section length (LEB with high bits) must not loop forever
+  const crafted = Buffer.from([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00, 0x01, 0xff,0xff,0xff,0xff,0x7f, 0x00]);
+  const craftedRes = await decompileWasmToWat(crafted);
+  if (!craftedRes.truncated) throw new Error('crafted section length must be reported truncated');
+  let overwriteErr = null;
+  try { await installWasmPlugin('custom-smb-detector', DEFAULT_DETECTOR_WASM_BYTES); } catch (e) { overwriteErr = e; }
+  if (!overwriteErr) throw new Error('install must not silently overwrite an existing plugin');
+  let magicErr = null;
+  try { await installWasmPlugin('not-wasm', Buffer.from('hello world!')); } catch (e) { magicErr = e; }
+  if (!magicErr) throw new Error('install must validate wasm magic');
+  console.log('✔ Test 8 passed: B-5 worker timeout, B-46/B-47/B-69/B-70 fail-closed honesty.');
+
+  console.log('🎉 ALL 8 WASM PLUGIN TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

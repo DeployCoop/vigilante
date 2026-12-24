@@ -1,11 +1,21 @@
 /**
- * VIGILANTE Local Offline Semantic CTI & Vector Threat Search
- * Air-gapped semantic vector embedding generator (128-dimensional dense float vector),
- * cosine similarity search, and embedded catalog mapping natural language analyst queries
- * directly to MITRE ATT&CK techniques, tactics, and SIGMA detection rules.
+ * VIGILANTE Local Offline CTI Lexical Search (hash-ngram)
+ *
+ * This is NOT semantic search and uses no learned embeddings: text is
+ * hashed (FNV-1a) into fixed buckets by token + character-trigram, so
+ * synonyms do not match and unrelated tokens collide. Results are a
+ * lexical-similarity heuristic over a small built-in corpus and are
+ * labelled `method: 'hash-ngram'`, `synthetic: true`, `runner: 'none'`
+ * (Rule 4) so no caller can present them as model output or as a
+ * confidence estimate.
  */
 
 import { logger } from '../utils/logger.js';
+
+export const VECTORCTI_METHOD = 'hash-ngram';
+const MIN_DIMENSIONS = 8;
+const MAX_DIMENSIONS = 4096;
+const MAX_LIMIT = 100;
 
 /**
  * Deterministic string hash for vector dimension bucket mapping (FNV-1a 32-bit)
@@ -21,13 +31,23 @@ function fnv1aHash(str) {
   return hash >>> 0;
 }
 
+function validateDimensions(dimensions) {
+  if (!Number.isInteger(dimensions) || dimensions < MIN_DIMENSIONS || dimensions > MAX_DIMENSIONS) {
+    throw new RangeError(
+      `dimensions must be an integer between ${MIN_DIMENSIONS} and ${MAX_DIMENSIONS}, got ${dimensions}`
+    );
+  }
+  return dimensions;
+}
+
 /**
- * Generate a 128-dimensional dense float vector from text using subword n-grams and term hashing
+ * Generate a hash-ngram vector from text using token + trigram hashing.
  * @param {string} text - Input query or threat description
- * @param {number} dimensions - Number of vector dimensions (default: 128)
- * @returns {Float64Array} Unit L2-normalized dense vector
+ * @param {number} dimensions - Number of hash buckets (default: 128, range 8-4096)
+ * @returns {Float64Array} Unit L2-normalized vector (all-zero for empty text)
  */
 export function generateLocalEmbedding(text = '', dimensions = 128) {
+  validateDimensions(dimensions);
   const vector = new Float64Array(dimensions);
   if (!text || typeof text !== 'string') {
     return vector;
@@ -36,53 +56,43 @@ export function generateLocalEmbedding(text = '', dimensions = 128) {
   const clean = text.toLowerCase().replace(/[^a-z0-9_\-\s]/g, ' ');
   const tokens = clean.split(/\s+/).filter(Boolean);
 
-  // 1. Unigram feature weights
   for (const token of tokens) {
-    const h = fnv1aHash(token);
-    const dim = h % dimensions;
-    vector[dim] += 2.0;
-
-    // 2. Character 3-grams for subword morphological matching
+    vector[fnv1aHash(token) % dimensions] += 2.0;
     if (token.length >= 3) {
       for (let i = 0; i <= token.length - 3; i++) {
-        const tri = token.substring(i, i + 3);
-        const h3 = fnv1aHash(tri);
-        const dim3 = h3 % dimensions;
-        vector[dim3] += 0.5;
+        vector[fnv1aHash(token.substring(i, i + 3)) % dimensions] += 0.5;
       }
     }
   }
 
-  // 3. L2 Unit Normalization
   let norm = 0;
   for (let i = 0; i < dimensions; i++) {
     norm += vector[i] * vector[i];
   }
   norm = Math.sqrt(norm);
-
   if (norm > 0) {
     for (let i = 0; i < dimensions; i++) {
       vector[i] /= norm;
     }
   }
-
   return vector;
 }
 
 /**
- * Calculate mathematical cosine similarity between two dense float vectors
+ * Cosine similarity between two vectors.
  * @param {Float64Array|Array<number>} vecA
  * @param {Float64Array|Array<number>} vecB
- * @returns {number} Cosine similarity in range [-1.0, 1.0]
+ * @returns {number} Cosine similarity in range [-1.0, 1.0]; 0 for
+ *   missing/mismatched/zero vectors or non-finite components.
  */
 export function cosineSimilarity(vecA, vecB) {
-  if (!vecA || !vecB || vecA.length !== vecB.length) return 0;
+  if (!vecA || !vecB || vecA.length !== vecB.length || vecA.length === 0) return 0;
 
   let dotProduct = 0;
   let normA = 0;
   let normB = 0;
-
   for (let i = 0; i < vecA.length; i++) {
+    if (!Number.isFinite(vecA[i]) || !Number.isFinite(vecB[i])) return 0;
     dotProduct += vecA[i] * vecB[i];
     normA += vecA[i] * vecA[i];
     normB += vecB[i] * vecB[i];
@@ -90,12 +100,12 @@ export function cosineSimilarity(vecA, vecB) {
 
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
   if (denom === 0) return 0;
-
   const sim = dotProduct / denom;
   return Number(Math.max(-1, Math.min(1, sim)).toFixed(4));
 }
 
-// Built-in offline catalog of MITRE ATT&CK techniques & threat scenarios
+// Built-in offline corpus of MITRE ATT&CK techniques (9 entries; this is
+// the entire searchable set, not a live CTI feed).
 const BUILTIN_THREAT_CORPUS = [
   {
     id: 'T1059.004',
@@ -164,58 +174,89 @@ const BUILTIN_THREAT_CORPUS = [
 
 let cachedIndexedCatalog = null;
 
-/**
- * Initializes and vectorizes the offline semantic threat catalog
- * @returns {Array<Object>} Vectorized catalog
- */
-export function initSemanticThreatCatalog() {
-  if (cachedIndexedCatalog) {
-    return cachedIndexedCatalog;
-  }
-
-  cachedIndexedCatalog = BUILTIN_THREAT_CORPUS.map(item => {
-    const fullText = `${item.id} ${item.name} ${item.tactic} ${item.description}`;
-    const embedding = generateLocalEmbedding(fullText);
-    return {
+function buildCatalog() {
+  if (!cachedIndexedCatalog) {
+    cachedIndexedCatalog = BUILTIN_THREAT_CORPUS.map(item => Object.freeze({
       ...item,
-      embedding
-    };
-  });
-
-  logger.info('VECTORCTI', `Initialized semantic catalog with ${cachedIndexedCatalog.length} threat models.`);
+      method: VECTORCTI_METHOD,
+      synthetic: true,
+      runner: 'none',
+      embedding: generateLocalEmbedding(`${item.id} ${item.name} ${item.tactic} ${item.description}`)
+    }));
+    Object.freeze(cachedIndexedCatalog);
+    logger.info('VECTORCTI', `Initialized hash-ngram catalog with ${cachedIndexedCatalog.length} threat models.`);
+  }
   return cachedIndexedCatalog;
 }
 
 /**
- * Air-gapped semantic vector search matching natural language analyst queries against CTI models
+ * Vectorized offline catalog. Returns fresh copies (array, entries, and
+ * embeddings) on every call: mutating a returned catalog cannot poison
+ * the cached index or later searches (B-67).
+ * @returns {Array<Object>} Catalog copies, each labelled synthetic/hash-ngram
+ */
+export function initSemanticThreatCatalog() {
+  return buildCatalog().map(item => ({
+    ...item,
+    embedding: Float64Array.from(item.embedding)
+  }));
+}
+
+function validateSearchOptions(options) {
+  const opts = options ?? {};
+  if (typeof opts !== 'object' || Array.isArray(opts)) {
+    throw new TypeError('semanticThreatSearch options must be an object');
+  }
+  // `topK` is the alias the Ink CLI and MCP schema pass; honour it
+  // instead of silently ignoring it. Conflicting limit/topK is an error.
+  if (opts.limit != null && opts.topK != null && opts.limit !== opts.topK) {
+    throw new TypeError(`Conflicting limit (${opts.limit}) and topK (${opts.topK}); pass only one`);
+  }
+  const limit = opts.limit ?? opts.topK ?? 5;
+  if (!Number.isInteger(limit) || limit < 0 || limit > MAX_LIMIT) {
+    throw new RangeError(`limit/topK must be an integer between 0 and ${MAX_LIMIT}, got ${limit}`);
+  }
+  const minSimilarity = opts.minSimilarity ?? 0.10;
+  if (typeof minSimilarity !== 'number' || !Number.isFinite(minSimilarity) || minSimilarity < -1 || minSimilarity > 1) {
+    throw new RangeError(`minSimilarity must be a finite number between -1 and 1, got ${minSimilarity}`);
+  }
+  return { limit, minSimilarity };
+}
+
+/**
+ * Lexical hash-ngram search over the built-in corpus. The score is the
+ * cosine similarity of hash buckets — a ranking heuristic, not a
+ * confidence percentage (the old `confidencePercent` field is dropped).
  * @param {string} queryText - e.g. "dumped memory credentials filelessly"
- * @param {Object} options - { limit: 5, minSimilarity: 0.15 }
- * @returns {Array<Object>} Ranked matches
+ * @param {Object} [options] - { limit|topK: 5, minSimilarity: 0.10 }
+ * @returns {Array<Object>} Ranked matches, each labelled
+ *   method:'hash-ngram', synthetic:true, runner:'none'
  */
 export function semanticThreatSearch(queryText = '', options = {}) {
-  const catalog = initSemanticThreatCatalog();
+  const { limit, minSimilarity } = validateSearchOptions(options);
+  if (typeof queryText !== 'string' || queryText.trim() === '' || limit === 0) {
+    return [];
+  }
+  const catalog = buildCatalog();
   const queryEmbedding = generateLocalEmbedding(queryText);
-  const limit = options.limit || 5;
-  const minSimilarity = options.minSimilarity || 0.10;
 
-  const scored = catalog.map(item => {
-    const sim = cosineSimilarity(queryEmbedding, item.embedding);
-    return {
-      id: item.id,
-      name: item.name,
-      tactic: item.tactic,
-      tacticId: item.tacticId,
-      description: item.description,
-      similarityScore: sim,
-      confidencePercent: Math.round(Math.max(0, sim) * 100)
-    };
-  });
-
-  // Filter and sort by score descending
-  const results = scored
+  return catalog
+    .map(item => {
+      const sim = cosineSimilarity(queryEmbedding, item.embedding);
+      return {
+        id: item.id,
+        name: item.name,
+        tactic: item.tactic,
+        tacticId: item.tacticId,
+        description: item.description,
+        similarityScore: sim,
+        similarity: sim,
+        method: VECTORCTI_METHOD,
+        synthetic: true,
+        runner: 'none'
+      };
+    })
     .filter(item => item.similarityScore >= minSimilarity)
     .sort((a, b) => b.similarityScore - a.similarityScore)
     .slice(0, limit);
-
-  return results;
 }

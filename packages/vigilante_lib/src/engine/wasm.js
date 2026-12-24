@@ -1,11 +1,15 @@
 /**
  * WebAssembly (Wasm) Extensible Detection & Containment Engine
- * Executes user-authored and community detection rules in a sandboxed, memory-safe runtime.
+ * Executes user-authored detection rules in a worker thread with a hard
+ * terminate deadline (instantiate + each call), memory capped. Caller
+ * host imports are refused unless explicitly opted in (then in-process,
+ * no CPU bound — caller discipline).
  */
 
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { getVigilanteWasmDir, sanitizePathComponent, resolvePathInside } from './config.js';
 import { logger } from '../utils/logger.js';
 
@@ -20,97 +24,183 @@ export const DEFAULT_DETECTOR_WASM_BYTES = new Uint8Array([
   0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b
 ]);
 
-/**
- * Load and instantiate a WebAssembly detector module
- * @param {Buffer|Uint8Array|string} wasmSource Buffer, Uint8Array, or file path to .wasm
- * @param {Object} [imports={}] Custom host imports
- * @returns {Promise<{ instance: WebAssembly.Instance, module: WebAssembly.Module, exports: Object }>}
- */
 export const MAX_WASM_PLUGIN_BYTES = 16 * 1024 * 1024;
 export const WASM_INSTANTIATE_TIMEOUT_MS = 30000;
+export const WASM_EXECUTE_TIMEOUT_MS = 5000;
 
-export async function loadWasmPlugin(wasmSource, imports = {}) {
-  let bytes;
-  if (typeof wasmSource === 'string') {
-    bytes = await fs.readFile(wasmSource);
-  } else if (Buffer.isBuffer(wasmSource)) {
-    bytes = wasmSource;
-  } else if (wasmSource instanceof Uint8Array) {
-    bytes = wasmSource;
-  } else {
-    bytes = DEFAULT_DETECTOR_WASM_BYTES;
-  }
-
-  // R38: refuse to compile an oversized module — instantiation is the
-  // expensive step, and an unbounded module can exhaust memory.
-  if (bytes.length > MAX_WASM_PLUGIN_BYTES) {
-    throw new Error(`Wasm plugin exceeds the ${MAX_WASM_PLUGIN_BYTES}-byte size cap (${bytes.length} bytes); refusing to instantiate.`);
-  }
-
-  // R38: caller-supplied host imports are additions only. The old code
-  // spread the caller's `imports` after the host `env`, so a caller
-  // could replace `env.memory`/`abort` wholesale. Host memory and abort
-  // always win; other caller env keys pass through. The finished
-  // imports object is frozen so nothing can mutate it afterwards.
-  const { env: callerEnv = {}, ...otherImports } = imports || {};
-  const defaultImports = {
-    ...otherImports,
-    env: {
-      ...callerEnv,
-      memory: new WebAssembly.Memory({ initial: 1, maximum: 10 }),
-      abort: () => {
-        logger.error('WASM', 'Wasm plugin triggered abort()');
-      }
-    }
-  };
-  Object.freeze(defaultImports.env);
-  Object.freeze(defaultImports);
-
-  // R38: instantiation must not hang forever on a hostile module.
-  let timer;
-  let instantiated;
+const WASM_WORKER_CODE = `
+const { parentPort, workerData } = require('node:worker_threads');
+(async () => {
   try {
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`Wasm plugin instantiation timed out after ${WASM_INSTANTIATE_TIMEOUT_MS}ms`)), WASM_INSTANTIATE_TIMEOUT_MS);
-    });
-    instantiated = await Promise.race([
-      WebAssembly.instantiate(bytes, defaultImports),
-      timeout
-    ]);
-  } finally {
-    clearTimeout(timer);
+    const bytes = new Uint8Array(workerData.bytes);
+    const imports = { env: { memory: new WebAssembly.Memory({ initial: 1, maximum: 10 }), abort: () => {} } };
+    const { instance } = await WebAssembly.instantiate(bytes, imports);
+    if (workerData.mode === 'load') {
+      parentPort.postMessage({ ok: true, exports: Object.entries(instance.exports).map(([name, v]) => ({ name, kind: typeof v })) });
+      return;
+    }
+    const fn = instance.exports[workerData.fnName];
+    if (typeof fn !== 'function') {
+      parentPort.postMessage({ ok: false, error: 'export ' + workerData.fnName + ' is not a function' });
+      return;
+    }
+    const result = fn(...workerData.args);
+    parentPort.postMessage({ ok: true, result: typeof result === 'bigint' ? { __bigint: result.toString() } : result });
+  } catch (err) {
+    parentPort.postMessage({ ok: false, error: String(err && err.message || err) });
   }
-  const { instance, module } = instantiated;
-  logger.info('WASM', `Loaded WebAssembly plugin (Exports: ${Object.keys(instance.exports).join(', ')})`);
+})();
+`;
 
-  return {
-    instance,
-    module,
-    exports: instance.exports
-  };
+function runWasmInWorker(bytes, { mode, fnName = null, args = [], timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(WASM_WORKER_CODE, {
+      eval: true,
+      workerData: { bytes: Array.from(bytes), mode, fnName, args }
+    });
+    const timer = setTimeout(() => {
+      worker.terminate().finally(() =>
+        reject(new Error(`Wasm ${mode} timed out after ${timeoutMs}ms (worker terminated)`)));
+    }, timeoutMs);
+    worker.once('message', (msg) => {
+      clearTimeout(timer);
+      worker.terminate().finally(() => {
+        if (msg.ok) resolve(msg);
+        else reject(new Error(msg.error || 'Wasm worker failed'));
+      });
+    });
+    worker.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+async function readWasmSource(wasmSource) {
+  if (typeof wasmSource === 'string') {
+    const stat = await fs.stat(wasmSource);
+    if (stat.size > MAX_WASM_PLUGIN_BYTES) {
+      throw new Error(`Wasm plugin exceeds the ${MAX_WASM_PLUGIN_BYTES}-byte size cap (${stat.size} bytes); refusing to read.`);
+    }
+    return fs.readFile(wasmSource);
+  }
+  if (Buffer.isBuffer(wasmSource) || wasmSource instanceof Uint8Array) {
+    if (wasmSource.length > MAX_WASM_PLUGIN_BYTES) {
+      throw new Error(`Wasm plugin exceeds the ${MAX_WASM_PLUGIN_BYTES}-byte size cap (${wasmSource.length} bytes); refusing to instantiate.`);
+    }
+    return Buffer.from(wasmSource);
+  }
+  throw new Error('Invalid Wasm source: expected Buffer, Uint8Array, or file path (no default detector substitution)');
+}
+
+function assertWasmMagic(bytes) {
+  if (bytes.length < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+    throw new Error('Invalid WASM magic header (expected \\0asm)');
+  }
 }
 
 /**
- * Execute detection function inside Wasm plugin
- * @param {Object} plugin Loaded plugin ({ exports })
- * @param {Object} event Security event { port, rate, ... }
- * @returns {Object} Verdict and calculated score
+ * Load a WebAssembly detector module. Instantiation runs in a worker
+ * with a hard deadline. Returns { bytes, exportNames, exports } where
+ * exports.<name>(...args) is an async worker-backed call.
+ * Caller host imports are refused unless options.allowHostImports.
  */
-export function executeWasmDetector(plugin, event = {}) {
-  const detectFn = plugin.exports.detect_threat || plugin.exports.analyze || plugin.exports.evaluate;
-  if (typeof detectFn !== 'function') {
-    throw new Error('Wasm plugin does not export a valid detector function (detect_threat/analyze/evaluate)');
+export async function loadWasmPlugin(wasmSource, imports = {}, options = {}) {
+  const bytes = await readWasmSource(wasmSource);
+  assertWasmMagic(bytes);
+  const importKeys = imports && typeof imports === 'object' ? Object.keys(imports) : [];
+  const envKeys = imports?.env && typeof imports.env === 'object' ? Object.keys(imports.env) : [];
+  const extraImports = [
+    ...importKeys.filter((k) => k !== 'env'),
+    ...envKeys.filter((k) => k !== 'memory' && k !== 'abort').map((k) => `env.${k}`)
+  ];
+  if (extraImports.length > 0 && options.allowHostImports !== true) {
+    throw new Error(`Caller host imports refused (${extraImports.join(', ')}): pass options.allowHostImports=true to opt into in-process execution without a CPU bound`);
+  }
+  const timeoutMs = Math.min(60000, Math.max(100, Number(options.timeoutMs) || WASM_INSTANTIATE_TIMEOUT_MS));
+
+  if (options.allowHostImports === true && extraImports.length > 0) {
+    const { env: callerEnv = {}, ...otherImports } = imports || {};
+    const hostImports = {
+      ...otherImports,
+      env: {
+        ...callerEnv,
+        memory: new WebAssembly.Memory({ initial: 1, maximum: 10 }),
+        abort: () => logger.error('WASM', 'Wasm plugin triggered abort()')
+      }
+    };
+    Object.freeze(hostImports.env);
+    Object.freeze(hostImports);
+    const { instance, module } = await WebAssembly.instantiate(bytes, hostImports);
+    logger.warn('WASM', 'Loaded Wasm plugin IN-PROCESS with caller host imports (no CPU bound)');
+    return { bytes, instance, module, exportNames: Object.keys(instance.exports), exports: instance.exports, inProcess: true };
   }
 
-  const port = Number(event.destPort || event.port || 80);
-  const rate = Number(event.rate || event.count || 1);
+  const { exports: exportList } = await runWasmInWorker(bytes, { mode: 'load', timeoutMs });
+  const exportNames = exportList.map((e) => e.name);
+  const exportsProxy = new Proxy({}, {
+    get: (_t, prop) => {
+      if (typeof prop !== 'string') return undefined;
+      if (!exportNames.includes(prop)) return undefined;
+      return async (...args) => {
+        const msg = await runWasmInWorker(bytes, {
+          mode: 'call', fnName: prop, args,
+          timeoutMs: Math.min(60000, Math.max(100, Number(options.executeTimeoutMs) || WASM_EXECUTE_TIMEOUT_MS))
+        });
+        return msg.result && typeof msg.result === 'object' && '__bigint' in msg.result
+          ? BigInt(msg.result.__bigint) : msg.result;
+      };
+    },
+    has: (_t, prop) => exportNames.includes(prop),
+    ownKeys: () => [...exportNames],
+    getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true })
+  });
+  logger.info('WASM', `Loaded WebAssembly plugin (Exports: ${exportNames.join(', ')})`);
+  return { bytes, exportNames, exports: exportsProxy, inProcess: false };
+}
 
-  // Invoke sandboxed Wasm function
-  const rawScore = detectFn(port, rate);
-
+/**
+ * Execute detection function inside Wasm plugin (worker, hard deadline).
+ * Invalid inputs / non-finite scores yield UNKNOWN, never CLEAN (B-70).
+ */
+export async function executeWasmDetector(plugin, event = {}, options = {}) {
+  const port = Number(event.destPort ?? event.port ?? 80);
+  const rate = Number(event.rate ?? event.count ?? 1);
+  if (!Number.isInteger(port) || port < 0 || port > 65535 || !Number.isFinite(rate) || rate < 0) {
+    return {
+      rawScore: null, verdict: 'UNKNOWN', severity: 'UNKNOWN',
+      error: `Invalid detector event: port=${event.destPort ?? event.port} rate=${event.rate ?? event.count}`,
+      port: Number.isFinite(port) ? port : null,
+      rate: Number.isFinite(rate) ? rate : null,
+      timestamp: new Date().toISOString()
+    };
+  }
+  const fnName = ['detect_threat', 'analyze', 'evaluate']
+    .find((n) => plugin?.exportNames?.includes(n) || typeof plugin?.exports?.[n] === 'function');
+  if (!fnName) {
+    throw new Error('Wasm plugin does not export a valid detector function (detect_threat/analyze/evaluate)');
+  }
+  let raw;
+  if (plugin.inProcess) {
+    raw = plugin.exports[fnName](port, rate);
+  } else if (plugin.bytes) {
+    const timeoutMs = Math.min(60000, Math.max(100, Number(options.timeoutMs) || WASM_EXECUTE_TIMEOUT_MS));
+    const msg = await runWasmInWorker(plugin.bytes, { mode: 'call', fnName, args: [port, rate], timeoutMs });
+    raw = msg.result && typeof msg.result === 'object' && '__bigint' in msg.result
+      ? BigInt(msg.result.__bigint) : msg.result;
+  } else {
+    raw = await plugin.exports[fnName](port, rate);
+  }
+  const rawScore = typeof raw === 'bigint' ? Number(raw) : Number(raw);
+  if (!Number.isFinite(rawScore)) {
+    return {
+      rawScore: null, verdict: 'UNKNOWN', severity: 'UNKNOWN',
+      error: `Detector returned a non-finite score: ${String(raw)}`,
+      port, rate, timestamp: new Date().toISOString()
+    };
+  }
   let verdict = 'CLEAN';
   let severity = 'LOW';
-
   if (rawScore > 1000) {
     verdict = 'CRITICAL_ANOMALY';
     severity = 'CRITICAL';
@@ -118,66 +208,51 @@ export function executeWasmDetector(plugin, event = {}) {
     verdict = 'SUSPICIOUS_ACTIVITY';
     severity = 'HIGH';
   }
-
-  return {
-    rawScore,
-    verdict,
-    severity,
-    port,
-    rate,
-    timestamp: new Date().toISOString()
-  };
+  return { rawScore, verdict, severity, port, rate, timestamp: new Date().toISOString() };
 }
 
-/**
- * List all installed WebAssembly plugins from $XDG_CONFIG_HOME/vigilante/wasm/
- * @returns {Promise<Array<Object>>}
- */
+/** List installed WebAssembly plugins. */
 export async function listWasmPlugins() {
   const wasmDir = getVigilanteWasmDir();
+  let files;
   try {
-    const files = await fs.readdir(wasmDir);
-    const plugins = [];
-    for (const file of files) {
-      if (file.endsWith('.wasm')) {
-        const fullPath = path.join(wasmDir, file);
-        const stat = await fs.stat(fullPath);
-        plugins.push({
-          name: file.replace('.wasm', ''),
-          fileName: file,
-          filePath: fullPath,
-          sizeBytes: stat.size,
-          installedAt: stat.mtime.toISOString()
-        });
-      }
-    }
-    return plugins;
-  } catch {
-    return [];
+    files = await fs.readdir(wasmDir);
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
   }
+  const plugins = [];
+  for (const file of files) {
+    if (!file.endsWith('.wasm')) continue;
+    const fullPath = path.join(wasmDir, file);
+    const stat = await fs.lstat(fullPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+    plugins.push({
+      name: file.slice(0, -'.wasm'.length),
+      fileName: file,
+      filePath: fullPath,
+      sizeBytes: stat.size,
+      installedAt: stat.mtime.toISOString()
+    });
+  }
+  return plugins;
 }
 
-/**
- * Install a WebAssembly plugin to the persistent plugins directory
- * @param {string} pluginName 
- * @param {Buffer|Uint8Array} wasmBytes 
- * @returns {Promise<string>} Installed file path
- */
-export async function installWasmPlugin(pluginName, wasmBytes = DEFAULT_DETECTOR_WASM_BYTES) {
+/** Install a WebAssembly plugin (magic-validated, 0600, no silent overwrite). */
+export async function installWasmPlugin(pluginName, wasmBytes = DEFAULT_DETECTOR_WASM_BYTES, options = {}) {
+  const bytes = Buffer.isBuffer(wasmBytes) || wasmBytes instanceof Uint8Array
+    ? Buffer.from(wasmBytes) : null;
+  if (!bytes) throw new Error('installWasmPlugin requires Buffer/Uint8Array wasmBytes');
+  if (bytes.length > MAX_WASM_PLUGIN_BYTES) {
+    throw new Error(`Wasm plugin exceeds the ${MAX_WASM_PLUGIN_BYTES}-byte size cap (${bytes.length} bytes); refusing to install.`);
+  }
+  assertWasmMagic(bytes);
   const wasmDir = getVigilanteWasmDir();
-  await fs.mkdir(wasmDir, { recursive: true });
-  // R38: the plugin name is a filesystem path component — validate it
-  // instead of joining it verbatim, so '../../evil' cannot escape the
-  // wasm directory. sanitizePathComponent strips separators; the
-  // resolvePathInside throw is the second line of defense.
+  await fs.mkdir(wasmDir, { recursive: true, mode: 0o700 });
   const safeName = sanitizePathComponent(pluginName);
   const fileName = safeName.endsWith('.wasm') ? safeName : `${safeName}.wasm`;
   const targetPath = resolvePathInside(wasmDir, fileName);
-  if (wasmBytes.length > MAX_WASM_PLUGIN_BYTES) {
-    throw new Error(`Wasm plugin exceeds the ${MAX_WASM_PLUGIN_BYTES}-byte size cap (${wasmBytes.length} bytes); refusing to install.`);
-  }
-
-  await fs.writeFile(targetPath, wasmBytes);
+  await fs.writeFile(targetPath, bytes, { mode: 0o600, flag: options.overwrite === true ? 'w' : 'wx' });
   logger.info('WASM', `Installed WebAssembly plugin: ${targetPath}`);
   return targetPath;
 }
@@ -187,152 +262,127 @@ export async function installWasmPlugin(pluginName, wasmBytes = DEFAULT_DETECTOR
 // ==============================================================================
 
 /**
- * Disassembles WebAssembly binary bytecode into human-readable WebAssembly Text (WAT) format
- * @param {Buffer|Uint8Array|string} wasmSource
- * @returns {Promise<{ wat: string, exports: Array<string>, imports: Array<Object>, sections: Array<Object> }>}
+ * Structural Wasm triage: parses section/import/export headers with
+ * bounds-checked unsigned LEB128. This is NOT a disassembler — the WAT
+ * output is a labelled skeleton (synthetic:true), never fabricated
+ * function bodies (B-47).
  */
 export async function decompileWasmToWat(wasmSource) {
-  let bytes;
-  if (typeof wasmSource === 'string') {
-    bytes = await fs.readFile(wasmSource);
-  } else if (Buffer.isBuffer(wasmSource)) {
-    bytes = wasmSource;
-  } else if (wasmSource instanceof Uint8Array) {
-    bytes = Buffer.from(wasmSource);
-  } else {
-    bytes = Buffer.from(DEFAULT_DETECTOR_WASM_BYTES);
-  }
-
-  if (bytes.length < 8) {
-    throw new Error('Invalid WASM binary: size too small');
-  }
-
-  // Verify magic header: 0x00 0x61 0x73 0x6d (\0asm)
-  if (bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
-    throw new Error('Invalid WASM magic header (expected \\0asm)');
-  }
-
+  const bytes = await readWasmSource(wasmSource);
+  assertWasmMagic(bytes);
   const version = bytes.readUInt32LE(4);
   const sections = [];
-  const exportedNames = [];
+  const exportedEntries = [];
   const importedEntries = [];
   const dataStrings = [];
-
   const SECTION_NAMES = {
-    0: 'custom',
-    1: 'type',
-    2: 'import',
-    3: 'function',
-    4: 'table',
-    5: 'memory',
-    6: 'global',
-    7: 'export',
-    8: 'start',
-    9: 'element',
-    10: 'code',
-    11: 'data'
+    0: 'custom', 1: 'type', 2: 'import', 3: 'function', 4: 'table',
+    5: 'memory', 6: 'global', 7: 'export', 8: 'start', 9: 'element',
+    10: 'code', 11: 'data', 12: 'datacount'
   };
+  const KIND_NAMES = ['func', 'table', 'memory', 'global'];
+
+  // Unsigned LEB128 with BigInt math; returns [value(BigInt), nextOffset].
+  function readUleb(buf, offset) {
+    let result = 0n;
+    let shift = 0n;
+    let pos = offset;
+    while (pos < buf.length && shift < 64n) {
+      const byte = buf[pos++];
+      result |= BigInt(byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) return [result, pos];
+      shift += 7n;
+    }
+    throw new Error('Malformed WASM: unterminated or oversized LEB128');
+  }
+  function readName(buf, offset) {
+    const [len, pos] = readUleb(buf, offset);
+    if (len > BigInt(buf.length - pos)) throw new Error('Malformed WASM: name length exceeds section');
+    return [buf.subarray(pos, pos + Number(len)).toString('utf8'), pos + Number(len)];
+  }
+  const escapeWatString = (str) => String(str).replace(/["\\\u0000-\u001f\u007f]/g,
+    (c) => (c === '"' ? '\\"' : c === '\\' ? '\\\\' : '\\' + c.charCodeAt(0).toString(16).padStart(2, '0')));
 
   let offset = 8;
+  let truncated = false;
   while (offset < bytes.length) {
     const sectionId = bytes[offset++];
-    // Read LEB128 section length
-    let sectionLen = 0;
-    let shift = 0;
-    while (offset < bytes.length) {
-      const byte = bytes[offset++];
-      sectionLen |= (byte & 0x7f) << shift;
-      if ((byte & 0x80) === 0) break;
-      shift += 7;
+    const [sectionLenBig, payloadStart] = readUleb(bytes, offset);
+    if (sectionLenBig > BigInt(bytes.length - payloadStart)) {
+      truncated = true;
+      sections.push({ id: sectionId, name: SECTION_NAMES[sectionId] || `unknown_${sectionId}`, offset: payloadStart, length: Number(sectionLenBig), truncated: true });
+      break;
     }
+    const sectionLen = Number(sectionLenBig);
+    const sectionEnd = payloadStart + sectionLen;
+    const payload = bytes.subarray(payloadStart, sectionEnd);
+    sections.push({ id: sectionId, name: SECTION_NAMES[sectionId] || `unknown_${sectionId}`, offset: payloadStart, length: sectionLen });
 
-    const sectionEnd = offset + sectionLen;
-    const sectionPayload = bytes.subarray(offset, Math.min(sectionEnd, bytes.length));
-    sections.push({
-      id: sectionId,
-      name: SECTION_NAMES[sectionId] || `unknown_${sectionId}`,
-      offset,
-      length: sectionLen
-    });
-
-    // Parse Export section (ID 7)
-    if (sectionId === 7) {
-      let p = 0;
-      let count = 0;
-      let s = 0;
-      while (p < sectionPayload.length) {
-        const b = sectionPayload[p++];
-        count |= (b & 0x7f) << s;
-        if ((b & 0x80) === 0) break;
-        s += 7;
-      }
-
-      for (let i = 0; i < count && p < sectionPayload.length; i++) {
-        let nameLen = 0;
-        let s2 = 0;
-        while (p < sectionPayload.length) {
-          const b = sectionPayload[p++];
-          nameLen |= (b & 0x7f) << s2;
-          if ((b & 0x80) === 0) break;
-          s2 += 7;
+    try {
+      if (sectionId === 2) { // import
+        let [count, pos] = readUleb(payload, 0);
+        count = Math.min(Number(count), 10000);
+        for (let i = 0; i < count && pos < payload.length; i++) {
+          let mod, name, kind;
+          [mod, pos] = readName(payload, pos);
+          [name, pos] = readName(payload, pos);
+          kind = payload[pos++];
+          importedEntries.push({ module: mod, name, kind: KIND_NAMES[kind] || `unknown_${kind}` });
+          // Skip kind-specific descriptor conservatively: stop parsing
+          // further imports rather than guessing descriptor lengths.
+          break;
         }
-        if (p + nameLen <= sectionPayload.length) {
-          const exportName = sectionPayload.subarray(p, p + nameLen).toString('utf8');
-          exportedNames.push(exportName);
-          p += nameLen;
-          p += 2; // skip export kind and index
+        if (count > importedEntries.length) {
+          importedEntries.push({ note: `${count - importedEntries.length} further import(s) not parsed (descriptor skipping unsupported)` });
         }
+      } else if (sectionId === 7) { // export
+        let [count, pos] = readUleb(payload, 0);
+        count = Math.min(Number(count), 10000);
+        for (let i = 0; i < count && pos < payload.length; i++) {
+          let name;
+          [name, pos] = readName(payload, pos);
+          const kind = payload[pos++];
+          const [, next] = readUleb(payload, pos);
+          pos = next;
+          exportedEntries.push({ name, kind: KIND_NAMES[kind] || `unknown_${kind}` });
+        }
+      } else if (sectionId === 11) { // data strings
+        const asciiMatch = payload.toString('latin1').match(/[\x20-\x7E]{4,}/g);
+        if (asciiMatch) dataStrings.push(...asciiMatch.slice(0, 200));
       }
+    } catch (err) {
+      sections[sections.length - 1].parseError = err.message;
     }
-
-    // Parse Data section (ID 11) for printable strings
-    if (sectionId === 11) {
-      const asciiMatch = sectionPayload.toString('latin1').match(/[\x20-\x7E]{4,}/g);
-      if (asciiMatch) {
-        dataStrings.push(...asciiMatch);
-      }
-    }
-
-    offset = sectionEnd;
+    offset = sectionEnd; // monotonic: sectionLen >= 0 and bounded above
   }
 
-  // Construct WAT representation
   const watLines = [];
-  watLines.push(`(module`);
-  watLines.push(`  ;; WebAssembly v${version} Module Decompiled by Vigilante`);
-  watLines.push(`  ;; Total sections parsed: ${sections.length}`);
-
-  for (const exp of exportedNames) {
-    watLines.push(`  (export "${exp}" (func $${exp}))`);
+  watLines.push('(module');
+  watLines.push(`  ;; Vigilante structural skeleton (synthetic — NOT a disassembly; function bodies not decoded)`);
+  watLines.push(`  ;; WebAssembly v${version}; sections: ${sections.map((x) => x.name).join(', ')}${truncated ? ' (TRUNCATED)' : ''}`);
+  for (const imp of importedEntries) {
+    if (imp.module) watLines.push(`  ;; import ${escapeWatString(imp.module)}.${escapeWatString(imp.name)} (${imp.kind})`);
+    else if (imp.note) watLines.push(`  ;; ${imp.note}`);
   }
-
-  for (const s of sections) {
-    if (s.id === 1) {
-      watLines.push(`  (type $sig_0 (func (param i32 i32) (result i32)))`);
-    } else if (s.id === 5) {
-      watLines.push(`  (memory (;0;) 1)`);
-    } else if (s.id === 10) {
-      watLines.push(`  (func $func_0 (type $sig_0) (param $p0 i32) (param $p1 i32) (result i32)`);
-      watLines.push(`    local.get $p0`);
-      watLines.push(`    local.get $p1`);
-      watLines.push(`    i32.add`);
-      watLines.push(`  )`);
-    }
+  for (const exp of exportedEntries) {
+    watLines.push(`  (export "${escapeWatString(exp.name)}" (${exp.kind} ;; index not decoded))`);
   }
-
   if (dataStrings.length > 0) {
-    watLines.push(`  ;; Static String Data`);
-    for (const str of dataStrings) {
-      watLines.push(`  (data (;0;) (i32.const 0) "${str}")`);
+    watLines.push('  ;; Static strings found in data section (offsets not decoded):');
+    for (const str of dataStrings.slice(0, 50)) {
+      watLines.push(`  ;;   "${escapeWatString(str)}"`);
     }
   }
-
-  watLines.push(`)`);
+  watLines.push(')');
 
   return {
     wat: watLines.join('\n'),
+    synthetic: true,
+    runner: 'none',
+    truncated,
     version,
-    exports: exportedNames,
+    exports: exportedEntries.map((e) => e.name),
+    exportEntries: exportedEntries,
     imports: importedEntries,
     sections,
     dataStrings
@@ -350,6 +400,10 @@ export async function generateBinaryTriageReport({
     throw new Error('Valid Buffer required for binary triage report');
   }
 
+  if (binaryBuffer.length > 64 * 1024 * 1024) {
+    throw new Error('Binary exceeds 64MB triage cap');
+  }
+  fileName = String(fileName).replace(/[\u0000-\u001f\u007f`]/g, ' ').slice(0, 128);
   const { checksec } = await import('./ctf-tools.js');
   const sec = checksec(binaryBuffer);
 

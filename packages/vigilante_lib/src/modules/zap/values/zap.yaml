@@ -1,6 +1,9 @@
 # Example user override for ZAP module
+# D-2: ingress off by default (unauthenticated-scan API surface);
+# opt in via options.enableIngress once the module threads it, or
+# set enabled: true here deliberately. API key is chart-generated.
 ingress:
-  enabled: true
+  enabled: false
   hosts:
     - host: zap.vigilante.local
   tls:

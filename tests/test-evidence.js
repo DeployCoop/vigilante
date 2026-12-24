@@ -78,8 +78,15 @@ async function runTests() {
 
     // Test 6: Live IR Triage Execution against localhost
     const liveTriage = await runFullTriageCapture('127.0.0.1', { networkCidr: '127.0.0.0/8' });
-    if (!liveTriage.success || !liveTriage.saved) {
-      throw new Error(`runFullTriageCapture failed: ${JSON.stringify(liveTriage)}`);
+    // A-21 honest success: success means at least one host probe
+    // succeeded (and the bundle saved). In an environment where every
+    // probe genuinely fails, success:false is the correct result, not
+    // a test failure -- assert the equivalence plus saved artifacts.
+    if (!liveTriage.saved || !Array.isArray(liveTriage.saved.artifacts) || liveTriage.saved.artifacts.length === 0) {
+      throw new Error(`runFullTriageCapture did not save artifacts: ${JSON.stringify(liveTriage.saved)}`);
+    }
+    if (liveTriage.success !== (liveTriage.probesSucceeded > 0)) {
+      throw new Error(`runFullTriageCapture success must equal probesSucceeded > 0: success=${liveTriage.success} probesSucceeded=${liveTriage.probesSucceeded}`);
     }
     console.log(`✔ Test 6 passed: runFullTriageCapture executed all parallel forensic probes in ${liveTriage.durationMs}ms.`);
 

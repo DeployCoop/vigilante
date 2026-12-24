@@ -8,6 +8,7 @@ import {
   Check,
   FileCode,
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface AuditFinding {
   id?: string;
@@ -32,15 +33,19 @@ interface AuditResult {
 export default function AuditPage() {
   const [data, setData] = useState<AuditResult | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [targetPath, setTargetPath] = useState<string>('.');
   const [copiedSarif, setCopiedSarif] = useState<boolean>(false);
   const [selectedFinding, setSelectedFinding] = useState<AuditFinding | null>(null);
 
   const runAudit = useCallback((path = targetPath) => {
     fetch(`/api/audit?path=${encodeURIComponent(path)}`)
-      .then((res) => res.json())
-      .then((d) => {
-        if (d.success) {
+      .then(async (res) => {
+        const d = await res.json().catch(() => null);
+        if (!res.ok || !d?.success) {
+          setLoadError(describeLoadFailure(res.status, d, 'Audit request failed'));
+        } else {
+          setLoadError(null);
           setData(d.result);
           if (d.result?.findings?.length > 0) {
             setSelectedFinding(d.result.findings[0]);
@@ -48,7 +53,7 @@ export default function AuditPage() {
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Audit request failed'); setLoading(false); });
   }, [targetPath]);
 
   useEffect(() => {
@@ -87,6 +92,8 @@ export default function AuditPage() {
 
   return (
     <div className="space-y-6">
+      {loadError && <LoadErrorBanner label="Audit" message={loadError} />}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-3">

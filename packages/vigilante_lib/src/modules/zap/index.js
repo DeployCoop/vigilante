@@ -71,7 +71,8 @@ export class ZAPModule extends BaseModule {
       });
     }
 
-    if (onLog) onLog(`[zap] Deploying OWASP ZAP Daemon '${releaseName}' (Ingress: https://${ingressHost})...`);
+    const enableIngress = options?.enableIngress === true;
+    if (onLog) onLog(`[zap] Deploying OWASP ZAP Daemon '${releaseName}' (${enableIngress ? `Ingress: https://${ingressHost}` : 'ingress disabled, opt-in via options.enableIngress'})...`);
     const chartPath = path.join(__dirname, 'charts', 'zap');
     const defaultValues = path.join(__dirname, 'values', 'zap.yaml');
 
@@ -87,22 +88,35 @@ export class ZAPModule extends BaseModule {
       clusterName,
       onLog
     });
+    try {
+      const helmArgs = [
+        'upgrade', '--install', '--wait', releaseName, chartPath,
+        '--version', ZAP_CHART_VERSION,
+        '--namespace', targetNamespace,
+        '--kube-context', kubeContext,
+        ...valuesArgs,
+        // D-2: ingress is opt-in (options.enableIngress === true); the
+        // chart + values/zap.yaml default it off because the ZAP API can
+        // launch scans against arbitrary targets.
+        '--set', `ingress.enabled=${enableIngress}`,
+        ...(enableIngress ? [
+          '--set', `ingress.hosts[0].host=${ingressHost}`,
+          '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
+          '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+        ] : [])
+      ];
 
-    const helmArgs = [
-      'upgrade', '--install', '--wait', releaseName, chartPath,
-      '--version', ZAP_CHART_VERSION,
-      '--namespace', targetNamespace,
-      '--kube-context', kubeContext,
-      ...valuesArgs,
-      '--set', `ingress.hosts[0].host=${ingressHost}`,
-      '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
-    ];
-
-    await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+      await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+    } finally {
+      await valuesArgs.cleanup();
+    }
 
     if (onLog) {
-      onLog(`[zap] Successfully deployed OWASP ZAP in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
+      onLog(`[zap] Successfully deployed OWASP ZAP in namespace '${targetNamespace}'!${enableIngress ? ` Ingress: https://${ingressHost}` : ' Ingress disabled (opt-in via options.enableIngress).'}`);
+      // D-2: API key is required (no disablekey); chart generates it
+      // into Secret '<release>-api' unless api.key/api.existingSecret
+      // was set via custom values. Callers send it as X-ZAP-API-Key.
+      onLog(`[zap] ZAP API key required: retrieve the generated key with: kubectl get secret ${releaseName}-api -n ${targetNamespace} -o jsonpath='{.data.api-key}' | base64 -d  (send it as the X-ZAP-API-Key header; if api.existingSecret was set via custom values, read that Secret instead).`);
     }
   }
 
@@ -176,7 +190,7 @@ export class ZAPModule extends BaseModule {
       clusterName,
       provider: provider || options?.provider || null,
       
-      endpoints: await this.getEndpoints({ domain, namespace: targetNamespace }).catch(() => [])
+      endpoints: await this.getEndpoints({ domain, namespace: targetNamespace, options }).catch(() => [])
     });
     return { ...result,  endpoints: result.installed ? result.endpoints : [] };
   }
@@ -184,7 +198,10 @@ export class ZAPModule extends BaseModule {
   /**
    * List endpoints for ZAP.
    */
-  async getEndpoints({ domain = 'vigilante.local', namespace = null } = {}) {
+  async getEndpoints({ domain = 'vigilante.local', namespace = null, options = {} } = {}) {
+    // D-2: ingress is opt-in; listing the URL when it is off fabricates
+    // an endpoint that does not exist.
+    if (options?.enableIngress !== true) return [];
     const targetNamespace = namespace || this.namespace;
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'zap';
     const webUrl = isStandardNs ? `https://zap.${domain}` : `https://${targetNamespace}-zap.${domain}`;

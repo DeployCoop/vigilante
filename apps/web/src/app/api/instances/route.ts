@@ -92,6 +92,9 @@ export async function DELETE(request: Request) {
 
     const instanceName = searchParams.get('instanceName');
     const deleteCluster = searchParams.get('deleteCluster') === 'true';
+    // A-19: explicit force removes local state even when cluster
+    // deletion failed (result still reports success:false, forced:true).
+    const force = searchParams.get('force') === 'true';
 
     if (!isDnsLabel(instanceName)) {
       return NextResponse.json({ success: false, error: 'instanceName must be a DNS label' }, { status: 400 });
@@ -99,8 +102,14 @@ export async function DELETE(request: Request) {
     const scopedDenied = await authorizeRequest(request, 'cluster:write', { clusterName: instanceName });
     if (scopedDenied) return scopedDenied;
 
-    await deleteInstance(instanceName, { deleteCluster });
-    return NextResponse.json({ success: true, deleted: instanceName });
+    const result = await deleteInstance(instanceName, { deleteCluster, force });
+    if (!result.success) {
+      return NextResponse.json(
+        { ...result, deleted: null },
+        { status: result.keptInstanceDir ? 409 : 500 }
+      );
+    }
+    return NextResponse.json({ ...result, deleted: instanceName });
   } catch (err: unknown) {
     return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });
   }

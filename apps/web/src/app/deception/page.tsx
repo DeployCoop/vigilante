@@ -11,6 +11,7 @@ import {
   Lock,
   X
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 import { errorMessage } from '@/lib/envelope';
 
 interface Canary {
@@ -25,6 +26,7 @@ interface Canary {
 export default function DeceptionPage() {
   const [canaries, setCanaries] = useState<Canary[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isDeployModalOpen, setIsDeployModalOpen] = useState<boolean>(false);
   const [deployType, setDeployType] = useState<string>('smb');
   const [deployName, setDeployName] = useState<string>('');
@@ -33,14 +35,17 @@ export default function DeceptionPage() {
 
   const fetchCanaries = () => {
     fetch('/api/deception')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.success) {
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setLoadError(describeLoadFailure(res.status, data, 'Canaries request failed'));
+        } else {
+          setLoadError(null);
           setCanaries(data.canaries || []);
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Canaries request failed'); setLoading(false); });
   };
 
   useEffect(() => {
@@ -128,6 +133,8 @@ export default function DeceptionPage() {
           </button>
         </div>
       </div>
+
+      {loadError && <LoadErrorBanner label="Canaries" message={loadError} />}
 
       {statusMessage && (
         <div className="p-3 rounded-lg bg-yellow-950/60 border border-yellow-800 text-yellow-300 font-mono text-xs">

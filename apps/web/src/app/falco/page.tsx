@@ -18,6 +18,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { errorMessage } from '@/lib/envelope';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 /** eBPF driver info from FalcoModule.getDriverInfo() (modules/falco/index.js). */
 interface FalcoDriverInfo {
@@ -109,10 +110,12 @@ export default function FalcoDashboardPage() {
   // Status state
   const [status, setStatus] = useState<FalcoStatusResponse | null>(null);
   const [statusLoading, setStatusLoading] = useState<boolean>(true);
+  const [statusError, setStatusError] = useState<string | null>(null);
 
   // Rules state
   const [rules, setRules] = useState<FalcoRule[]>([]);
   const [rulesLoading, setRulesLoading] = useState<boolean>(true);
+  const [rulesError, setRulesError] = useState<string | null>(null);
   const [priorityFilter, setPriorityFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [expandedRule, setExpandedRule] = useState<string | null>(null);
@@ -139,13 +142,17 @@ export default function FalcoDashboardPage() {
   // effect below performs no synchronous setState (react-hooks/set-state-in-effect).
   const fetchStatus = () => {
     fetch('/api/falco/status')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.success) {
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setStatusError(describeLoadFailure(res.status, data, 'Falco status request failed'));
+          setStatus(null);
+        } else {
+          setStatusError(null);
           setStatus(data);
         }
       })
-      .catch(() => {})
+      .catch(() => setStatusError('Falco status request failed'))
       .finally(() => setStatusLoading(false));
   };
 
@@ -155,13 +162,17 @@ export default function FalcoDashboardPage() {
       : '/api/falco/rules';
 
     fetch(url)
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.success) {
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setRulesError(describeLoadFailure(res.status, data, 'Falco rules request failed'));
+          setRules([]);
+        } else {
+          setRulesError(null);
           setRules(data.rules || []);
         }
       })
-      .catch(() => {})
+      .catch(() => setRulesError('Falco rules request failed'))
       .finally(() => setRulesLoading(false));
   };
 
@@ -224,6 +235,13 @@ export default function FalcoDashboardPage() {
     );
   });
 
+  // Sensor state comes from the status response only — no card may
+  // claim healthy/deployed/active without it (sweep4 C-2).
+  const sensorInstalled = status?.status?.installed === true;
+  const sensorPods = status?.status?.pods ?? [];
+  const readyPods = sensorPods.filter((p) => p.ready).length;
+  const sensorKnown = !statusLoading && !statusError && status !== null;
+
   return (
     <div className="space-y-6 font-mono pb-16">
       {/* Top Header */}
@@ -236,11 +254,11 @@ export default function FalcoDashboardPage() {
             <h1 className="text-xl font-bold text-white flex items-center gap-2">
               Falco eBPF Runtime Threat Sensor & SOAR
               <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950 border border-emerald-800 text-emerald-300">
-                modern_ebpf · Kernel Level
+                {status?.driver?.driver ? `${status.driver.driver} · Kernel Level` : 'driver unknown'}
               </span>
             </h1>
             <p className="text-xs text-slate-400">
-              Low-overhead kernel syscall interception, behavioral container drift analysis, and autonomous SOAR eradication.
+              Kernel syscall interception and behavioral container drift analysis; SOAR actions below are simulated unless a live hook is wired.
             </p>
           </div>
         </div>
@@ -257,7 +275,11 @@ export default function FalcoDashboardPage() {
         </div>
       </div>
 
-      {/* Sensor Telemetry Stats Cards */}
+      {statusError && <LoadErrorBanner label="Falco sensor status" message={statusError} />}
+      {rulesError && <LoadErrorBanner label="Falco rules catalog" message={rulesError} />}
+
+      {/* Sensor Telemetry Stats Cards — driven by /api/falco/status;
+          unknown/error renders as unknown, never as healthy. */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1.5">
           <div className="text-xs text-slate-400 flex items-center justify-between">
@@ -265,37 +287,53 @@ export default function FalcoDashboardPage() {
             <Cpu className="w-3.5 h-3.5 text-cyan-400" />
           </div>
           <div className="text-base font-bold text-white flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <span>{status?.driver?.driver || 'modern_ebpf'}</span>
+            <span className={`w-2 h-2 rounded-full ${sensorInstalled && readyPods > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
+            <span>{status?.driver?.driver ?? '—'}</span>
           </div>
           <p className="text-[11px] text-slate-500">
-            Kernel ring-buffer syscall streaming
+            {statusLoading
+              ? 'Loading sensor status…'
+              : statusError
+                ? 'Driver unknown — status load failed'
+                : sensorInstalled
+                  ? `${readyPods}/${sensorPods.length} sensor pods ready`
+                  : 'Sensor not installed'}
           </p>
         </div>
 
         <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1.5">
           <div className="text-xs text-slate-400 flex items-center justify-between">
-            <span>Kernel Compatibility</span>
+            <span>Sensor Status</span>
             <Activity className="w-3.5 h-3.5 text-emerald-400" />
           </div>
-          <div className="text-base font-bold text-emerald-300">
-            Linux 5.8+ BTF Ready
+          <div className={`text-base font-bold ${sensorInstalled && readyPods > 0 ? 'text-emerald-300' : 'text-slate-300'}`}>
+            {statusLoading
+              ? 'Loading…'
+              : !sensorKnown
+                ? 'Unknown'
+                : sensorInstalled
+                  ? readyPods > 0
+                    ? 'Installed · pods ready'
+                    : 'Installed · no ready pods'
+                  : 'Not installed'}
           </div>
           <p className="text-[11px] text-slate-500">
-            CO-RE (Compile Once — Run Everywhere)
+            {sensorKnown && status?.status?.namespace
+              ? `Namespace: ${status.status.namespace}`
+              : 'From module status, not assumed'}
           </p>
         </div>
 
         <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1.5">
           <div className="text-xs text-slate-400 flex items-center justify-between">
-            <span>Active Detection Rules</span>
+            <span>Built-in Rules Catalog</span>
             <FileCode className="w-3.5 h-3.5 text-amber-400" />
           </div>
           <div className="text-base font-bold text-white">
-            {rules.length || 18} Rules Deployed
+            {rulesLoading ? 'Loading…' : rulesError ? '— rules loaded' : `${rules.length} rules in catalog`}
           </div>
           <p className="text-[11px] text-slate-500">
-            Mapped to MITRE ATT&CK for Containers
+            Catalog entries, not proof of deployment
           </p>
         </div>
 
@@ -304,11 +342,11 @@ export default function FalcoDashboardPage() {
             <span>SOAR Containment Hook</span>
             <Zap className="w-3.5 h-3.5 text-purple-400" />
           </div>
-          <div className="text-base font-bold text-purple-300">
-            Active · Automated
+          <div className="text-base font-bold text-slate-300">
+            Simulator only
           </div>
           <p className="text-[11px] text-slate-500">
-            Autonomous pod isolation & kill signals
+            No live hook state is reported by the status API
           </p>
         </div>
       </div>

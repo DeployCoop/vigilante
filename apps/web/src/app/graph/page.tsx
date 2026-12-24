@@ -8,6 +8,8 @@ import {
   RefreshCw,
 } from 'lucide-react';
 
+import { LoadErrorBanner, NoSourceBanner, describeLoadFailure } from '@/components/honest-state';
+
 interface GraphNode {
   id: string;
   label?: string;
@@ -26,21 +28,35 @@ interface GraphData {
   blast?: BlastRadius;
   graph?: { nodes: GraphNode[]; edges: unknown[] };
   shortestPath?: string[];
+  // Route flags the default graph synthetic (CDE-7): invented nodes,
+  // not federated telemetry. The page must say so.
+  synthetic?: boolean;
+  dataSource?: string | null;
 }
 
 export default function AttackGraphPage() {
   const [graphData, setGraphData] = useState<GraphData | null>(null);
   const [selectedNode, setSelectedNode] = useState<string>('sa-cluster-admin');
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const fetchGraph = useCallback((target: string) => {
     fetch(`/api/graph?target=${encodeURIComponent(target)}`)
-      .then((res) => res.json())
-      .then((data) => {
-        setGraphData(data);
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || data.success === false) {
+          setLoadError(describeLoadFailure(res.status, data, 'Attack graph request failed'));
+          setGraphData(null);
+        } else {
+          setLoadError(null);
+          setGraphData(data);
+        }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => {
+        setLoadError('Attack graph request failed');
+        setLoading(false);
+      });
   }, []);
 
   useEffect(() => {
@@ -71,7 +87,9 @@ export default function AttackGraphPage() {
               </span>
             </h1>
             <p className="text-xs text-slate-400">
-              Federating Nmap, Kubernetes RBAC, and BloodHound telemetry into an automated compromise traversal graph.
+              {graphData?.synthetic
+                ? 'Sample compromise-traversal graph. No Nmap, Kubernetes RBAC, or BloodHound telemetry is feeding this view yet.'
+                : 'Compromise traversal graph over federated Nmap, Kubernetes RBAC, and BloodHound telemetry.'}
             </p>
           </div>
         </div>
@@ -88,6 +106,11 @@ export default function AttackGraphPage() {
           </div>
         )}
       </div>
+
+      {loadError && <LoadErrorBanner label="Attack graph" message={loadError} />}
+      {!loadError && graphData?.synthetic && (
+        <NoSourceBanner message="Synthetic sample graph: the nodes, kill chain, and blast score below are invented for illustration — they are not your cluster's measured exposure." />
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Visual Graph View */}

@@ -31,6 +31,12 @@ export const HUNT_DATASET_DIRNAME = 'dataset';
  * live exploit challenge, and decay across teams would price the same
  * answer differently depending on solve order for no good reason. */
 export const HUNT_FINDING_POINTS = 100;
+/** Flat points per verified response action: effecting containment is
+ * worth more than naming the IOC, and like findings it does not decay. */
+export const HUNT_RESPONSE_POINTS = 150;
+/** Response action kinds the verifier (engine/hunt-response.js) knows
+ * how to check against real state. Anything else fails validation. */
+export const HUNT_RESPONSE_KINDS = ['revoke-key', 'isolate-pod', 'block-domain', 'block-ip'];
 
 const HUNT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const FINDING_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -68,6 +74,15 @@ export function huntFindingChallengeId(huntId, findingId) {
 }
 
 /**
+ * Tournament challenge id for one response action. Same namespace as
+ * findings — manifest validation forbids an action id colliding with a
+ * finding id, so the two can never clash.
+ */
+export function huntResponseChallengeId(huntId, actionId) {
+  return `hunt-${huntId}-${actionId}`;
+}
+
+/**
  * Directory holding the shipped hunt datasets. Resolved relative to this
  * module's real path (Node realpaths symlinked modules on load, and
  * realpathSync covers --preserve-symlinks as well). Operators and tests
@@ -98,7 +113,11 @@ export function validateHuntId(huntId) {
  *   estimatedMinutes, description,
  *   findings: [{ id, title, question, answer }],  // answer is canonical, server-side only
  *   seedTokens?: [{ token: '{{NAME}}', kind, canonical, format?, range?,
- *                   base64Fragments? }]
+ *                   base64Fragments? }],
+ *   response?: { actions: [{ id, title, kind, target, points? }] }
+ *     // live-phase containment actions; target is server-side only (it is
+ *     // usually a seeded IOC, i.e. a finding answer) and may carry seed
+ *     // placeholders. Verified by engine/hunt-response.js.
  * }
  *
  * Seed-token placeholders may appear in finding answers and dataset
@@ -147,7 +166,8 @@ export function validateHuntManifest(manifest) {
       }
     }
   }
-  validateSeedTokens(manifest);
+  const declaredSeedTokens = validateSeedTokens(manifest);
+  validateResponsePhase(manifest, declaredSeedTokens);
   return manifest;
 }
 
@@ -221,8 +241,12 @@ function validateSeedTokens(manifest) {
   // Placeholders are reserved syntax: banned from public fields (where
   // substitution would leak answers), and every placeholder used in an
   // answer must be declared (a typo must fail closed, not score wrong).
+  const responseTitles = Array.isArray(manifest.response?.actions)
+    ? manifest.response.actions.map(a => (a && typeof a.title === 'string' ? a.title : ''))
+    : [];
   const publicFields = [manifest.title, manifest.description,
-    ...manifest.findings.flatMap(f => [f.title, f.question])];
+    ...manifest.findings.flatMap(f => [f.title, f.question]),
+    ...responseTitles];
   for (const text of publicFields) {
     if (/\{\{[A-Z][A-Z0-9_]*(?:\|b64frag:\d+)?\}\}/.test(text)) {
       throw new Error(`Invalid hunt manifest '${manifest.id}': seed placeholders must not appear in title, description, or finding title/question`);
@@ -235,6 +259,84 @@ function validateSeedTokens(manifest) {
       }
       if (!declared.has(m[1])) {
         throw new Error(`Invalid hunt manifest '${manifest.id}': finding '${finding.id}' answer uses undeclared seedToken {{${m[1]}}}`);
+      }
+    }
+  }
+  return declared;
+}
+
+const IPV4_PATTERN = /^\d{1,3}(\.\d{1,3}){3}$/;
+const DOMAIN_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+
+/**
+ * Validate the optional response phase: containment actions a team must
+ * effect in real state (or have operator-attested) after the findings.
+ * Fail closed on any shape problem, exactly like findings. Targets are
+ * server-side only and may carry declared seed placeholders (no b64frag);
+ * a pure-placeholder target's token kind must match the action kind, and
+ * a literal target must have the shape its kind implies — a block-ip
+ * action pointing at a hostname could never verify and must not ship.
+ */
+function validateResponsePhase(manifest, declaredSeedTokens) {
+  if (manifest.response === undefined) return;
+  const fail = (msg) => {
+    throw new Error(`Invalid hunt manifest '${manifest.id}': response ${msg}`);
+  };
+  if (!manifest.response || typeof manifest.response !== 'object' || Array.isArray(manifest.response)) {
+    fail('must be an object with an actions array');
+  }
+  const actions = manifest.response.actions;
+  if (!Array.isArray(actions) || actions.length === 0 || actions.length > 10) {
+    fail('actions must be a non-empty array (max 10)');
+  }
+  const findingIds = new Set(manifest.findings.map(f => f.id));
+  const seen = new Set();
+  for (const action of actions) {
+    if (!action || typeof action !== 'object' || Array.isArray(action)) {
+      fail('each action must be an object');
+    }
+    if (typeof action.id !== 'string' || !FINDING_ID_PATTERN.test(action.id)) {
+      fail('action ids must be DNS labels');
+    }
+    if (seen.has(action.id)) fail(`duplicate action id '${action.id}'`);
+    if (findingIds.has(action.id)) {
+      fail(`action id '${action.id}' collides with a finding id (shared challenge-id namespace)`);
+    }
+    seen.add(action.id);
+    if (typeof action.title !== 'string' || !action.title.trim()) {
+      fail(`action '${action.id}' requires a non-empty title`);
+    }
+    if (!HUNT_RESPONSE_KINDS.includes(action.kind)) {
+      fail(`action '${action.id}' kind must be one of ${HUNT_RESPONSE_KINDS.join(', ')}`);
+    }
+    if (typeof action.target !== 'string' || !action.target.trim()) {
+      fail(`action '${action.id}' requires a non-empty target`);
+    }
+    if (action.points !== undefined &&
+        (!Number.isInteger(action.points) || action.points < 1 || action.points > 1000)) {
+      fail(`action '${action.id}' points must be an integer 1-1000`);
+    }
+    for (const m of action.target.matchAll(SEED_PLACEHOLDER_PATTERN)) {
+      if (m[2] !== undefined) {
+        fail(`action '${action.id}' target must not use a b64frag placeholder`);
+      }
+      if (!declaredSeedTokens.has(m[1])) {
+        fail(`action '${action.id}' target uses undeclared seedToken {{${m[1]}}}`);
+      }
+    }
+    const pure = action.target.match(SEED_TOKEN_PATTERN);
+    if (pure) {
+      const tokenKind = declaredSeedTokens.get(pure[1]).kind;
+      const expected = { 'block-ip': 'ip', 'block-domain': 'domain' }[action.kind];
+      if (expected && tokenKind !== expected) {
+        fail(`action '${action.id}' is ${action.kind} but its target token {{${pure[1]}}} is kind '${tokenKind}'`);
+      }
+    } else if (!action.target.includes('{{')) {
+      if (action.kind === 'block-ip' && !IPV4_PATTERN.test(action.target.trim())) {
+        fail(`action '${action.id}' is block-ip but its literal target is not an IPv4 address`);
+      }
+      if (action.kind === 'block-domain' && !DOMAIN_PATTERN.test(action.target.trim())) {
+        fail(`action '${action.id}' is block-domain but its literal target is not a domain`);
       }
     }
   }
@@ -397,6 +499,10 @@ export function seedHuntManifest(manifest, seed) {
   for (const finding of seeded.findings) {
     finding.answer = substituteHuntSeedText(valid, seed || null, finding.answer);
   }
+  for (const action of seeded.response?.actions || []) {
+    action.target = substituteHuntSeedText(valid, seed || null, action.target);
+    action.points = action.points ?? HUNT_RESPONSE_POINTS;
+  }
   delete seeded.seedTokens;
   return seeded;
 }
@@ -475,7 +581,21 @@ export function publicHuntMetadata(manifest) {
       question: f.question,
       challengeId: huntFindingChallengeId(manifest.id, f.id),
       points: HUNT_FINDING_POINTS
-    }))
+    })),
+    // Response actions are public as declarations (what to effect, what
+    // it is worth) but their targets are not: a target is usually a
+    // seeded IOC — i.e. a finding answer — and stays server-side.
+    response: manifest.response
+      ? {
+          actions: manifest.response.actions.map(a => ({
+            id: a.id,
+            title: a.title,
+            kind: a.kind,
+            challengeId: huntResponseChallengeId(manifest.id, a.id),
+            points: a.points ?? HUNT_RESPONSE_POINTS
+          }))
+        }
+      : null
   };
 }
 

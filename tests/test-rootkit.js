@@ -118,6 +118,89 @@ overlay 143360 2 - Live 0xffffffffa0020000
   assert.ok(report.summary.isKernelTainted);
   console.log(`✔ Test 6 passed: generateRootkitReport produced summary with overallStatus: ${report.overallStatus}.`);
 
+  // Test 7 (B-9 regression, High): nothing scanned => UNKNOWN, never
+  // CLEAN; hashed kallsyms => UNKNOWN; CLEAN only with full coverage.
+  const emptyReport = generateRootkitReport();
+  assert.strictEqual(emptyReport.overallStatus, 'UNKNOWN', 'Default report with no data must be UNKNOWN');
+  assert.strictEqual(emptyReport.taintAssessment.riskAssessment, 'UNKNOWN');
+  assert.strictEqual(emptyReport.taintAssessment.isTainted, null);
+  assert.strictEqual(emptyReport.summary.fullyAssessed, false);
+
+  const hashedSymbols = parseKallsyms('0000000000000000 T sys_read\n0000000000000000 T _text\n0000000000000000 T _etext');
+  const hashedAnomalies = detectSyscallHooking(hashedSymbols);
+  assert.strictEqual(hashedAnomalies.length, 0);
+  assert.strictEqual(hashedAnomalies.coverage.assessed, false, 'Zeroed kallsyms must not count as scanned');
+  const hashedReport = generateRootkitReport({
+    syscallAnomalies: hashedAnomalies,
+    coverage: { syscall: hashedAnomalies.coverage, hiddenModules: true, taint: true, artifacts: true },
+    taintAssessment: analyzeKernelTaint(0)
+  });
+  assert.strictEqual(hashedReport.overallStatus, 'UNKNOWN', 'Hashed kallsyms must yield UNKNOWN, not CLEAN');
+
+  const cleanReport = generateRootkitReport({
+    syscallAnomalies: [],
+    hiddenModules: [],
+    artifacts: [],
+    taintAssessment: analyzeKernelTaint(0),
+    coverage: { syscall: true, hiddenModules: true, taint: true, artifacts: true }
+  });
+  assert.strictEqual(cleanReport.overallStatus, 'CLEAN', 'Full coverage with no findings may report CLEAN');
+  console.log('✔ Test 7 passed: B-9 unscanned/hashed checks report UNKNOWN; CLEAN requires full coverage.');
+
+  // Test 8 (B-29): sysfs built-ins, sys_call_table in .rodata, and
+  // ftrace symbol presence do not fire on healthy kernels.
+  const builtinRes = detectHiddenModules(mockProcModules, ['ext4', 'workqueue', 'debugfs', 'tracepoint']);
+  assert.strictEqual(builtinRes.hiddenModules.length, 0, 'Known sysfs built-ins must not be flagged');
+  const withBuiltinFile = detectHiddenModules(mockProcModules, ['ext4', 'my_builtin'],
+    { modulesBuiltinContent: 'kernel/drivers/my_builtin.ko\n' });
+  assert.strictEqual(withBuiltinFile.hiddenModules.length, 0, 'modules.builtin entries must be excluded');
+  assert.strictEqual(hiddenRes.hiddenModules[0].severity, 'MEDIUM',
+    'Sysfs-only suspects are MEDIUM without modules.builtin proof (intentional downgrade from CRITICAL)');
+
+  const healthySymbols = parseKallsyms(`
+ffffffff81000000 T _text
+ffffffff82a00000 R sys_call_table
+ffffffff81250100 T sys_read
+ffffffff81a00000 T _etext
+ffffffff81300000 T kprobe_ftrace_handler
+`);
+  const healthyAnomalies = detectSyscallHooking(healthySymbols);
+  assert.strictEqual(healthyAnomalies.length, 0,
+    `sys_call_table outside text + ftrace symbols must not fire, got ${JSON.stringify([...healthyAnomalies])}`);
+  // Malformed symbol objects must not crash (B-57).
+  assert.doesNotThrow(() => detectSyscallHooking([{ name: 42 }, null, {}, { name: 'sys_read' }]));
+  console.log('✔ Test 8 passed: B-29 healthy-kernel false positives removed; malformed symbols tolerated.');
+
+  // Test 9 (B-30/B-57): garbage/absent taint is UNKNOWN, unknown bits
+  // decode, HIGH taint folds into overall status, unreadable preload
+  // is a finding, signature matching is anchored.
+  assert.strictEqual(analyzeKernelTaint('garbage').riskAssessment, 'UNKNOWN');
+  assert.strictEqual(analyzeKernelTaint('garbage').isTainted, null);
+  assert.strictEqual(analyzeKernelTaint().riskAssessment, 'UNKNOWN', 'Absent taint must not be PRISTINE');
+  const unknownBit = analyzeKernelTaint(1 << 20);
+  assert.strictEqual(unknownBit.activeFlagsCount, 1);
+  assert.strictEqual(unknownBit.riskAssessment, 'UNKNOWN_TAINT_BITS');
+
+  const highTaintReport = generateRootkitReport({
+    taintAssessment: analyzeKernelTaint(8192), // UNSIGNED_MODULE, HIGH
+    coverage: { syscall: true, hiddenModules: true, taint: true, artifacts: true }
+  });
+  assert.strictEqual(highTaintReport.overallStatus, 'SUSPICIOUS_HIGH', 'HIGH taint alone must not read as mere WARNING');
+
+  // A directory as the preload path is unreadable (EISDIR), not absent.
+  const unreadable = scanRootkitArtifacts({ env: {}, fileList: [], ldPreloadPath: '/tmp' });
+  assert.ok(unreadable.some(f => f.type === 'LD_PRELOAD_FILE_UNREADABLE'),
+    'Unreadable ld.so.preload must be a finding, not silence');
+
+  const anchored = scanRootkitArtifacts({
+    env: {},
+    ldPreloadPath: '/nonexistent-ld-so-preload-for-test',
+    fileList: ['/home/user/adorable.js', '/opt/reptile_client', '/lib/diamorphine.ko']
+  });
+  assert.ok(!anchored.some(f => f.target.includes('adorable')), 'adorable.js must not match Adore signature');
+  assert.strictEqual(anchored.filter(f => f.type === 'ROOTKIT_FILE_SIGNATURE_MATCH').length, 2);
+  console.log('✔ Test 9 passed: B-30/B-57 taint fails soft no more; preload unreadable flagged; signatures anchored.');
+
   console.log('🎉 All Kernel Hook & Syscall Rootkit Hunter tests passed successfully!');
 }
 

@@ -31,7 +31,17 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
-            privileged: true
+            # D-12: modern_ebpf does not need full privileged. Capability
+            # set per upstream least-privileged guidance; SYS_ADMIN is the
+            # large residual (BPF program load on some kernels) — set
+            # driver.privileged=true only if the sensor fails to start.
+            privileged: {{ .Values.driver.privileged | default false }}
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["BPF", "PERFMON", "SYS_PTRACE", "SYS_RESOURCE", "DAC_READ_SEARCH", "SYS_ADMIN"]
+            seccompProfile:
+              type: RuntimeDefault
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -52,10 +62,13 @@ spec:
               readOnly: true
             - mountPath: /dev
               name: dev-fs
+              readOnly: true
             - mountPath: /sys/kernel/debug
               name: debug-fs
+              readOnly: true
             - mountPath: /sys/kernel/tracing
               name: trace-fs
+              readOnly: true
             - mountPath: /etc/falco/falco.yaml
               name: falco-config
               subPath: falco.yaml

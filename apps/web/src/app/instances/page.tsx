@@ -8,39 +8,51 @@ import {
   Trash2,
   X
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 import { errorMessage } from '@/lib/envelope';
 
 interface InstanceItem {
   instanceName: string;
-  clusterName: string;
-  provider?: 'k3d' | 'k3s';
-  domain: string;
-  ip: string;
-  createdAt: string;
+  // A-19: unknown metadata fields are null, never fabricated defaults.
+  clusterName: string | null;
+  provider?: 'k3d' | 'k3s' | null;
+  domain: string | null;
+  ip: string | null;
+  createdAt: string | null;
+  modules?: string[] | null;
   deployedModules?: string[];
+  metadataStatus?: 'ok' | 'missing' | 'corrupt';
+  metadataError?: string | null;
+  synthetic?: boolean;
+  recordComplete?: boolean;
 }
 
 export default function InstancesPage() {
   const [instances, setInstances] = useState<InstanceItem[]>([]);
   const [activeCluster, setActiveCluster] = useState<string>('vigilante-dev');
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [newInstanceName, setNewInstanceName] = useState<string>('');
   const [newDomain, setNewDomain] = useState<string>('vigilante.local');
   const [newProvider, setNewProvider] = useState<'k3d' | 'k3s'>('k3d');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [forceRetryInstance, setForceRetryInstance] = useState<string | null>(null);
 
   const fetchInstances = () => {
     fetch('/api/instances')
-      .then((res) => res.json())
-      .then((d) => {
-        if (d.success) {
+      .then(async (res) => {
+        const d = await res.json().catch(() => null);
+        if (!res.ok || !d?.success) {
+          setLoadError(describeLoadFailure(res.status, d, 'Instances request failed'));
+        } else {
+          setLoadError(null);
           setInstances(d.instances || []);
           if (d.activeCluster) setActiveCluster(d.activeCluster);
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Instances request failed'); setLoading(false); });
   };
 
   useEffect(() => {
@@ -73,17 +85,28 @@ export default function InstancesPage() {
     }
   };
 
-  const handleDeleteInstance = async (instanceName: string) => {
-    if (!confirm(`Are you sure you want to delete instance '${instanceName}'?`)) return;
+  const handleDeleteInstance = async (instanceName: string, force = false) => {
+    if (!confirm(force
+      ? `Cluster deletion failed and the instance record was kept. Force-remove local state for '${instanceName}' anyway? The cluster itself may still exist.`
+      : `Are you sure you want to delete instance '${instanceName}'?`)) return;
     try {
-      const res = await fetch(`/api/instances?instanceName=${encodeURIComponent(instanceName)}&deleteCluster=true`, {
+      const res = await fetch(`/api/instances?instanceName=${encodeURIComponent(instanceName)}&deleteCluster=true${force ? '&force=true' : ''}`, {
         method: 'DELETE'
       });
-      const data = await res.json();
-      if (data.success) {
+      const data = await res.json().catch(() => null);
+      if (data?.success) {
         setStatusMessage(`✔ Deleted instance '${instanceName}'`);
         fetchInstances();
         setTimeout(() => setStatusMessage(null), 4000);
+      } else if (data?.keptInstanceDir && !force) {
+        // A-19: cluster deletion failed; record kept for retry.
+        setStatusMessage(`Delete failed for '${instanceName}': ${data.error || 'cluster not deleted'} Record kept \u2014 retry, or force-remove local state.`);
+        setForceRetryInstance(instanceName);
+        fetchInstances();
+      } else {
+        setStatusMessage(`Delete ${force ? 'force-remove ' : ''}did not succeed for '${instanceName}': ${data?.error || res.status}${data?.forced ? ' (local state removed; cluster may still exist)' : ''}`);
+        setForceRetryInstance(null);
+        fetchInstances();
       }
     } catch (err: unknown) {
       setStatusMessage(`Error deleting: ${errorMessage(err)}`);
@@ -133,9 +156,19 @@ export default function InstancesPage() {
         </div>
       </div>
 
+      {loadError && <LoadErrorBanner label="Instances" message={loadError} />}
+
       {statusMessage && (
         <div className="p-3 rounded-lg bg-cyan-950/60 border border-cyan-800 text-cyan-300 font-mono text-xs">
           {statusMessage}
+          {forceRetryInstance && (
+            <button
+              onClick={() => handleDeleteInstance(forceRetryInstance, true)}
+              className="ml-3 px-2 py-0.5 rounded bg-rose-950 border border-rose-800 text-rose-300 hover:bg-rose-900"
+            >
+              Force-remove local state for {forceRetryInstance}
+            </button>
+          )}
         </div>
       )}
 
@@ -151,7 +184,8 @@ export default function InstancesPage() {
           </div>
         ) : (
           instances.map((inst) => {
-            const provider = inst.provider || 'k3d';
+            const provider = inst.provider || null;
+            const metadataUnknown = inst.metadataStatus !== undefined && inst.metadataStatus !== 'ok';
             return (
               <div
                 key={inst.instanceName}
@@ -169,10 +203,17 @@ export default function InstancesPage() {
                     <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold border ${
                       provider === 'k3s'
                         ? 'bg-amber-950/40 text-amber-300 border-amber-800/60'
-                        : 'bg-blue-950/40 text-blue-300 border-blue-800/60'
+                        : provider === 'k3d'
+                          ? 'bg-blue-950/40 text-blue-300 border-blue-800/60'
+                          : 'bg-slate-800 text-slate-300 border-slate-700'
                     }`}>
-                      {provider.toUpperCase()}
+                      {provider ? provider.toUpperCase() : 'UNKNOWN'}
                     </span>
+                    {metadataUnknown && (
+                      <span className="text-[9px] px-1.5 py-0.5 rounded font-bold border bg-amber-950/40 text-amber-300 border-amber-800/60">
+                        METADATA {inst.metadataStatus?.toUpperCase()}
+                      </span>
+                    )}
                     {inst.instanceName === activeCluster && (
                       <span className="text-[9px] px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold">
                         ACTIVE
@@ -180,14 +221,17 @@ export default function InstancesPage() {
                     )}
                   </div>
                   <span className="text-[10px] text-slate-500">
-                    {provider === 'k3s' ? `k3s-${inst.clusterName}` : `k3d-${inst.clusterName}`}
+                    {inst.clusterName && provider ? `${provider}-${inst.clusterName}` : 'cluster unknown'}
                   </span>
                 </div>
 
                 <div className="space-y-1 text-[11px] text-slate-400">
-                  <div>Domain: <strong className="text-cyan-400">*.{inst.domain || 'vigilante.local'}</strong></div>
-                  <div>IP Binding: <strong>{inst.ip || '127.0.0.1'}</strong></div>
-                  <div>Provider Engine: <strong className="text-slate-300">{provider === 'k3s' ? 'K3s (Host Service)' : 'K3d (Containerized)'}</strong></div>
+                  {metadataUnknown && (
+                    <div className="text-amber-300">Unknown (metadata {inst.metadataStatus}){inst.metadataError ? `: ${inst.metadataError}` : ''}</div>
+                  )}
+                  <div>Domain: <strong className="text-cyan-400">{inst.domain ? `*.${inst.domain}` : 'unknown'}</strong></div>
+                  <div>IP Binding: <strong>{inst.ip || 'unknown'}</strong></div>
+                  <div>Provider Engine: <strong className="text-slate-300">{provider === 'k3s' ? 'K3s (Host Service)' : provider === 'k3d' ? 'K3d (Containerized)' : 'unknown'}</strong></div>
                   {inst.createdAt && (
                     <div className="text-[10px] text-slate-500">
                       Created: {new Date(inst.createdAt).toLocaleDateString()}
@@ -197,7 +241,7 @@ export default function InstancesPage() {
 
                 <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between">
                   <span className="text-[10px] text-slate-500">
-                    {inst.deployedModules?.length || 0} modules deployed
+                    {inst.modules == null && inst.deployedModules == null ? 'modules unknown' : `${inst.deployedModules?.length ?? inst.modules?.length ?? 0} modules deployed`}
                   </span>
                   <button
                     onClick={() => handleDeleteInstance(inst.instanceName)}

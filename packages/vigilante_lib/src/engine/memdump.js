@@ -4,11 +4,14 @@
  * fileless memfd_create tracking, and deleted binary execution identification.
  */
 
-import fs from 'node:fs/promises';
-import fsSync from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import { getVigilanteEvidenceDir } from './config.js';
+import {
+  getVigilanteEvidenceDir,
+  sanitizePathComponent,
+  resolvePathInside,
+  ensurePrivateDir,
+  writePrivateFile
+} from './config.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -176,29 +179,35 @@ export function extractProcessStrings(buffer, minLength = 4) {
  * @returns {Promise<string>} Path to saved artifact record
  */
 export async function saveMemoryArtifact(podName, pid, metadata = {}, dumpBuffer = null) {
-  const baseEvidenceDir = getVigilanteEvidenceDir();
-  const memDir = path.join(baseEvidenceDir, 'memdumps', podName);
-
-  if (!fsSync.existsSync(memDir)) {
-    await fs.mkdir(memDir, { recursive: true });
+  const pidNum = Number(pid);
+  if (!Number.isInteger(pidNum) || pidNum < 0) {
+    throw new Error(`Invalid pid '${pid}': expected a non-negative integer`);
   }
+  const safePod = sanitizePathComponent(podName);
+  const baseEvidenceDir = getVigilanteEvidenceDir();
+  // Containment is asserted, not assumed: a podName like '../../x' is
+  // sanitized to a single component and the resolved dir must stay
+  // inside <evidence>/memdumps.
+  const memDir = resolvePathInside(baseEvidenceDir, 'memdumps', safePod);
+  await ensurePrivateDir(memDir);
 
   const timestamp = Date.now();
-  const artifactId = `mem-${podName}-pid${pid}-${timestamp}`;
+  const artifactId = `mem-${safePod}-pid${pidNum}-${timestamp}-${crypto.randomBytes(4).toString('hex')}`;
 
   let dumpFile = null;
   let sha256 = null;
 
   if (dumpBuffer) {
-    dumpFile = path.join(memDir, `${artifactId}.raw`);
-    await fs.writeFile(dumpFile, dumpBuffer);
+    dumpFile = resolvePathInside(memDir, `${artifactId}.raw`);
+    // Raw memory is credential-bearing: owner-only, tightened on rewrite.
+    await writePrivateFile(dumpFile, dumpBuffer);
     sha256 = crypto.createHash('sha256').update(dumpBuffer).digest('hex');
   }
 
   const record = {
     artifactId,
     podName,
-    pid,
+    pid: pidNum,
     sha256,
     dumpFile,
     anomalies: metadata.anomalies || [],
@@ -206,8 +215,8 @@ export async function saveMemoryArtifact(podName, pid, metadata = {}, dumpBuffer
     timestamp: new Date().toISOString()
   };
 
-  const metadataPath = path.join(memDir, `${artifactId}.json`);
-  await fs.writeFile(metadataPath, JSON.stringify(record, null, 2), 'utf8');
+  const metadataPath = resolvePathInside(memDir, `${artifactId}.json`);
+  await writePrivateFile(metadataPath, JSON.stringify(record, null, 2), 'utf8');
 
   logger.info('MEMDUMP', `Saved memory artifact record to ${metadataPath}`);
   return metadataPath;

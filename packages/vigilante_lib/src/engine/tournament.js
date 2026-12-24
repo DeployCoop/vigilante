@@ -3,7 +3,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { logger } from '../utils/logger.js';
 import { getVigilanteConfigDir, resolveCtfFlagSecret, requireCtfFlagSecret } from './config.js';
-import { HUNT_FINDING_POINTS, huntFindingChallengeId, validateHuntManifest } from './hunt.js';
+import { HUNT_FINDING_POINTS, huntFindingChallengeId, huntResponseChallengeId, validateHuntManifest } from './hunt.js';
+import {
+  DETECTION_POINTS,
+  DetectionRuleError,
+  detectionChallengeId,
+  gradeDetectionRule,
+  validateDetectionChallenge
+} from './detection.js';
 
 export const TOURNAMENT_MODES = {
   JEOPARDY: 'jeopardy',
@@ -191,6 +198,10 @@ export class TournamentEngine {
     // must not thereby gain the answers. registerHunt() is the only
     // writer; the web server loads manifests from disk at startup.
     this.huntManifests = new Map();
+    // Detection definitions (with held-out events) follow the same rule:
+    // registerDetectionChallenge() is the only writer, and exportState()
+    // never includes this map or any submitted rule.
+    this.detectionChallenges = new Map();
     this.solves = [];
     this.submissions = [];
     this.announcements = [];
@@ -386,6 +397,8 @@ export class TournamentEngine {
     kind = 'challenge',
     huntId = null,
     findingId = null,
+    actionId = null,
+    detectionId = null,
     initialPoints = this.initialPoints,
     minimumPoints = this.minimumPoints,
     decaySolves = this.decaySolves
@@ -410,6 +423,8 @@ export class TournamentEngine {
       kind,
       huntId,
       findingId,
+      actionId,
+      detectionId,
       initialPoints,
       minimumPoints,
       decaySolves,
@@ -463,7 +478,70 @@ export class TournamentEngine {
       });
       registered.push(challengeId);
     }
+    for (const action of valid.response?.actions || []) {
+      const challengeId = huntResponseChallengeId(valid.id, action.id);
+      const existing = this.challenges.get(challengeId);
+      if (existing) {
+        existing.name = action.title;
+        existing.difficulty = valid.difficulty;
+        registered.push(challengeId);
+        continue;
+      }
+      this.addChallenge({
+        id: challengeId,
+        name: action.title,
+        category: 'hunt',
+        difficulty: valid.difficulty,
+        description: `Response action (${action.kind}) for hunt '${valid.id}'`,
+        hints: [],
+        wave: 1,
+        kind: 'hunt-response',
+        huntId: valid.id,
+        actionId: action.id,
+        initialPoints: action.points,
+        minimumPoints: action.points,
+        decaySolves: 1
+      });
+      registered.push(challengeId);
+    }
     return registered;
+  }
+
+  /**
+   * Register one detection-rule challenge. The validated definition
+   * (including held-out events) is stored outside exportState(); the
+   * tournament challenge itself carries only the detection id and flat
+   * DETECTION_POINTS pricing. Re-registering refreshes public metadata
+   * while preserving live solve state.
+   */
+  registerDetectionChallenge(definition) {
+    const valid = validateDetectionChallenge(definition);
+    this.detectionChallenges.set(valid.id, JSON.parse(JSON.stringify(valid)));
+    const challengeId = detectionChallengeId(valid.id);
+    const existing = this.challenges.get(challengeId);
+    if (existing) {
+      existing.name = valid.title;
+      existing.description = valid.description;
+      existing.difficulty = valid.difficulty;
+      existing.kind = 'detection';
+      existing.detectionId = valid.id;
+      return challengeId;
+    }
+    this.addChallenge({
+      id: challengeId,
+      name: valid.title,
+      category: 'detection',
+      difficulty: valid.difficulty,
+      description: valid.description,
+      hints: [],
+      wave: 1,
+      kind: 'detection',
+      detectionId: valid.id,
+      initialPoints: DETECTION_POINTS,
+      minimumPoints: DETECTION_POINTS,
+      decaySolves: 1
+    });
+    return challengeId;
   }
 
   /**
@@ -536,6 +614,12 @@ export class TournamentEngine {
     // would compare it against a derived flag nobody was ever shown.
     if (challenge.kind === 'hunt') {
       return { success: false, reason: 'Hunt findings accept answers, not flags — submit an answer instead' };
+    }
+    if (challenge.kind === 'detection') {
+      return { success: false, reason: 'Detection challenges accept Sigma rules, not flags — submit a rule instead' };
+    }
+    if (challenge.kind === 'hunt-response') {
+      return { success: false, reason: 'Hunt response actions are verified from state, not flags — effect the action and submit it for verification' };
     }
 
     const now = Date.now();
@@ -836,6 +920,134 @@ export class TournamentEngine {
     }
 
     return this.recordCorrectSolve({ team, challenge, now });
+  }
+
+  submitHuntResponse({ teamId, huntId, actionId, verification }) {
+    if (this.state !== TOURNAMENT_STATES.ACTIVE && this.state !== TOURNAMENT_STATES.FROZEN) {
+      return { success: false, reason: `Tournament is not active (Status: ${this.state})` };
+    }
+    const team = this.teams.get(teamId);
+    if (!team) return { success: false, reason: 'Invalid team identifier' };
+    const challengeId = huntResponseChallengeId(huntId, actionId);
+    const challenge = this.challenges.get(challengeId);
+    if (!challenge || challenge.kind !== 'hunt-response' ||
+        challenge.huntId !== huntId || challenge.actionId !== actionId) {
+      return { success: false, reason: 'Hunt response action not found' };
+    }
+    const manifest = this.huntManifests.get(huntId);
+    if (!manifest?.response?.actions?.some(a => a.id === actionId)) {
+      return { success: false, reason: `Hunt '${huntId}' is not loaded: response cannot be scored` };
+    }
+    if (!verification || !['VERIFIED', 'ATTESTED'].includes(verification.outcome)) {
+      return { success: false, reason: `Response action not verified (${verification?.outcome || 'no verification'})` };
+    }
+    if (team.solves.includes(challengeId)) {
+      return { success: false, reason: 'Challenge already solved by your team' };
+    }
+    const now = Date.now();
+    const rateKey = `${teamId}:${challengeId}`;
+    const recentWindow = (this.recentSubmissions.get(rateKey) || [])
+      .filter(t => now - t < SUBMISSION_RATE_WINDOW_MS);
+    if (recentWindow.length >= SUBMISSION_RATE_LIMIT) {
+      return { success: false, reason: 'Rate limit exceeded: Please wait before submitting again' };
+    }
+    recentWindow.push(now);
+    this.recentSubmissions.set(rateKey, recentWindow);
+    team.submissionsCount += 1;
+    // Record outcome+basis only — never the seeded target. ATTESTED
+    // stays distinguishable from VERIFIED in the submission record.
+    this.submissions.push({
+      teamId, challengeId, isCorrect: true, timestamp: now,
+      responseOutcome: verification.outcome, responseBasis: verification.basis
+    });
+    if (this.submissions.length > MAX_SUBMISSIONS) {
+      this.submissions.splice(0, this.submissions.length - MAX_SUBMISSIONS);
+    }
+    return this.recordCorrectSolve({ team, challenge, now });
+  }
+
+  /**
+   * Grade and submit a Sigma-subset detection rule. Mirrors the hunt/flag
+   * gates and rate limit (5/min per team:challenge). Feedback is the
+   * aggregate object from gradeDetectionRule() only: counts, precision,
+   * recall, and thresholds. Held-out events and the submitted rule are
+   * never recorded in submissions or exported state.
+   */
+  submitDetectionRule({ teamId, challengeId, rule }) {
+    if (this.state !== TOURNAMENT_STATES.ACTIVE && this.state !== TOURNAMENT_STATES.FROZEN) {
+      return { success: false, reason: `Tournament is not active (Status: ${this.state})` };
+    }
+
+    const team = this.teams.get(teamId);
+    if (!team) return { success: false, reason: 'Invalid team identifier' };
+
+    const challenge = this.challenges.get(challengeId);
+    if (!challenge || challenge.kind !== 'detection' || !challenge.detectionId) {
+      return { success: false, reason: 'Detection challenge not found' };
+    }
+
+    const definition = this.detectionChallenges.get(challenge.detectionId);
+    if (!definition) {
+      return {
+        success: false,
+        reason: `Detection challenge '${challenge.detectionId}' is not loaded: rules cannot be graded`
+      };
+    }
+
+    if (typeof rule !== 'string' || !rule.trim()) {
+      return { success: false, reason: 'A Sigma YAML rule is required', code: 'DETECTION_RULE_INVALID' };
+    }
+    if (team.solves.includes(challengeId)) {
+      return { success: false, reason: 'Challenge already solved by your team' };
+    }
+
+    const now = Date.now();
+    const rateKey = `${teamId}:${challengeId}`;
+    const recentWindow = (this.recentSubmissions.get(rateKey) || [])
+      .filter(t => now - t < SUBMISSION_RATE_WINDOW_MS);
+    if (recentWindow.length >= SUBMISSION_RATE_LIMIT) {
+      return { success: false, reason: 'Rate limit exceeded: Please wait before submitting again' };
+    }
+    recentWindow.push(now);
+    this.recentSubmissions.set(rateKey, recentWindow);
+    team.submissionsCount += 1;
+
+    let feedback;
+    try {
+      feedback = gradeDetectionRule(rule, definition);
+    } catch (err) {
+      if (err instanceof DetectionRuleError || err?.code === 'DETECTION_RULE_INVALID') {
+        this.submissions.push({ teamId, challengeId, isCorrect: false, timestamp: now });
+        if (this.submissions.length > MAX_SUBMISSIONS) {
+          this.submissions.splice(0, this.submissions.length - MAX_SUBMISSIONS);
+        }
+        return { success: false, reason: err.message, code: 'DETECTION_RULE_INVALID' };
+      }
+      throw err;
+    }
+
+    this.submissions.push({
+      teamId,
+      challengeId,
+      isCorrect: feedback.solved,
+      timestamp: now
+    });
+    if (this.submissions.length > MAX_SUBMISSIONS) {
+      this.submissions.splice(0, this.submissions.length - MAX_SUBMISSIONS);
+    }
+
+    if (!feedback.solved) {
+      return {
+        success: false,
+        reason: 'Detection rule did not meet the precision/recall thresholds',
+        feedback
+      };
+    }
+
+    return {
+      ...this.recordCorrectSolve({ team, challenge, now }),
+      feedback
+    };
   }
 
   // Attack-Defense scoring lives in exactly one place:

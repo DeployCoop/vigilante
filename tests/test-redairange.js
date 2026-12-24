@@ -137,7 +137,7 @@ async function runTests() {
     const hostSockCompose = `services:\n  bad:\n    image: alpine:3.20\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n`;
     const badSockVal = validateStackComposeYaml(hostSockCompose);
     assert.strictEqual(badSockVal.valid, false, 'Must reject host docker.sock mounts in scenario stacks');
-    assert.ok(badSockVal.errors.some((e) => e.includes('forbidden host path')));
+    assert.ok(badSockVal.errors.some((e) => e.includes('not a named volume')));
 
     const privCompose = `services:\n  bad:\n    image: alpine:3.20\n    privileged: true\n    network_mode: host\n`;
     const badPrivVal = validateStackComposeYaml(privCompose);
@@ -250,6 +250,47 @@ async function runTests() {
 
     await client.close();
     console.log('✔ Test 9 passed: MCP resources and all 5 RedAiRange tools verified without secret leakage.');
+
+
+    // Test 10 (sweep4 B-6/B-11/B-17/B-18/B-19): validator allowlist,
+    // strict team ids, honest seeded status, store hygiene
+    const escapeAttempts = [
+      'services:\n  bad:\n    image: alpine:3.20\n    cap_add: [SYS_ADMIN]\n',
+      'services:\n  bad:\n    image: alpine:3.20\n    devices: ["/dev/mem:/dev/mem"]\n',
+      'services:\n  bad:\n    image: alpine:3.20\n    volumes: ["/root/.ssh:/ssh"]\n',
+      'services:\n  bad:\n    image: alpine:3.20\n    volumes: ["${HOME}/.aws:/aws"]\n',
+      'services:\n  bad:\n    image: alpine:3.20\n    network_mode: "service:host"\n',
+      'services:\n  bad:\n    image: alpine:3.20\n    ports: ["0.0.0.0:80:80"]\n',
+      'services:\n  bad:\n    image: alpine:3.20\n    ports: ["8080:80"]\n',
+      'services:\n  bad:\n    image: alpine:3.20\n    privileged: "true"\n',
+      'services:\n  bad:\n    build: .\n',
+      'services:\n  bad:\n    image: alpine:3.20\n    cgroup: host\n'
+    ];
+    for (const attempt of escapeAttempts) {
+      assert.strictEqual(validateStackComposeYaml(attempt).valid, false, `escape attempt must be rejected: ${attempt.split('\n')[2]}`);
+    }
+    const okCompose = 'services:\n  ok:\n    image: alpine:3.20\n    ports: ["127.0.0.1:8080:80"]\n    volumes: ["data:/data"]\n';
+    assert.strictEqual(validateStackComposeYaml(okCompose).valid, true, 'loopback + named volume passes');
+    await assert.rejects(
+      () => provisionAiCtfChallenge({ scenarioId: 'gen-ai-target', teamId: 'team.a', mock: true }),
+      /Invalid teamId/, 'B-19: dotted team id rejected, not stripped into a collision'
+    );
+    await assert.rejects(
+      () => provisionAiCtfChallenge({ scenarioId: 'gen-ai-target', teamId: 'team-alpha', domain: 'evil.com/x', mock: true }),
+      /Invalid domain/
+    );
+    const seededShape = await provisionAiCtfChallenge({ scenarioId: 'gen-ai-target', teamId: 'shape-team', mock: true });
+    assert.strictEqual(seededShape.status, 'simulated');
+    assert.strictEqual(seededShape.scenarioEndpoint, null, 'B-6: no endpoint claimed for a non-running stack');
+    assert.strictEqual(seededShape.endpointVerified, false);
+    assert.ok(seededShape.composeYaml.includes('erdemozgen/redairange:1.2.0'), 'B-6: compose uses scenario image, not placeholder http.server');
+    const persistedRaw = await fs.readFile(
+      (await import('../src/engine/config.js')).getRedAiRangeBridgeFile(), 'utf8');
+    assert.ok(!persistedRaw.includes(seededShape.flag), 'B-18: plaintext flag not persisted');
+    const td = await teardownBridgedAiChallenge({ bridgeId: seededShape.id, mock: false });
+    assert.strictEqual(td.success, true);
+    assert.strictEqual(td.podCleanup, 'not-live');
+    console.log('✔ Test 10 passed: B-6/B-11/B-17/B-18/B-19 regressions.');
 
     console.log('\n🎉 All RedAiRange AI Red Teaming & AI-CTF Bridge tests passed successfully!\n');
   } finally {

@@ -31,7 +31,9 @@ interface KspmScorecard {
 }
 
 export default function PosturePage() {
-  const [activeTab, setActiveTab] = useState<'mitre' | 'cis' | 'remediation'>('mitre');
+  // Default to the CIS tab: it is the measured scorecard. The MITRE tab
+  // is a static reference matrix (below), not measured coverage.
+  const [activeTab, setActiveTab] = useState<'mitre' | 'cis' | 'remediation'>('cis');
   const [scorecard, setScorecard] = useState<KspmScorecard | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -59,14 +61,17 @@ export default function PosturePage() {
     fetchPosture();
   }, []);
 
+  // Static ATT&CK reference list — illustrative only. No coverage is
+  // measured here: there is no fetch and no sensor ingestion behind
+  // this tab, so it carries no coverage values or covered markers.
   const tactics = [
-    { id: 'TA0001', name: 'Initial Access', techniques: ['T1190 Exploit Public-Facing App', 'T1078 Valid Accounts', 'T1566 Phishing'], coverage: 'HIGH' },
-    { id: 'TA0002', name: 'Execution', techniques: ['T1059 Command & Scripting Interpreter', 'T1610 Deploy Container', 'T1204 User Execution'], coverage: 'HIGH' },
-    { id: 'TA0003', name: 'Persistence', techniques: ['T1053 Scheduled Task/Cron', 'T1543 Create or Modify System Process'], coverage: 'MEDIUM' },
-    { id: 'TA0004', name: 'Privilege Escalation', techniques: ['T1068 Exploitation for Priv Escalation', 'T1548 Abuse Elevation Control'], coverage: 'CRITICAL' },
-    { id: 'TA0005', name: 'Defense Evasion', techniques: ['T1562 Impair Defenses', 'T1070 Indicator Removal'], coverage: 'MEDIUM' },
-    { id: 'TA0006', name: 'Credential Access', techniques: ['T1003 OS Credential Dumping', 'T1552 Unsecured Credentials'], coverage: 'HIGH' },
-    { id: 'TA0011', name: 'Command & Control', techniques: ['T1071 Application Layer Protocol', 'T1572 Protocol Tunneling (DNS)'], coverage: 'CRITICAL' }
+    { id: 'TA0001', name: 'Initial Access', techniques: ['T1190 Exploit Public-Facing App', 'T1078 Valid Accounts', 'T1566 Phishing'] },
+    { id: 'TA0002', name: 'Execution', techniques: ['T1059 Command & Scripting Interpreter', 'T1610 Deploy Container', 'T1204 User Execution'] },
+    { id: 'TA0003', name: 'Persistence', techniques: ['T1053 Scheduled Task/Cron', 'T1543 Create or Modify System Process'] },
+    { id: 'TA0004', name: 'Privilege Escalation', techniques: ['T1068 Exploitation for Priv Escalation', 'T1548 Abuse Elevation Control'] },
+    { id: 'TA0005', name: 'Defense Evasion', techniques: ['T1562 Impair Defenses', 'T1070 Indicator Removal'] },
+    { id: 'TA0006', name: 'Credential Access', techniques: ['T1003 OS Credential Dumping', 'T1552 Unsecured Credentials'] },
+    { id: 'TA0011', name: 'Command & Control', techniques: ['T1071 Application Layer Protocol', 'T1572 Protocol Tunneling (DNS)'] }
   ];
 
   return (
@@ -84,7 +89,7 @@ export default function PosturePage() {
               </span>
             </h1>
             <p className="text-xs text-slate-400">
-              Evaluates Pod Security Standards (PSS), CIS Kubernetes Benchmarks, and adversary tactic coverage.
+              Evaluates Pod Security Standards (PSS) and CIS Kubernetes Benchmarks; MITRE tab is a reference matrix, not measured coverage.
             </p>
           </div>
         </div>
@@ -120,8 +125,8 @@ export default function PosturePage() {
       {activeTab === 'mitre' && (
         <div className="rounded-2xl border border-slate-800 bg-[#070a13] p-6 space-y-4">
           <div className="flex items-center justify-between text-xs font-mono text-slate-400 pb-2 border-b border-slate-800">
-            <span>Enterprise ATT&CK Matrix Coverage Heatmap</span>
-            <span>Suricata + Falco + Zeek Sensor Ingestion</span>
+            <span>Enterprise ATT&CK Reference Matrix (illustrative)</span>
+            <span>Not measured coverage — no sensor ingestion behind this tab</span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -138,7 +143,7 @@ export default function PosturePage() {
                       className="p-2 rounded bg-slate-900/70 border border-slate-800/80 text-[11px] text-slate-300 flex items-center justify-between"
                     >
                       <span className="truncate">{tech}</span>
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span>
+                      <span className="w-1.5 h-1.5 rounded-full bg-slate-600 shrink-0"></span>
                     </div>
                   ))}
                 </div>

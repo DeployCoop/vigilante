@@ -17,16 +17,21 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
       hostNetwork: true
+      automountServiceAccountToken: false
       containers:
         - name: suricata
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
+            allowPrivilegeEscalation: false
             capabilities:
+              drop: ["ALL"]
               add:
                 - NET_ADMIN
                 - NET_RAW
                 - SYS_NICE
+            seccompProfile:
+              type: RuntimeDefault
           command:
             - /bin/sh
             - -c

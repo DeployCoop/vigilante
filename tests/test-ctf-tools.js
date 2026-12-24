@@ -5,7 +5,10 @@ import {
   checksec,
   autoIdentifyCipher,
   parseJwt,
-  dragXorCrib
+  dragXorCrib,
+  findRopGadgets,
+  rsaWeakPrimes,
+  bigIntSqrt
 } from '../src/engine/ctf-tools.js';
 
 console.log('🧪 Testing CTF Participant Solver Utilities (checksec, cyclic, cipher, JWT, XOR)...');
@@ -78,5 +81,60 @@ for (let i = 0; i < 12; i++) {
 const xorRes = dragXorCrib(ct1.toString('hex'), ct2.toString('hex'), 'Secret');
 assert.ok(xorRes.matches.length > 0, 'Crib dragging must find matching crib offset');
 console.log(`✔ Test 6 passed: XOR crib dragging revealed plaintext: '${xorRes.matches[0].revealedPlaintext}'.`);
+
+// Test 7: A-18 checksec survives crafted program headers
+{
+  // PT_GNU_STACK with a tiny phentsize: p_flags would be read out of the
+  // declared entry; must not throw.
+  const crafted = Buffer.alloc(128);
+  crafted[0] = 0x7f; crafted[1] = 0x45; crafted[2] = 0x4c; crafted[3] = 0x46;
+  crafted[4] = 2; crafted[5] = 1;
+  crafted.writeUInt16LE(3, 16);
+  crafted.writeBigUInt64LE(64n, 32); // phoff
+  crafted.writeUInt16LE(4, 54); // phentsize (crafted tiny)
+  crafted.writeUInt16LE(1, 56); // phnum
+  crafted.writeUInt32LE(0x6474e551, 64); // PT_GNU_STACK at phoff
+  const craftedSec = await checksec(crafted);
+  assert.strictEqual(craftedSec.isElf, true);
+
+  // Truncated 64-bit header (52-63 bytes) must not throw either.
+  const truncated = Buffer.alloc(56);
+  truncated[0] = 0x7f; truncated[1] = 0x45; truncated[2] = 0x4c; truncated[3] = 0x46;
+  truncated[4] = 2; truncated[5] = 1;
+  const truncSec = await checksec(truncated);
+  assert.strictEqual(truncSec.isElf, true);
+  assert.strictEqual(truncSec.malformed, true);
+  console.log('✔ Test 7 passed: checksec bounds-checks crafted/truncated ELF headers.');
+}
+
+// Test 8: A-18 ROP gadget cap + truncation flag
+{
+  const retWall = Buffer.alloc(50000, 0xc3);
+  const rop = findRopGadgets({ binaryBuffer: retWall, maxGadgets: 100 });
+  assert.ok(rop.gadgets.length <= 100, `capped at 100, got ${rop.gadgets.length}`);
+  assert.strictEqual(rop.truncated, true);
+  assert.strictEqual(rop.totalFound, rop.gadgets.length);
+  const small = findRopGadgets({ binaryBuffer: Buffer.from([0x5f, 0xc3]) });
+  assert.strictEqual(small.truncated, false);
+  console.log('✔ Test 8 passed: ROP results capped with truncation flag.');
+}
+
+// Test 9: A-18 RSA input bounds
+{
+  const huge = rsaWeakPrimes({ n: '9'.repeat(5000), e: '65537' });
+  assert.strictEqual(huge.factorized, false);
+  assert.strictEqual(huge.rejected, true);
+  const hugeE = rsaWeakPrimes({ n: '3233', e: '9'.repeat(5000) });
+  assert.strictEqual(hugeE.rejected, true);
+  const garbage = rsaWeakPrimes({ n: 'not-a-number', e: '65537' });
+  assert.strictEqual(garbage.rejected, true);
+  // Normal factoring still works, and sqrt is exact around squares.
+  const ok = rsaWeakPrimes({ n: 1009n * 1013n, e: 65537n });
+  assert.strictEqual(ok.factorized, true);
+  assert.strictEqual(bigIntSqrt(10n ** 60n), 10n ** 30n);
+  assert.strictEqual(bigIntSqrt(10n ** 60n - 1n), 10n ** 30n - 1n);
+  assert.strictEqual(bigIntSqrt(2n), 1n);
+  console.log('✔ Test 9 passed: RSA factoring rejects huge/invalid input, still factors normally.');
+}
 
 console.log('\n🎉 All CTF Participant Solver Utilities tests passed successfully!\n');

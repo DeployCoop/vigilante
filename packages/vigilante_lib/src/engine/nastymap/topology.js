@@ -5,7 +5,7 @@
 
 import fsSync from 'node:fs';
 import path from 'node:path';
-import { getVigilanteDossiersDir } from '../config.js';
+import { getVigilanteDossiersDir, resolvePathInside } from '../config.js';
 
 function getSubnetFromIp(ip) {
   if (!ip || ip.includes(':')) return 'IPv6 / Other';
@@ -34,7 +34,11 @@ function getOsColor(osFamily) {
  * @returns {Object} TopologyGraph { nodes: [], links: [], subnets: [] }
  */
 export function generateTopology(scan, options = {}) {
-  const { width = 1200, height = 800, layout = 'force2d' } = options;
+  scan = scan && typeof scan === 'object' ? scan : { hosts: [] };
+  options = options && typeof options === 'object' ? options : {};
+  const width = Number.isFinite(Number(options.width)) && Number(options.width) > 0 ? Number(options.width) : 1200;
+  const height = Number.isFinite(Number(options.height)) && Number(options.height) > 0 ? Number(options.height) : 800;
+  const layout = options.layout || 'force2d';
   const nodesMap = new Map();
   const linksMap = new Map();
   const subnetsSet = new Set();
@@ -73,8 +77,15 @@ export function generateTopology(scan, options = {}) {
     const openPortDetails = (host.ports || []).filter((p) => p.state === 'open');
     const hopsAway = host.distance || (host.trace?.hops ? host.trace.hops.length : 1);
 
+    // B-73: duplicate IPs / a host id'd 'scanner-origin' must not clobber nodes.
+    let nodeId = String(ip);
+    if (nodesMap.has(nodeId)) {
+      let n = 2;
+      while (nodesMap.has(`${nodeId}#${n}`)) n++;
+      nodeId = `${nodeId}#${n}`;
+    }
     const hostNode = {
-      id: ip,
+      id: nodeId,
       label: host.primaryHostname || host.hostname || ip,
       ip,
       hostname: host.primaryHostname || host.hostname,
@@ -96,45 +107,69 @@ export function generateTopology(scan, options = {}) {
       color: getOsColor(host.osFamily)
     };
 
-    // Load Dossier Intelligence if available
+    // Load Dossier Intelligence if available (B-39: only a redacted
+    // risk summary enters the graph — raw dossiers may hold secrets and
+    // this graph is returned over MCP JSON unredacted).
     let dossier = null;
-    if (options.dossiers && (options.dossiers[ip] || options.dossiers.get?.(ip))) {
-      dossier = options.dossiers[ip] || options.dossiers.get(ip);
-    } else {
+    let dossierError = null;
+    const provided = options.dossiers instanceof Map
+      ? options.dossiers.get(ip)
+      : (options.dossiers && typeof options.dossiers === 'object' ? options.dossiers[ip] : undefined);
+    if (provided !== undefined && provided !== null) {
+      dossier = provided;
+    } else if (typeof ip === 'string' && ip) {
       try {
         const dossiersDir = getVigilanteDossiersDir();
-        const dFile = path.join(dossiersDir, `${ip.replace(/[^a-zA-Z0-9.-]/g, '_')}.json`);
+        const dFile = resolvePathInside(dossiersDir, `${ip.replace(/[^a-zA-Z0-9.-]/g, '_')}.json`);
         if (fsSync.existsSync(dFile)) {
-          dossier = JSON.parse(fsSync.readFileSync(dFile, 'utf8'));
+          // Symlink escape check: real path must stay inside the dossiers dir.
+          const realDir = fsSync.realpathSync(dossiersDir);
+          const realFile = fsSync.realpathSync(dFile);
+          if (realFile !== realDir && !realFile.startsWith(realDir + path.sep)) {
+            dossierError = 'dossier path escapes dossiers directory';
+          } else {
+            dossier = JSON.parse(fsSync.readFileSync(realFile, 'utf8'));
+          }
         }
-      } catch {
-        // Ignore fallback
+      } catch (err) {
+        dossierError = err.message;
       }
     }
 
-    if (dossier) {
-      hostNode.riskScore = dossier.riskScore || 0;
-      hostNode.riskTier = dossier.riskTier || 'CLEAN';
-      hostNode.riskColor = dossier.riskColor || 'green';
-      hostNode.dossier = dossier;
-
-      if (dossier.riskTier === 'CRITICAL') {
-        hostNode.color = '#ef4444'; // Red
-        hostNode.isCritical = true;
-      } else if (dossier.riskTier === 'HIGH') {
-        hostNode.color = '#f97316'; // Orange
-      } else if (dossier.riskTier === 'MEDIUM') {
-        hostNode.color = '#eab308'; // Yellow
+    if (dossierError) {
+      hostNode.riskScore = null;
+      hostNode.riskTier = 'UNKNOWN';
+      hostNode.dossierError = dossierError;
+    } else if (dossier) {
+      const score = Number(dossier.riskScore);
+      const tier = typeof dossier.riskTier === 'string' && dossier.riskTier ? dossier.riskTier : null;
+      if (!Number.isFinite(score) || !tier) {
+        hostNode.riskScore = null;
+        hostNode.riskTier = 'UNKNOWN';
+        hostNode.dossierError = 'malformed dossier: missing riskScore/riskTier';
+      } else {
+        hostNode.riskScore = score;
+        hostNode.riskTier = tier;
+        hostNode.riskColor = typeof dossier.riskColor === 'string' ? dossier.riskColor : undefined;
+        hostNode.dossierSummary = { riskScore: score, riskTier: tier };
+        if (tier === 'CRITICAL') {
+          hostNode.color = '#ef4444';
+          hostNode.isCritical = true;
+        } else if (tier === 'HIGH') {
+          hostNode.color = '#f97316';
+        } else if (tier === 'MEDIUM') {
+          hostNode.color = '#eab308';
+        }
       }
     }
 
-    nodesMap.set(ip, hostNode);
+    nodesMap.set(nodeId, hostNode);
 
     // 3. Connect Traceroute Hops or Subnet links
     if (host.trace && host.trace.hops && host.trace.hops.length > 0) {
       let prevHopId = scannerNodeId;
       for (const hop of host.trace.hops) {
-        const hopId = hop.ipaddr || `hop-${hop.ttl}`;
+        const hopId = `hop:${hop.ipaddr || hop.ttl}`;
         if (!nodesMap.has(hopId)) {
           const hopNode = {
             id: hopId,
@@ -174,57 +209,65 @@ export function generateTopology(scan, options = {}) {
       }
 
       // Link final hop to target host
-      if (prevHopId !== ip) {
-        const finalLinkKey = `${prevHopId}->${ip}`;
+      if (prevHopId !== nodeId) {
+        const finalLinkKey = `${prevHopId}->${nodeId}`;
         if (!linksMap.has(finalLinkKey)) {
           linksMap.set(finalLinkKey, {
             id: finalLinkKey,
             source: prevHopId,
-            target: ip,
+            target: nodeId,
             type: 'traceroute'
           });
         }
       }
     } else {
       // Default direct link from scanner to host
-      const directKey = `${scannerNodeId}->${ip}`;
+      const directKey = `${scannerNodeId}->${nodeId}`;
       linksMap.set(directKey, {
         id: directKey,
         source: scannerNodeId,
-        target: ip,
+        target: nodeId,
         type: 'subnet',
         label: subnet
       });
     }
   }
 
-  // 3b. Detect Potential Lateral Movement & Attack Paths
+  // 3b. Potential lateral exposure (B-38): open admin ports suggest a
+  // HYPOTHETICAL pivot surface — there is no traffic/auth evidence of
+  // lateral movement, so links are labelled synthetic/hypothetical and
+  // capped (complete bipartite graph is O(n^2) fabricated attack paths).
+  const MAX_LATERAL_PER_SOURCE = 20;
+  const MAX_LATERAL_TOTAL = 500;
+  let lateralCount = 0;
+  let lateralTruncated = 0;
   for (const [srcIp, srcNode] of nodesMap.entries()) {
-    if (srcNode.nodeType === 'scanner') continue;
-    const d = srcNode.dossier;
-    const isVulnerable = (srcNode.openPorts || []).includes(445) || (srcNode.openPorts || []).includes(3389) || (d && d.riskScore >= 50);
-
-    if (isVulnerable) {
-      for (const [dstIp, dstNode] of nodesMap.entries()) {
-        if (srcIp === dstIp || dstNode.nodeType === 'scanner') continue;
-        const dstPorts = dstNode.openPorts || [];
-        const hasAdminPort = dstPorts.some(p => [22, 445, 3389, 8080].includes(p));
-        if (hasAdminPort) {
-          const attackKey = `lateral:${srcIp}->${dstIp}`;
-          if (!linksMap.has(attackKey)) {
-            linksMap.set(attackKey, {
-              id: attackKey,
-              source: srcIp,
-              target: dstIp,
-              type: 'lateral-attack-path',
-              relationship: 'lateral-attack-path',
-              technique: 'T1021.002',
-              label: 'Lateral Attack Path (T1021.002)',
-              style: 'dashed',
-              color: '#dc2626'
-            });
-          }
-        }
+    if (srcNode.nodeType === 'scanner' || srcNode.nodeType === 'hop') continue;
+    const isVulnerable = (srcNode.openPorts || []).includes(445) || (srcNode.openPorts || []).includes(3389) || (Number.isFinite(srcNode.riskScore) && srcNode.riskScore >= 50);
+    if (!isVulnerable) continue;
+    let perSource = 0;
+    for (const [dstIp, dstNode] of nodesMap.entries()) {
+      if (srcIp === dstIp || dstNode.nodeType === 'scanner' || dstNode.nodeType === 'hop') continue;
+      const dstPorts = dstNode.openPorts || [];
+      if (!dstPorts.some(p => [22, 445, 3389, 8080].includes(p))) continue;
+      if (perSource >= MAX_LATERAL_PER_SOURCE || lateralCount >= MAX_LATERAL_TOTAL) { lateralTruncated++; continue; }
+      const attackKey = `lateral:${srcIp}->${dstIp}`;
+      if (!linksMap.has(attackKey)) {
+        linksMap.set(attackKey, {
+          id: attackKey,
+          source: srcIp,
+          target: dstIp,
+          type: 'potential-lateral-exposure',
+          relationship: 'potential-lateral-exposure',
+          technique: 'T1021.002',
+          label: 'Potential lateral exposure (hypothetical, T1021.002)',
+          synthetic: true,
+          runner: 'none',
+          style: 'dashed',
+          color: '#dc2626'
+        });
+        perSource++;
+        lateralCount++;
       }
     }
   }
@@ -238,7 +281,8 @@ export function generateTopology(scan, options = {}) {
   return {
     nodes,
     links,
-    subnets: Array.from(subnetsSet)
+    subnets: Array.from(subnetsSet),
+    ...(lateralTruncated > 0 ? { lateralLinksTruncated: lateralTruncated } : {})
   };
 }
 

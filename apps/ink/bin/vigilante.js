@@ -782,6 +782,7 @@ if (command === 'mcp') {
   import('../src/engine/supplychain.js').then(async (sc) => {
     const format = (cli.flags.format || 'cyclonedx').toLowerCase();
     console.log(`\n📦 SUPPLY CHAIN SBOM GENERATOR [Format: ${format.toUpperCase()}]`);
+    console.log('[DEMO] synthetic:true, runner:\'none\' — hardcoded sample manifests, not a scanned vigilante-runtime SBOM.');
     console.log('='.repeat(70));
     const manifests = [
       { name: 'express', version: '4.19.2', license: 'MIT', purl: 'pkg:npm/express@4.19.2' },
@@ -916,7 +917,7 @@ if (command === 'mcp') {
   });
 } else if (command === 'warroom') {
   import('../src/engine/warroom.js').then(async (warroom) => {
-    console.log('\n⚔️  AUTONOMOUS MULTI-AGENT INCIDENT WAR ROOM');
+    console.log('\n⚔️  HEURISTIC INCIDENT WAR ROOM SCORER [DEMO incident, synthetic:true, runner:\'none\']');
     console.log('='.repeat(70));
     const incidentData = {
       incidentId: cli.flags.incident || cli.input[1] || 'IR-PROD-9901',
@@ -926,14 +927,22 @@ if (command === 'mcp') {
       namespace: 'tenant-prod'
     };
     console.log(`Incident ID: ${incidentData.incidentId} | Severity: ${incidentData.severity}`);
-    console.log('Convening 4 AI Specialist Personas (Forensics, Threat Intel, SRE Blast Radius, Commander)...');
-    const session = await warroom.conveneIncidentWarRoom(incidentData);
-    console.log(`\nDebate Consensus Score: ${session.consensus.consensusScore}% [Verdict: ${session.consensus.finalVerdict}]`);
+    console.log('Scoring the hardcoded demo incident with heuristic viewpoints (no agents run, nothing is executed)...');
+    // Demo evidence signals so the heuristic scorer has something to score;
+    // these are sample values, not observed telemetry.
+    const session = await warroom.conveneIncidentWarRoom({ ...incidentData, isC2: true, memAnomalies: true });
+    if (session.status === 'NO_DATA') {
+      console.log(`\nNO_DATA: ${(session.missingEvidence || []).join('; ') || 'insufficient evidence'}`);
+      console.log('No containment recommendation was scored and nothing was executed.');
+      console.log();
+      process.exit(0);
+    }
+    console.log(`\nHeuristic Consensus Score: ${session.consensus.consensusScore}% [Verdict: ${session.consensus.finalVerdict}] (recommendation only, not executed)`);
     console.log(`Quorum Status:          ${session.consensus.quorumApproved ? '✔ APPROVED' : '⚠️ REJECTED'} (${session.consensus.containVotes}/${session.consensus.totalAgents} Contain Votes)`);
     console.log(`Target Workload:        ${session.targetWorkload}`);
-    console.log('\nAgent Consortium Opinions:');
+    console.log('\nHeuristic Viewpoint Opinions:');
     session.opinions.forEach(op => {
-      console.log(`  • [${op.role}] Verdict: ${op.verdict} (Confidence: ${op.confidence}%)`);
+      console.log(`  • [${op.role}] Verdict: ${op.verdict} (Confidence: ${op.confidence === null || op.confidence === undefined ? 'n/a (heuristic)' : `${op.confidence}%`})`);
       console.log(`    Rationale: ${op.rationale}`);
     });
     console.log();
@@ -961,7 +970,8 @@ if (command === 'mcp') {
     console.log('='.repeat(70));
     if (sub === 'verify') {
       const integrity = await ledger.verifyLedgerIntegrity();
-      console.log(`Verification Status: ${integrity.valid ? '✔ VALID & PRISTINE' : '✖ TAMPERED / CORRUPTED'}`);
+      console.log(`Verification Status: ${integrity.valid ? '✔ VALID & PRISTINE' : `✖ NOT VALID (${integrity.status || 'unknown'})`}`);
+      if (integrity.status) console.log(`Ledger Status:       ${integrity.status}`);
       console.log(`Total Chain Entries: ${integrity.count}`);
       if (integrity.merkleRoot) console.log(`Merkle Root:         ${integrity.merkleRoot}`);
       if (!integrity.valid) console.log(`Issue:               ${integrity.issue}`);
@@ -1008,16 +1018,29 @@ if (command === 'mcp') {
   import('../src/engine/rootkit.js').then(async (rk) => {
     console.log('\n🛡️  RING-0 KERNEL HOOK & ROOTKIT HUNTER AUDIT');
     console.log('='.repeat(70));
-    const taint = rk.analyzeKernelTaint(0);
+    // Read the real kernel taint; unreadable/absent means UNKNOWN, never 0.
+    let taintValue;
+    try {
+      const { readFile } = await import('node:fs/promises');
+      taintValue = (await readFile('/proc/sys/kernel/tainted', 'utf8')).trim();
+    } catch { taintValue = undefined; }
+    const taint = rk.analyzeKernelTaint(taintValue);
     const artifacts = rk.scanRootkitArtifacts();
-    const report = rk.generateRootkitReport({ taintAssessment: taint, artifacts });
+    const report = rk.generateRootkitReport({
+      taintAssessment: taint,
+      artifacts,
+      coverage: { artifacts: artifacts.coverage }
+    });
+    console.log('[partial] Syscall-table and hidden-module checks were not run by this CLI (no kallsyms/modules supplied); status is UNKNOWN unless every check was assessed.');
     console.log(`Status:              ${report.overallStatus}`);
     console.log(`Kernel Taint:        ${taint.riskAssessment} (${taint.activeFlagsCount} flags active)`);
     console.log(`Artifact Findings:   ${artifacts.length}`);
     if (artifacts.length > 0) {
       artifacts.forEach(a => console.log(`  • [${a.severity}] ${a.type}: ${a.details}`));
-    } else {
+    } else if (report.overallStatus === 'CLEAN') {
       console.log('  ✔ No known user-space or LKM rootkit artifacts detected on host.');
+    } else {
+      console.log(`  ⚠️ No artifact findings, but overall status is ${report.overallStatus} (not CLEAN) — coverage is partial, so this is not a clean bill of health.`);
     }
     console.log();
     process.exit(0);

@@ -34,6 +34,10 @@ export const OpenVASView = memo(function OpenVASView({
   const [profileIdx, setProfileIdx] = useState(0);
   const [clusterStatus, setClusterStatus] = useState({ installed: false, ready: false, pods: [] });
   const [credentials, setCredentials] = useState(null);
+  // D-7: admin password is masked by default and only revealed on an
+  // explicit [e] keypress; it auto-hides again after 10 seconds and is
+  // never auto-displayed on mount/refresh.
+  const [showPassword, setShowPassword] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState(null);
   const [scanResult, setScanResult] = useState(null);
@@ -52,7 +56,11 @@ export const OpenVASView = memo(function OpenVASView({
       const status = await checkOpenVasStatus({ namespace, clusterName });
       setClusterStatus(status);
       const creds = await getOpenVasCredentials({ namespace: status.namespace || namespace, clusterName });
-      if (creds) setCredentials(creds);
+      if (creds) {
+        setCredentials(creds);
+        // Freshly fetched credentials start masked, even on refresh.
+        setShowPassword(false);
+      }
     } catch (err) {
       // No cluster / unresolved context: report Unknown in-view instead
       // of an unhandled rejection killing the process (headless view
@@ -60,6 +68,13 @@ export const OpenVASView = memo(function OpenVASView({
       setClusterStatus({ installed: false, ready: false, reachable: false, status: 'Unknown', error: err.message, pods: [] });
     }
   }, [namespace, clusterName]);
+
+  // D-7: auto-hide a revealed password after 10 seconds.
+  useEffect(() => {
+    if (!showPassword) return undefined;
+    const timer = setTimeout(() => setShowPassword(false), 10000);
+    return () => clearTimeout(timer);
+  }, [showPassword]);
 
   // Load discovered hosts from saved Nmap scans
   useEffect(() => {
@@ -263,6 +278,12 @@ export const OpenVASView = memo(function OpenVASView({
       return;
     }
 
+    // Reveal/hide admin password (masked by default, auto-hides)
+    if (keyChar === 'e' && credentials) {
+      setShowPassword(v => !v);
+      return;
+    }
+
     // Copy JSON report
     if (keyChar === 'c' && scanResult) {
       copyToClipboard(JSON.stringify(scanResult, null, 2));
@@ -342,7 +363,9 @@ export const OpenVASView = memo(function OpenVASView({
               React.createElement(Text, { color: theme.muted }, 'Auth: '),
               React.createElement(Text, { color: theme.success, bold: true }, credentials.username),
               React.createElement(Text, { color: theme.muted }, ' / '),
-              React.createElement(Text, { color: theme.warning, bold: true }, credentials.password),
+              // Fixed-length mask: do not leak the password's length.
+              React.createElement(Text, { color: theme.warning, bold: true }, showPassword ? credentials.password : '••••••••'),
+              React.createElement(Text, { color: theme.muted }, showPassword ? ' ([e] hide, auto-hides)' : ' ([e] reveal)'),
               React.createElement(Text, { color: theme.muted }, ` (ns: ${credentials.namespace})`)
             )
           : null
@@ -633,7 +656,9 @@ export const OpenVASView = memo(function OpenVASView({
         React.createElement(Text, { color: theme.secondary, bold: true }, '[w] '),
         React.createElement(Text, { color: theme.text }, 'Web UI  '),
         React.createElement(Text, { color: theme.warning, bold: true }, '[c] '),
-        React.createElement(Text, { color: theme.text }, 'Copy JSON')
+        React.createElement(Text, { color: theme.text }, 'Copy JSON  '),
+        React.createElement(Text, { color: theme.warning, bold: true }, '[e] '),
+        React.createElement(Text, { color: theme.text }, showPassword ? 'Hide Password' : 'Reveal Password')
       ),
       React.createElement(
         Box,

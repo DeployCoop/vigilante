@@ -8,6 +8,7 @@ import {
   Play,
   Share2,
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface DossierSummary {
   target: string;
@@ -46,6 +47,7 @@ export default function VulnPage() {
   const [selectedDossier, setSelectedDossier] = useState<DossierDetail | null>(null);
   const [activeTab, setActiveTab] = useState<'dossiers' | 'pcaps' | 'identity'>('dossiers');
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const fetchDossierDetails = (target: string) => {
@@ -63,9 +65,12 @@ export default function VulnPage() {
   const autoDetailRef = useRef(false);
   const fetchVulnData = useCallback(() => {
     fetch('/api/dossier')
-      .then((res) => res.json())
-      .then((d) => {
-        if (d.success) {
+      .then(async (res) => {
+        const d = await res.json().catch(() => null);
+        if (!res.ok || !d?.success) {
+          setLoadError(describeLoadFailure(res.status, d, 'Dossier request failed'));
+        } else {
+          setLoadError(null);
           setDossiers(d.dossiers || []);
           setTrafficPcaps(d.trafficPcaps || []);
           setBhIngests(d.bhIngests || []);
@@ -76,7 +81,7 @@ export default function VulnPage() {
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Dossier request failed'); setLoading(false); });
   }, []);
 
 
@@ -116,6 +121,8 @@ export default function VulnPage() {
 
   return (
     <div className="space-y-6 font-mono text-xs">
+      {loadError && <LoadErrorBanner label="Vulnerability dossiers" message={loadError} />}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-3">
