@@ -19,7 +19,9 @@ import {
   encodeDexSubject,
   reconcileLdapUsersToVigilScim,
   resolvePodReachableLdapTarget,
-  resolveVigilBackendServiceName
+  resolveVigilBackendServiceName,
+  resolveLdapEgressCidrs,
+  ldapWideEgressOptedIn
 } from '../packages/vigilante_lib/src/engine/vigil-sync.js';
 import {
   listLdapGroupMembers,
@@ -602,7 +604,10 @@ async function runTests() {
         tlsRejectUnauthorized: true
       },
       podLdapTarget: { host: 'host.k3d.internal', port: 636, useTls: true },
-      clientSecret: 'super-secret-oidc-client-pw'
+      clientSecret: 'super-secret-oidc-client-pw',
+      // AB-18: hostname target + explicitly narrowed egress. Without
+      // ldapEgressCidrs (or the wide-egress opt-in) this now throws.
+      ldapEgressCidrs: ['172.17.0.1/32']
     });
 
     const dexDocs = yamlLoadAll(dexYaml);
@@ -612,11 +617,13 @@ async function runTests() {
     assert.ok(!dexConfigDoc.data['config.yaml'].includes('super-secret-oidc-client-pw'));
 
     // AB-18: Dex NetPol ingress only from ingress-controller pods;
-    // LDAP egress narrowed to the resolved /32 when host is an IP.
+    // LDAP egress narrowed to the provided /32, never 0.0.0.0/0.
     const dexNetPol = dexDocs.find(d => d.kind === 'NetworkPolicy');
     const dexIngressFrom = dexNetPol.spec.ingress[0].from[0];
     assert.equal(dexIngressFrom.namespaceSelector.matchLabels['kubernetes.io/metadata.name'], 'kube-system');
     assert.equal(dexIngressFrom.podSelector.matchLabels['app.kubernetes.io/name'], 'traefik');
+    const dexEgressCidrs = dexNetPol.spec.egress.flatMap(r => (r.to || []).map(t => t.ipBlock?.cidr).filter(Boolean));
+    assert.deepEqual(dexEgressCidrs, ['172.17.0.1/32']);
     const parsedDexConfig = yamlLoad(dexConfigDoc.data['config.yaml']);
     assert.equal(parsedDexConfig.issuer, 'https://vigil.soc.local/dex');
     assert.equal(parsedDexConfig.staticClients[0].secretEnv, 'DEX_VIGIL_CLIENT_SECRET');
@@ -632,11 +639,15 @@ async function runTests() {
         bindDN: 'cn=vigilante,ou=services,dc=soc,dc=local',
         bindPassword: 'bind-pw-hidden'
       },
-      podLdapTarget: { uri: 'ldap://host.k3d.internal:389' },
-      scimToken: 'scim-tok-hidden'
+      podLdapTarget: { uri: 'ldap://host.k3d.internal:389', host: 'host.k3d.internal', port: 389 },
+      scimToken: 'scim-tok-hidden',
+      ldapEgressCidrs: ['172.17.0.1/32']
     });
     const cronDocs = yamlLoadAll(cronYaml);
     assert.equal(cronDocs.length, 4);
+    const cronNetPol = cronDocs.find(d => d.kind === 'NetworkPolicy');
+    const cronEgressCidrs = cronNetPol.spec.egress.flatMap(r => (r.to || []).map(t => t.ipBlock?.cidr).filter(Boolean));
+    assert.deepEqual(cronEgressCidrs, ['172.17.0.1/32']);
     const cronConfigMap = cronDocs.find(d => d.kind === 'ConfigMap');
     const cronJob = cronDocs.find(d => d.kind === 'CronJob');
     assert.equal(cronJob.spec.schedule, '*/2 * * * *');
@@ -663,6 +674,95 @@ async function runTests() {
   assert.throws(() => assertNotGroupStrip({ groupCn: 'vigil-admins', currentCount: 100, desiredCount: 1 }), />=50% strip/);
   assert.doesNotThrow(() => assertNotGroupStrip({ groupCn: 'vigil-admins', currentCount: 100, desiredCount: 99 }));
   console.log('✔ FG-11 guard tests passed.');
+
+  // AB-18: LDAP egress fails closed. An unresolvable hostname target
+  // must refuse wide (0.0.0.0/0) egress by default in BOTH manifest
+  // builders; the explicit opt-in preserves the old behaviour; IP
+  // targets and provided CIDRs are unchanged.
+  {
+    const dexBase = {
+      namespace: 'vigil-soc',
+      ingressHost: 'vigil.soc.local',
+      tlsSecretName: 'vigil-soc-tls',
+      ldapCfg: { baseDN: 'dc=soc,dc=local' },
+      clientSecret: 'oidc-client-pw'
+    };
+    const cronBase = {
+      namespace: 'vigil-soc',
+      backendServiceName: 'vigil-backend',
+      ldapCfg: { baseDN: 'dc=soc,dc=local' },
+      scimToken: 'scim-tok'
+    };
+    const hostnameTarget = { uri: 'ldap://ldap.corp.internal:389', host: 'ldap.corp.internal', port: 389 };
+    const egressCidrsOf = (yaml) => yamlLoadAll(yaml)
+      .find(d => d.kind === 'NetworkPolicy').spec.egress
+      .flatMap(r => (r.to || []).map(t => t.ipBlock?.cidr).filter(Boolean));
+
+    // Default: refuse, naming the host and the remedy.
+    assert.throws(
+      () => buildDexManifests({ ...dexBase, podLdapTarget: hostnameTarget }),
+      /Refusing to emit 0\.0\.0\.0\/0 LDAP egress.*ldap\.corp\.internal.*allowWideLdapEgress/s);
+    assert.throws(
+      () => buildVigilSyncCronJobManifests({ ...cronBase, podLdapTarget: hostnameTarget }),
+      /Refusing to emit 0\.0\.0\.0\/0 LDAP egress.*ldap\.corp\.internal/s);
+    // Empty CIDR list is "no narrowing", not an empty `to` rule.
+    assert.throws(
+      () => buildDexManifests({ ...dexBase, podLdapTarget: hostnameTarget, ldapEgressCidrs: [] }),
+      /Refusing to emit 0\.0\.0\.0\/0 LDAP egress/);
+    // Missing host entirely also refuses (no silent wide egress).
+    assert.throws(
+      () => buildVigilSyncCronJobManifests({ ...cronBase, podLdapTarget: { uri: 'ldap://x:389' } }),
+      /Refusing to emit 0\.0\.0\.0\/0 LDAP egress/);
+
+    // Opt-in: old wide behaviour preserved.
+    assert.deepEqual(
+      egressCidrsOf(buildDexManifests({ ...dexBase, podLdapTarget: hostnameTarget, allowWideLdapEgress: true })),
+      ['0.0.0.0/0']);
+    assert.deepEqual(
+      egressCidrsOf(buildVigilSyncCronJobManifests({ ...cronBase, podLdapTarget: hostnameTarget, allowWideLdapEgress: true })),
+      ['0.0.0.0/0']);
+
+    // Resolvable/IP targets unchanged: /32 and /128 without opt-in.
+    assert.deepEqual(
+      egressCidrsOf(buildDexManifests({ ...dexBase, podLdapTarget: { host: '10.11.0.5', port: 389 } })),
+      ['10.11.0.5/32']);
+    assert.deepEqual(
+      egressCidrsOf(buildDexManifests({ ...dexBase, podLdapTarget: { host: 'fd00::5', port: 389 } })),
+      ['fd00::5/128']);
+
+    // resolveLdapEgressCidrs: IP short-circuit, injected DNS success,
+    // failure and empty results all narrow-or-null (never wide).
+    assert.deepEqual(await resolveLdapEgressCidrs({ host: '10.11.0.5' }), ['10.11.0.5/32']);
+    assert.deepEqual(
+      await resolveLdapEgressCidrs({ host: 'ldap.corp.internal' },
+        { dnsLookup: async () => [{ address: '10.11.0.9', family: 4 }, { address: 'fd00::9', family: 6 }] }),
+      ['10.11.0.9/32', 'fd00::9/128']);
+    assert.equal(
+      await resolveLdapEgressCidrs({ host: 'ldap.corp.internal' },
+        { dnsLookup: async () => { const e = new Error('nope'); e.code = 'ENOTFOUND'; throw e; } }),
+      null);
+    assert.equal(
+      await resolveLdapEgressCidrs({ host: 'ldap.corp.internal' }, { dnsLookup: async () => [] }),
+      null);
+    assert.equal(await resolveLdapEgressCidrs({ host: '' }), null);
+
+    // Opt-in resolution: option or env, nothing else.
+    const prevEnv = process.env.VIGILANTE_LDAP_ALLOW_WIDE_EGRESS;
+    try {
+      delete process.env.VIGILANTE_LDAP_ALLOW_WIDE_EGRESS;
+      assert.equal(ldapWideEgressOptedIn(false), false);
+      assert.equal(ldapWideEgressOptedIn(undefined), false);
+      assert.equal(ldapWideEgressOptedIn(true), true);
+      process.env.VIGILANTE_LDAP_ALLOW_WIDE_EGRESS = '1';
+      assert.equal(ldapWideEgressOptedIn(false), true);
+      process.env.VIGILANTE_LDAP_ALLOW_WIDE_EGRESS = 'yes';
+      assert.equal(ldapWideEgressOptedIn(false), false);
+    } finally {
+      if (prevEnv === undefined) delete process.env.VIGILANTE_LDAP_ALLOW_WIDE_EGRESS;
+      else process.env.VIGILANTE_LDAP_ALLOW_WIDE_EGRESS = prevEnv;
+    }
+    console.log('✔ AB-18 LDAP egress fail-closed tests passed.');
+  }
 
 console.log('ALL Vigil <-> OpenLDAP Integration Tests PASSED!');
 }

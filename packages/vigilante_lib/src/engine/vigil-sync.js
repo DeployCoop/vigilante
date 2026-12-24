@@ -159,32 +159,68 @@ export function assertNotGroupStrip({ groupCn, currentCount, desiredCount, force
 /**
  * AB-18: narrow LDAP egress to the resolved server address(es).
  * IP hosts become /32 (or /128); hostnames are resolved when
- * possible. Returns null when the target cannot be narrowed (the
- * caller then keeps port-only egress and must warn).
+ * possible. Returns null when the target cannot be narrowed — the
+ * manifest builders then REFUSE to emit wide (0.0.0.0/0) egress
+ * unless the operator explicitly opts in (allowWideLdapEgress /
+ * VIGILANTE_LDAP_ALLOW_WIDE_EGRESS=1). options.dnsLookup is
+ * injectable for tests (same convention as engine/artex.js).
  */
-export async function resolveLdapEgressCidrs(podLdapTarget) {
+export async function resolveLdapEgressCidrs(podLdapTarget, options = {}) {
   const host = String(podLdapTarget?.host || '').replace(/^\[|\]$/g, '');
   if (!host) return null;
   if (net.isIPv4(host)) return [`${host}/32`];
   if (net.isIPv6(host)) return [`${host}/128`];
+  const lookup = options.dnsLookup || ((h) => dns.lookup(h, { all: true }));
   try {
-    const records = await dns.lookup(host, { all: true });
-    const cidrs = records.map((r) => (r.family === 6 ? `${r.address}/128` : `${r.address}/32`));
+    const records = await lookup(host);
+    const list = Array.isArray(records) ? records : [records];
+    const cidrs = list
+      .map((r) => (typeof r === 'string' ? { address: r, family: net.isIPv6(r) ? 6 : 4 } : r))
+      .filter((r) => r && r.address)
+      .map((r) => (r.family === 6 ? `${r.address}/128` : `${r.address}/32`));
     return cidrs.length ? cidrs : null;
   } catch {
     return null;
   }
 }
 
-function ldapEgressRule(podLdapTarget, ldapEgressCidrs) {
+/**
+ * AB-18: explicit operator opt-in to wide (0.0.0.0/0) LDAP egress.
+ * The option wins when true; the env var exists because the module
+ * installers do not thread an option through yet, and an opt-in
+ * nobody can set is not an opt-in.
+ */
+export function ldapWideEgressOptedIn(optionValue) {
+  if (optionValue === true) return true;
+  const env = process.env.VIGILANTE_LDAP_ALLOW_WIDE_EGRESS;
+  return env === '1' || env === 'true';
+}
+
+function wideLdapEgressError(host) {
+  return new Error(
+    `Refusing to emit 0.0.0.0/0 LDAP egress: target host '${host || '(empty)'}' could not be narrowed to an address. ` +
+    'This is expected when the name only resolves inside the cluster (e.g. host.k3d.internal or an in-cluster ' +
+    'Service DNS name) and cannot be resolved from this machine. Remedies: set podUri to an IP-literal LDAP URI, ' +
+    'pass ldapEgressCidrs explicitly, or opt in to wide egress (allowWideLdapEgress option / ' +
+    'VIGILANTE_LDAP_ALLOW_WIDE_EGRESS=1) and accept 0.0.0.0/0 on the LDAP port.'
+  );
+}
+
+function ldapEgressRule(podLdapTarget, ldapEgressCidrs, { allowWideLdapEgress = false } = {}) {
   const port = Number(podLdapTarget?.port) || 389;
   const host = String(podLdapTarget?.host || '').replace(/^\[|\]$/g, '');
-  const cidrs = ldapEgressCidrs ||
+  // An empty array is "no narrowing", not a rule with no destinations
+  // (k8s reads an empty/missing `to` as all destinations).
+  const provided = Array.isArray(ldapEgressCidrs) && ldapEgressCidrs.length ? ldapEgressCidrs : null;
+  const cidrs = provided ||
     (net.isIPv4(host) ? [`${host}/32`] : net.isIPv6(host) ? [`${host}/128`] : null);
+  // AB-18 fail-closed: unresolvable hostname targets no longer keep
+  // 0.0.0.0/0 on the LDAP port by default. Wide egress is an
+  // explicit operator opt-in, never the fallback.
+  if (!cidrs && !allowWideLdapEgress) {
+    throw wideLdapEgressError(host);
+  }
   return {
-    // AB-18: /32 to the LDAP server when resolvable; hostname
-    // targets that cannot be resolved here keep 0.0.0.0/0 on the
-    // LDAP port only (documented residual — set ldapEgressCidrs).
     to: cidrs
       ? cidrs.map((cidr) => ({ ipBlock: { cidr } }))
       : [{ ipBlock: { cidr: '0.0.0.0/0' } }],
@@ -645,7 +681,8 @@ export function buildDexManifests({
   dexImage = DEFAULT_DEX_IMAGE,
   ingressNamespace = 'kube-system',
   ingressPodLabels = { 'app.kubernetes.io/name': 'traefik' },
-  ldapEgressCidrs = null
+  ldapEgressCidrs = null,
+  allowWideLdapEgress = false
 }) {
   assertDnsHostname(ingressHost, 'ingressHost');
   if (!String(clientSecret || '').trim()) {
@@ -910,7 +947,7 @@ export function buildDexManifests({
             { protocol: 'TCP', port: 53 }
           ]
         },
-        ldapEgressRule(podLdapTarget, ldapEgressCidrs)
+        ldapEgressRule(podLdapTarget, ldapEgressCidrs, { allowWideLdapEgress })
       ]
     }
   };
@@ -1413,7 +1450,8 @@ export function buildVigilSyncCronJobManifests({
   image = DEFAULT_SYNC_CRON_IMAGE,
   allowMassDeactivation = false,
   backendPodLabels = { 'app.kubernetes.io/component': 'backend' },
-  ldapEgressCidrs = null
+  ldapEgressCidrs = null,
+  allowWideLdapEgress = false
 }) {
   if (!String(scimToken || '').trim()) {
     throw new Error('buildVigilSyncCronJobManifests: scimToken must be non-empty.');
@@ -1588,7 +1626,7 @@ export function buildVigilSyncCronJobManifests({
           }],
           ports: [{ protocol: 'TCP', port: Number(backendPort) || 6987 }]
         },
-        ldapEgressRule(podLdapTarget, ldapEgressCidrs)
+        ldapEgressRule(podLdapTarget, ldapEgressCidrs, { allowWideLdapEgress })
       ]
     }
   };
@@ -2796,7 +2834,8 @@ export async function prepareVigilSocLdapPreHelm({
   provider = null,
   onLog = null,
   ldapOverrides = {},
-  allowMkcertRoot = false
+  allowMkcertRoot = false,
+  allowWideLdapEgress = false
 }) {
   const ldapCfg = resolveVigilanteLdapConfig(ldapOverrides);
   if (!ldapCfg.enabled) {
@@ -2812,6 +2851,19 @@ export async function prepareVigilSocLdapPreHelm({
     } catch { /* validation below / in target resolution will surface */ }
     onLog(`[vigil-sync] OpenLDAP enabled (${ldapTargetLabel}); preparing Dex OIDC + CA bundle for '${ingressHost}'...`);
   }
+  // AB-18 fail-fast: resolve the pod LDAP target and its egress
+  // narrowing BEFORE any cluster writes, so an unresolvable hostname
+  // refuses here instead of after namespace/CA/DNS side effects.
+  const podLdapTarget = resolvePodReachableLdapTarget(ldapCfg, provider);
+  const ldapEgressCidrs = await resolveLdapEgressCidrs(podLdapTarget);
+  const wideEgressOptIn = ldapWideEgressOptedIn(allowWideLdapEgress);
+  if (!ldapEgressCidrs && !wideEgressOptIn) {
+    throw wideLdapEgressError(podLdapTarget.host);
+  }
+  if (!ldapEgressCidrs && onLog) {
+    onLog('[vigil-sync] WARNING: LDAP target host could not be resolved to an IP; Dex/sync NetworkPolicy egress stays 0.0.0.0/0 on the LDAP port (explicit wide-egress opt-in). Set a podUri with an IP to narrow it.');
+  }
+
   await ensureNamespace(namespace, { clusterName, provider, requireContext: true });
 
   const caBundlePem = await buildCombinedCaBundlePem({
@@ -2832,7 +2884,6 @@ export async function prepareVigilSocLdapPreHelm({
     onLog('[vigil-sync] WARNING: in-cluster ingress DNS not configured (Traefik not found); Dex discovery from pods may fail unless external DNS resolves the ingress host.');
   }
 
-  const podLdapTarget = resolvePodReachableLdapTarget(ldapCfg, provider);
   const existingClientSecret = await readK8sSecretKey({
     namespace,
     secretName: 'vigil-dex-client',
@@ -2842,10 +2893,6 @@ export async function prepareVigilSocLdapPreHelm({
   });
   const clientSecret = existingClientSecret || generateSecretToken(24);
 
-  const ldapEgressCidrs = await resolveLdapEgressCidrs(podLdapTarget);
-  if (!ldapEgressCidrs && onLog) {
-    onLog('[vigil-sync] WARNING: LDAP target host could not be resolved to an IP; Dex NetworkPolicy egress stays 0.0.0.0/0 on the LDAP port. Set a podUri with an IP or narrow manually.');
-  }
   const dexManifests = buildDexManifests({
     namespace,
     ingressHost,
@@ -2853,7 +2900,8 @@ export async function prepareVigilSocLdapPreHelm({
     ldapCfg,
     podLdapTarget,
     clientSecret,
-    ldapEgressCidrs
+    ldapEgressCidrs,
+    allowWideLdapEgress: wideEgressOptIn
   });
   await safeKubectlApply(dexManifests, { clusterName, provider, requireContext: true });
 
@@ -2900,7 +2948,8 @@ export async function finalizeVigilSocLdapPostHelm({
   provider = null,
   ldapCfg,
   podLdapTarget,
-  onLog = null
+  onLog = null,
+  allowWideLdapEgress = false
 }) {
   // prepare no longer returns secrets; re-resolve full LDAP config
   // (incl. bind password) here when the passed config lacks it.
@@ -2909,6 +2958,17 @@ export async function finalizeVigilSocLdapPostHelm({
     ? ldapCfg
     : { ...resolvedLdapCfg, ...(ldapCfg || {}), bindPassword: resolvedLdapCfg.bindPassword };
   const effectivePodTarget = podLdapTarget || resolvePodReachableLdapTarget(effectiveLdapCfg, provider);
+  // AB-18 fail-fast: same egress-narrowing refusal as prepare, before
+  // any SSO/SCIM writes. (In the normal install flow prepare already
+  // refused; standalone finalize callers get the same guarantee.)
+  const ldapEgressCidrs = await resolveLdapEgressCidrs(effectivePodTarget);
+  const wideEgressOptIn = ldapWideEgressOptedIn(allowWideLdapEgress);
+  if (!ldapEgressCidrs && !wideEgressOptIn) {
+    throw wideLdapEgressError(effectivePodTarget.host);
+  }
+  if (!ldapEgressCidrs && onLog) {
+    onLog('[vigil-sync] WARNING: LDAP target host could not be resolved to an IP; sync NetworkPolicy egress stays 0.0.0.0/0 on the LDAP port (explicit wide-egress opt-in). Set a podUri with an IP to narrow it.');
+  }
   const bootstrapRes = await bootstrapVigilSsoAndScim({
     namespace,
     releaseName,
@@ -2928,7 +2988,8 @@ export async function finalizeVigilSocLdapPostHelm({
     podLdapTarget: effectivePodTarget,
     scimToken: bootstrapRes.scimToken,
     vigilGroup: effectiveLdapCfg?.vigilGroup || DEFAULT_VIGIL_GROUP,
-    ldapEgressCidrs: await resolveLdapEgressCidrs(effectivePodTarget)
+    ldapEgressCidrs,
+    allowWideLdapEgress: wideEgressOptIn
   });
   await safeKubectlApply(cronManifests, { clusterName, provider, requireContext: true });
 

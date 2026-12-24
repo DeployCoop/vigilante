@@ -17,7 +17,8 @@ postgresql:
   enabled: true
   image:
     repository: postgres
-    tag: "16.16-alpine" # R44 (#74) pinned within 16 line
+    tag: "16.16-alpine" # R44 (#74) exact patch release; digest below pins it
+    digest: "sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93" # R44 (#74): 16.16-alpine resolved 2026-12-24
     pullPolicy: IfNotPresent
   database: artex
   username: artex
@@ -59,6 +60,20 @@ resources:
   limits:
     cpu: 2000m
     memory: 2Gi
+
+# FG-10: pin allowlisted scan-target hostnames to the exact IPs the
+# operator vetted, e.g.
+#   hostAliases:
+#     - ip: "203.0.113.10"
+#       hostnames: ["target.example.com"]
+# ARTEX re-resolves target names inside the pod at scan time; without
+# a pin, a rebinding DNS answer can differ from the mapping the
+# engine checked at campaign creation (returned as resolvedHosts).
+# Pinned names resolve via /etc/hosts and cannot rebind. Wildcard
+# scope cannot be pinned; the NetworkPolicy egress exclusions are
+# the backstop there. Hostname/TLS SNI behaviour is preserved
+# (the name stays the name; only its address is fixed).
+hostAliases: []
 
 # AB-18/FG-16: console ingress only from the ingress-controller
 # namespace (k3s/k3d Traefik lives in kube-system by default). Set
