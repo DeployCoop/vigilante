@@ -35,13 +35,20 @@ spec:
             # set per upstream least-privileged guidance; SYS_ADMIN is the
             # large residual (BPF program load on some kernels) — set
             # driver.privileged=true only if the sensor fails to start.
-            privileged: {{ .Values.driver.privileged | default false }}
+            # The escape hatch must render a valid spec: privileged:true
+            # cannot combine with allowPrivilegeEscalation:false, caps,
+            # or a seccomp profile (API rejects it).
+            {{- if .Values.driver.privileged }}
+            privileged: true
+            {{- else }}
+            privileged: false
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
               add: ["BPF", "PERFMON", "SYS_PTRACE", "SYS_RESOURCE", "DAC_READ_SEARCH", "SYS_ADMIN"]
             seccompProfile:
               type: RuntimeDefault
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:

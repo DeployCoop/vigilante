@@ -1,6 +1,7 @@
 # Example user override for Falco module
 ingress:
-  enabled: true
+  # Opt-in via options.enableIngress (installer sets this).
+  enabled: false
   hosts:
     - host: falco.{{DOMAIN}}
   tls:

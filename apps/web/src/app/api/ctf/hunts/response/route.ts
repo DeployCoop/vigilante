@@ -42,6 +42,27 @@ interface ResponseScoringEngine {
   }) => { success: boolean; reason?: string; [key: string]: unknown };
 }
 
+/**
+ * Live cluster check config, operator-set via env only (never
+ * client-supplied: the namespace is where the operator deployed the
+ * rogue workload). Unset = cluster check unreachable, records and
+ * attestation still work — the pre-wiring behaviour.
+ *   VIGILANTE_HUNT_CLUSTER_NAME, VIGILANTE_HUNT_CLUSTER_PROVIDER
+ *   (k3s|k3d), VIGILANTE_HUNT_NAMESPACE (default 'default')
+ */
+function responseContext() {
+  const clusterName = process.env.VIGILANTE_HUNT_CLUSTER_NAME;
+  const provider = process.env.VIGILANTE_HUNT_CLUSTER_PROVIDER;
+  if (!clusterName || (provider !== 'k3s' && provider !== 'k3d')) return {};
+  return {
+    cluster: {
+      clusterName,
+      provider,
+      namespace: process.env.VIGILANTE_HUNT_NAMESPACE || 'default'
+    }
+  };
+}
+
 export async function GET(req: NextRequest) {
   const denied = await authorizeRequest(req, 'ctf:read');
   if (denied) return denied;
@@ -53,7 +74,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'huntId is required' }, { status: 400 });
     }
     const teamId = searchParams.get('teamId') || null;
-    const status = await getHuntResponseStatus({ huntId, teamId });
+    const status = await getHuntResponseStatus({ huntId, teamId, context: responseContext() });
     return NextResponse.json({ success: true, ...status });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
@@ -122,7 +143,7 @@ export async function POST(req: NextRequest) {
     // Verification is server-side only: the client names the action,
     // never the state. Seeded targets are compared inside the engine
     // and never returned.
-    const verification = await verifyResponseAction({ huntId, actionId, teamId: team.id });
+    const verification = await verifyResponseAction({ huntId, actionId, teamId: team.id, context: responseContext() });
 
     if (verification.outcome !== 'VERIFIED' && verification.outcome !== 'ATTESTED') {
       // Honest state, not an error: nothing scored.

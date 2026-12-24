@@ -106,8 +106,13 @@ async function runTests() {
   assert(renderedContent.includes('test-tls'));
   console.log('✔ Test 4 passed: resolveChartValuesArgs successfully templated falco values.');
 
-  // Test 5: Endpoints Resolution
-  const endpoints = await module.getEndpoints({ domain: 'threatlab.internal', namespace: 'falco' });
+  // Test 5: Endpoints Resolution. UI ingress is opt-in: default lists
+  // only the internal sink; the UI endpoint appears on enableIngress.
+  const defaultEndpoints = await module.getEndpoints({ domain: 'threatlab.internal', namespace: 'falco' });
+  assert.strictEqual(defaultEndpoints.length, 1);
+  assert(!defaultEndpoints.some(e => e.url.includes('https://falco.threatlab.internal')),
+    'UI endpoint must not be listed when ingress is off');
+  const endpoints = await module.getEndpoints({ domain: 'threatlab.internal', namespace: 'falco', options: { enableIngress: true } });
   assert.strictEqual(endpoints.length, 2);
   const uiEp = endpoints.find(e => e.url.includes('https://falco.threatlab.internal'));
   assert(uiEp, 'Must include Falcosidekick UI endpoint');
