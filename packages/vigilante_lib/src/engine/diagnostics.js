@@ -254,11 +254,17 @@ export async function runMtr(host, { count = 4 } = {}) {
       const { stdout } = await execa('mtr', ['--report', '-c', String(boundedCount), target], {
         timeout: boundedCount * 5000 + 15000
       });
+      // mtr exits 0 with an all-???/100%-loss report for unresolvable or
+      // unreachable targets; that is not a successful probe.
+      const hopLosses = [...stdout.matchAll(/^\s*\d+\.\|--.*?\s(\d+(?:\.\d+)?)%/gm)]
+        .map(m => Number(m[1]));
+      const reached = hopLosses.some(loss => loss < 100);
       return {
-        success: true,
+        success: reached,
         tool: 'mtr',
         command: `mtr --report -c ${boundedCount} ${target}`,
-        output: stdout
+        output: stdout,
+        ...(reached ? {} : { error: 'mtr report shows no reached hop (target unresolvable or unreachable)' })
       };
     } catch (err) {
       return {
@@ -277,11 +283,15 @@ export async function runMtr(host, { count = 4 } = {}) {
     logger.info('DIAG:TRACEPATH', `Executing tracepath ${target}`);
     try {
       const { stdout } = await execa('tracepath', ['-m', '15', target], { timeout: 30000 });
+      // tracepath exits 0 even when every hop is silent; require at
+      // least one hop line carrying an address.
+      const reached = stdout.split('\n').some(l => /^\s*\d+:/.test(l) && !l.includes('no reply'));
       return {
-        success: true,
+        success: reached,
         tool: 'tracepath (mtr fallback)',
         command: `tracepath ${target}`,
-        output: stdout
+        output: stdout,
+        ...(reached ? {} : { error: 'tracepath shows no reached hop (target unresolvable or unreachable)' })
       };
     } catch (err) {
       return {
