@@ -240,7 +240,7 @@ export function generateDecoyDeploymentYaml(serviceType = 'smb', options = {}) {
 
   let containerPort = 445;
   let servicePort = 445;
-  let image = 'alpine:latest';
+  let image = 'alpine:3.25.1'; // R44 (#74): exact tag latest resolved to 2026-12-24 (sha256:deacde40...)
   let command = ['sh', '-c', 'while true; do nc -lvp 445; sleep 1; done'];
 
   if (serviceType === 'ssh') {

@@ -152,7 +152,7 @@ export default function RedAiRangePage() {
   const [composeYaml, setComposeYaml] = useState<string>(
 `services:
   custom_llm_target:
-    image: python:3.11-slim
+    image: python:3.11.18-slim
     container_name: rar-custom-llm
     ports:
       - "127.0.0.1:11009:8000"
