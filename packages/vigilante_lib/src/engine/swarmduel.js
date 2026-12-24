@@ -6,7 +6,15 @@
  * Evaluates Mean Time to Detect (MTTD), MTTR, blast containment, and victor.
  */
 
+import crypto from 'node:crypto';
 import { logger } from '../utils/logger.js';
+
+export const MAX_DUEL_ROUNDS = 100;
+
+function sanitizeLabel(value, fallback) {
+  const cleaned = String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 128);
+  return cleaned || fallback;
+}
 
 /**
  * Duel Victory Conditions
@@ -44,12 +52,19 @@ export const DEFENSE_ACTIONS = [
  * @returns {Object} Duel state
  */
 export function createSwarmDuel(config = {}) {
-  const maxRounds = config.maxRounds || 5;
-  const crownJewel = config.crownJewel || 'production-vault-db';
-  const stealthMode = config.stealthMode || false;
+  config = config && typeof config === 'object' ? config : {};
+  // B-4: clamp rounds — an unbounded value loops/grows roundsLog forever.
+  const rawRounds = Number(config.maxRounds);
+  const maxRounds = Number.isFinite(rawRounds)
+    ? Math.min(MAX_DUEL_ROUNDS, Math.max(1, Math.floor(rawRounds)))
+    : 5;
+  const crownJewel = sanitizeLabel(config.crownJewel, 'production-vault-db');
+  const stealthMode = Boolean(config.stealthMode);
 
   return {
-    duelId: `duel-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    synthetic: true,
+    runner: 'none',
+    duelId: `duel-${crypto.randomUUID()}`,
     startTime: new Date().toISOString(),
     status: 'ACTIVE',
     round: 0,
@@ -57,6 +72,7 @@ export function createSwarmDuel(config = {}) {
     crownJewel,
     stealthMode,
     currentPhaseIndex: 0,
+    phasesCompleted: 0,
     outcome: null,
     isContained: false,
     isExfiltrated: false,
@@ -85,7 +101,12 @@ export function executeDuelRound(duelState, options = {}) {
 
   // 1. Red Team Action
   const redNoiseFactor = duelState.stealthMode ? 0.3 : 0.7;
-  const redSuccessChance = options.forceRedSuccess !== undefined ? options.forceRedSuccess : (0.75 + (duelState.stealthMode ? 0.1 : 0));
+  // B-4: force* are test hooks; honoured only with explicit opt-in so a
+  // caller forwarding raw args cannot rig outcomes.
+  const forced = options.allowForcedOutcomes === true;
+  const redSuccessChance = forced && options.forceRedSuccess !== undefined
+    ? (options.forceRedSuccess ? 1 : 0)
+    : (0.75 + (duelState.stealthMode ? 0.1 : 0));
   const redSucceeded = Math.random() <= redSuccessChance;
 
   const redAction = {
@@ -99,6 +120,7 @@ export function executeDuelRound(duelState, options = {}) {
 
   if (redSucceeded) {
     duelState.scores.redTeam += 20;
+    duelState.phasesCompleted = (duelState.phasesCompleted || 0) + 1;
     // Progress to next attack phase if not already at final phase
     if (duelState.currentPhaseIndex < ATTACK_PHASES.length - 1) {
       duelState.currentPhaseIndex += 1;
@@ -109,8 +131,11 @@ export function executeDuelRound(duelState, options = {}) {
   }
 
   // 2. Blue Team Action
-  const detectionChance = Math.min(0.95, redNoiseFactor + (roundNum * 0.15));
-  const detected = options.forceBlueDetect !== undefined ? options.forceBlueDetect : (Math.random() <= detectionChance);
+  const sensorEfficacy = DEFENSE_ACTIONS[0].efficacy;
+  const detectionChance = Math.min(0.95, sensorEfficacy + redNoiseFactor * 0.3 + roundNum * 0.1);
+  const detected = forced && options.forceBlueDetect !== undefined
+    ? Boolean(options.forceBlueDetect)
+    : (Math.random() <= detectionChance);
 
   let blueAction;
   if (detected) {
@@ -125,7 +150,7 @@ export function executeDuelRound(duelState, options = {}) {
         agent: 'ContainmentAgent',
         action: 'EBPF_LSM_BLOCK',
         success: true,
-        description: 'Synthesized eBPF LSM drop rule and isolated workload network namespace'
+        description: '[simulated] Synthesized eBPF LSM drop rule and isolated workload network namespace'
       };
       duelState.isContained = true;
       duelState.containedRound = roundNum;
@@ -136,7 +161,7 @@ export function executeDuelRound(duelState, options = {}) {
         agent: 'TriageAgent',
         action: 'TACTICAL_TRIAGE',
         success: true,
-        description: `Correlated ${phaseInfo.technique} telemetry alerts into active incident DAG`
+        description: `[simulated] Correlated ${phaseInfo.technique} telemetry alerts into active incident DAG`
       };
       duelState.scores.blueTeam += 15;
     }
@@ -159,12 +184,13 @@ export function executeDuelRound(duelState, options = {}) {
   duelState.roundsLog.push(roundRecord);
 
   // 3. Evaluate terminal conditions
-  if (duelState.isContained && !duelState.isExfiltrated) {
-    duelState.status = 'COMPLETED';
-    duelState.outcome = DUEL_OUTCOMES.BLUE_TEAM_VICTORY_CONTAINED;
-  } else if (duelState.isExfiltrated && !duelState.isContained) {
+  if (duelState.isExfiltrated) {
+    // Exfiltration dominates: containment after the data left is not a win.
     duelState.status = 'COMPLETED';
     duelState.outcome = DUEL_OUTCOMES.RED_TEAM_VICTORY_EXFILTRATED;
+  } else if (duelState.isContained) {
+    duelState.status = 'COMPLETED';
+    duelState.outcome = DUEL_OUTCOMES.BLUE_TEAM_VICTORY_CONTAINED;
   } else if (roundNum >= duelState.maxRounds) {
     duelState.status = 'COMPLETED';
     if (duelState.scores.blueTeam > duelState.scores.redTeam) {
@@ -207,15 +233,20 @@ export function runFullDuelSimulation(options = {}) {
  */
 export function evaluateDuelMetrics(duelState) {
   const totalRounds = duelState.round;
-  const mttd = duelState.firstDetectedRound !== null ? duelState.firstDetectedRound : totalRounds;
-  const mttr = duelState.containedRound !== null 
-    ? Math.max(1, duelState.containedRound - (duelState.firstDetectedRound || 1)) 
-    : totalRounds;
+  // B-37: never-detected/never-contained is null, not totalRounds.
+  const mttd = duelState.firstDetectedRound !== null ? duelState.firstDetectedRound : null;
+  const mttr = duelState.containedRound !== null
+    ? Math.max(1, duelState.containedRound - (duelState.firstDetectedRound || 1))
+    : null;
 
   const containmentRatio = duelState.isContained ? 1.0 : 0.0;
-  const compromisePct = Number(((duelState.currentPhaseIndex / (ATTACK_PHASES.length - 1)) * 100).toFixed(0));
+  const compromisePct = duelState.isExfiltrated
+    ? 100
+    : Math.min(99, Number((((duelState.phasesCompleted || 0) / ATTACK_PHASES.length) * 100).toFixed(0)));
 
   return {
+    synthetic: true,
+    runner: 'none',
     duelId: duelState.duelId,
     outcome: duelState.outcome,
     totalRounds,
@@ -225,7 +256,8 @@ export function evaluateDuelMetrics(duelState) {
     compromisePercentage: compromisePct,
     redScore: duelState.scores.redTeam,
     blueScore: duelState.scores.blueTeam,
-    winner: duelState.outcome === DUEL_OUTCOMES.BLUE_TEAM_VICTORY_CONTAINED ? 'BLUE_TEAM' :
+    winner: duelState.status !== 'COMPLETED' ? null :
+            duelState.outcome === DUEL_OUTCOMES.BLUE_TEAM_VICTORY_CONTAINED ? 'BLUE_TEAM' :
             duelState.outcome === DUEL_OUTCOMES.RED_TEAM_VICTORY_EXFILTRATED ? 'RED_TEAM' : 'DRAW'
   };
 }
@@ -240,8 +272,9 @@ export function generateDuelTranscript(duelState) {
   lines.push('╔══════════════════════════════════════════════════════════════════════════════╗');
   lines.push('║             ⚔️  VIGILANTE AUTONOMOUS SWARM DUEL CYBER RANGE BATTLE            ║');
   lines.push('╚══════════════════════════════════════════════════════════════════════════════╝');
-  lines.push(`Duel ID: ${duelState.duelId} | Outcome: ${duelState.outcome || 'IN_PROGRESS'}`);
-  lines.push(`Crown Jewel Target: ${duelState.crownJewel} | Max Rounds: ${duelState.maxRounds}`);
+  lines.push('[SIMULATION — synthetic:true, runner:none; no actions were executed]');
+  lines.push(`Duel ID: ${sanitizeLabel(duelState.duelId, 'duel')} | Outcome: ${duelState.outcome || 'IN_PROGRESS'}`);
+  lines.push(`Crown Jewel Target: ${sanitizeLabel(duelState.crownJewel, 'production-vault-db')} | Max Rounds: ${duelState.maxRounds}`);
   lines.push('─'.repeat(78));
 
   for (const r of duelState.roundsLog) {

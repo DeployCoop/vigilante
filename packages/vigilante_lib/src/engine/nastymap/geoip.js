@@ -1,105 +1,98 @@
 /**
  * NastyMap GeoIP Resolver
- * Provides lightweight, fast offline geocoding and IP metadata classification.
+ * Offline IP classification. There is no geolocation database bundled,
+ * so coordinates are NEVER invented: unknown ranges return null geo
+ * fields marked synthetic:true / runner:'none' (Rule 4). The small
+ * known-range table is an approximation and is labelled as such.
  */
 
-// Well-known public ranges and landmarks for offline demo and simulation
+// Well-known public ranges (approximate; labelled geoSource below)
 const KNOWN_GEO_SUBNETS = [
-  { prefix: '8.8.', country: 'US', countryCode: 'USA', city: 'Mountain View', lat: 37.4056, lon: -122.0775, isp: 'Google LLC' },
+  { prefix: '8.8.8.', country: 'US', countryCode: 'USA', city: 'Mountain View', lat: 37.4056, lon: -122.0775, isp: 'Google LLC' },
+  { prefix: '8.8.4.', country: 'US', countryCode: 'USA', city: 'Mountain View', lat: 37.4056, lon: -122.0775, isp: 'Google LLC' },
   { prefix: '1.1.1.', country: 'AU', countryCode: 'AUS', city: 'Sydney', lat: -33.8688, lon: 151.2093, isp: 'Cloudflare Inc.' },
   { prefix: '9.9.9.', country: 'US', countryCode: 'USA', city: 'Berkeley', lat: 37.8715, lon: -122.2730, isp: 'Quad9 DNS' },
-  { prefix: '76.76.21.', country: 'US', countryCode: 'USA', city: 'San Francisco', lat: 37.7749, lon: -122.4194, isp: 'Vercel Inc.' },
-  { prefix: '140.82.', country: 'US', countryCode: 'USA', city: 'San Francisco', lat: 37.7749, lon: -122.4194, isp: 'GitHub Inc.' },
-  { prefix: '185.199.', country: 'US', countryCode: 'USA', city: 'Seattle', lat: 47.6062, lon: -122.3321, isp: 'Fastly CDN' },
-  { prefix: '151.101.', country: 'US', countryCode: 'USA', city: 'New York', lat: 40.7128, lon: -74.0060, isp: 'Fastly Inc.' },
-  { prefix: '13.107.', country: 'US', countryCode: 'USA', city: 'Redmond', lat: 47.6740, lon: -122.1215, isp: 'Microsoft Corp' },
-  { prefix: '52.', country: 'US', countryCode: 'USA', city: 'Ashburn', lat: 39.0438, lon: -77.4874, isp: 'Amazon AWS' },
-  { prefix: '34.', country: 'US', countryCode: 'USA', city: 'Council Bluffs', lat: 41.2619, lon: -95.8608, isp: 'Google Cloud' },
-  { prefix: '104.', country: 'US', countryCode: 'USA', city: 'Chicago', lat: 41.8781, lon: -87.6298, isp: 'Akamai / Cloudflare' }
+  { prefix: '140.82.112.', country: 'US', countryCode: 'USA', city: 'San Francisco', lat: 37.7749, lon: -122.4194, isp: 'GitHub Inc.' }
 ];
 
+function parseIpv4(ip) {
+  const parts = String(ip).split('.');
+  if (parts.length !== 4) return null;
+  const octets = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+  return octets;
+}
+
 /**
- * Determines if an IP address belongs to RFC 1918 / private / loopback space.
- * @param {string} ip
- * @returns {boolean}
+ * Determines if an IP is private / loopback / link-local / CGNAT /
+ * documentation / multicast / otherwise non-routable-public.
+ * Invalid input fails closed (true).
  */
 export function isPrivateIp(ip) {
   if (!ip || typeof ip !== 'string') return true;
-  if (ip === '127.0.0.1' || ip === 'localhost' || ip === '::1') return true;
-  if (ip.startsWith('10.')) return true;
-  if (ip.startsWith('192.168.')) return true;
-  if (ip.startsWith('172.')) {
-    const parts = ip.split('.');
-    const second = parseInt(parts[1], 10);
-    if (!isNaN(second) && second >= 16 && second <= 31) return true;
+  const s = ip.trim().toLowerCase();
+  if (s === 'localhost' || s === '::1' || s === '::') return true;
+  if (s.startsWith('::ffff:')) {
+    const mapped = s.slice('::ffff:'.length);
+    if (parseIpv4(mapped)) return isPrivateIp(mapped);
+    return true;
   }
-  if (ip.startsWith('169.254.')) return true; // Link-local
-  if (ip.startsWith('fc00:') || ip.startsWith('fe80:')) return true; // IPv6 local
+  if (s.includes(':')) {
+    // IPv6: fe80::/10 link-local, fc00::/7 ULA, ff00::/8 multicast,
+    // 2001:db8::/32 documentation
+    if (/^fe[89ab]/.test(s)) return true;
+    if (/^f[cd]/.test(s)) return true;
+    if (s.startsWith('ff')) return true;
+    if (s.startsWith('2001:db8:') || s === '2001:db8::') return true;
+    return false;
+  }
+  const o = parseIpv4(s);
+  if (!o) return true; // unparseable: fail closed
+  const [a, b, c] = o;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0/24, TEST-NET-1
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a >= 224) return true; // multicast + reserved + broadcast
   return false;
 }
 
 /**
- * Geocodes an IP address to latitude, longitude, city, country, and ASN/ISP info.
- * @param {string} ip
- * @returns {Object} Geolocation metadata
+ * Classify an IP. Unknown public ranges return null geo fields —
+ * coordinates are not fabricated from a hash.
  */
 export function geocodeIp(ip) {
   if (!ip || typeof ip !== 'string') {
     return {
-      ip: ip || 'unknown',
-      isPrivate: true,
-      country: 'Private Network',
-      countryCode: 'LAN',
-      city: 'Local Subnet',
-      lat: 0,
-      lon: 0,
-      isp: 'Internal'
+      ip: ip || 'unknown', isPrivate: true, country: null, countryCode: null,
+      city: null, lat: null, lon: null, isp: null,
+      synthetic: true, runner: 'none', geoSource: 'unknown'
     };
   }
-
-  const isPriv = isPrivateIp(ip);
-  if (isPriv) {
+  if (isPrivateIp(ip)) {
     return {
-      ip,
-      isPrivate: true,
-      country: 'Private Network (RFC 1918)',
-      countryCode: 'LAN',
-      city: 'Local Area Network',
-      lat: 0,
-      lon: 0,
-      isp: 'Internal Routing'
+      ip, isPrivate: true, country: null, countryCode: null,
+      city: null, lat: null, lon: null, isp: null,
+      synthetic: true, runner: 'none', geoSource: 'private-range'
     };
   }
-
-  // Check known public ranges
   for (const range of KNOWN_GEO_SUBNETS) {
     if (ip.startsWith(range.prefix)) {
       return {
-        ip,
-        isPrivate: false,
-        country: range.country,
-        countryCode: range.countryCode,
-        city: range.city,
-        lat: range.lat,
-        lon: range.lon,
-        isp: range.isp
+        ip, isPrivate: false, country: range.country, countryCode: range.countryCode,
+        city: range.city, lat: range.lat, lon: range.lon, isp: range.isp,
+        synthetic: true, runner: 'none', geoSource: 'known-range-approx'
       };
     }
   }
-
-  // Deterministic fallback geocoding hash for demo/simulation of public IPs
-  const hash = ip.split('.').reduce((acc, octet) => (acc * 31 + parseInt(octet || '0', 10)) % 10000, 0);
-  const fallbackLat = ((hash % 1400) - 700) / 10; // -70 to +70
-  const fallbackLon = (((hash * 7) % 3600) - 1800) / 10; // -180 to +180
-
   return {
-    ip,
-    isPrivate: false,
-    country: 'Public IP',
-    countryCode: 'PUB',
-    city: 'Internet Gateway',
-    lat: fallbackLat,
-    lon: fallbackLon,
-    isp: 'Public ASN'
+    ip, isPrivate: false, country: null, countryCode: null,
+    city: null, lat: null, lon: null, isp: null,
+    synthetic: true, runner: 'none', geoSource: 'unknown'
   };
 }

@@ -9,9 +9,40 @@
  * @param {Object} [options]
  * @returns {string} SVG XML content
  */
+
+/** Escape scan-controlled strings for HTML/SVG text and attribute contexts (B-1). */
+export function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+const esc = escapeHtml;
+
+/** Finite-number coercion with fallback (B-74: no undefined/NaN in SVG). */
+function num(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+function safeColor(value, fallback) {
+  return typeof value === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(value) ? value : fallback;
+}
+
+/** Redact credential-bearing scan args before embedding in reports (B-52). */
+export function redactScanArgs(args) {
+  if (!args) return '';
+  return String(args)
+    .replace(/(--script-args(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/g, '$1[REDACTED]')
+    .replace(/((?:password|passwd|pwd|token|secret|api[-_]?key|credential)[\w-]*\s*[=:]\s*)\S+/gi, '$1[REDACTED]');
+}
+
 export function generateHeadlessSvg(graph, options = {}) {
-  const width = options.width || 1200;
-  const height = options.height || 800;
+  graph = graph && typeof graph === 'object' ? graph : { nodes: [], links: [] };
+  options = options && typeof options === 'object' ? options : {};
+  const width = Math.min(10000, Math.max(100, num(options.width, 1200)));
+  const height = Math.min(10000, Math.max(100, num(options.height, 800)));
   const title = options.title || 'Nmap Network Topology Map';
 
   const nodeMap = new Map();
@@ -29,22 +60,22 @@ export function generateHeadlessSvg(graph, options = {}) {
     let strokeWidth = link.type === 'traceroute' ? 2 : 1.5;
     let strokeDash = link.type === 'subnet' ? 'stroke-dasharray="4,4"' : '';
 
-    if (link.type === 'lateral-attack-path') {
+    if (link.type === 'lateral-attack-path' || link.type === 'potential-lateral-exposure') {
       strokeColor = '#ef4444';
       strokeWidth = 2.5;
       strokeDash = 'stroke-dasharray="6,3"';
     }
 
     linksSvg += `
-      <line x1="${s.x}" y1="${s.y}" x2="${t.x}" y2="${t.y}" stroke="${strokeColor}" stroke-width="${strokeWidth}" ${strokeDash} opacity="0.8" />
+      <line x1="${num(s.x, 0)}" y1="${num(s.y, 0)}" x2="${num(t.x, 0)}" y2="${num(t.y, 0)}" stroke="${strokeColor}" stroke-width="${strokeWidth}" ${strokeDash} opacity="0.8" />
     `;
 
     if (link.label) {
-      const midX = (s.x + t.x) / 2;
-      const midY = (s.y + t.y) / 2;
-      const labelColor = link.type === 'lateral-attack-path' ? '#f87171' : '#94a3b8';
+      const midX = (num(s.x, 0) + num(t.x, 0)) / 2;
+      const midY = (num(s.y, 0) + num(t.y, 0)) / 2;
+      const labelColor = (link.type === 'lateral-attack-path' || link.type === 'potential-lateral-exposure') ? '#f87171' : '#94a3b8';
       linksSvg += `
-        <text x="${midX}" y="${midY - 4}" fill="${labelColor}" font-size="10" font-family="monospace" font-weight="${link.type === 'lateral-attack-path' ? 'bold' : 'normal'}" text-anchor="middle">${link.label}</text>
+        <text x="${midX}" y="${midY - 4}" fill="${labelColor}" font-size="10" font-family="monospace" font-weight="${(link.type === 'lateral-attack-path' || link.type === 'potential-lateral-exposure') ? 'bold' : 'normal'}" text-anchor="middle">${esc(link.label)}</text>
       `;
     }
   }
@@ -52,17 +83,17 @@ export function generateHeadlessSvg(graph, options = {}) {
   let nodesSvg = '';
   for (const node of graph.nodes || []) {
     const isScanner = node.nodeType === 'scanner';
-    const fill = node.color || '#3b82f6';
+    const fill = safeColor(node.color, '#3b82f6');
     const stroke = isScanner ? '#a855f7' : node.riskTier === 'CRITICAL' ? '#ef4444' : node.status === 'up' ? '#22c55e' : '#ef4444';
     const riskBadge = typeof node.riskScore === 'number'
-      ? `<text y="${node.radius + 38}" fill="${node.riskTier === 'CRITICAL' ? '#f87171' : node.riskTier === 'HIGH' ? '#fbbf24' : '#22c55e'}" font-size="9" font-family="monospace" font-weight="bold" text-anchor="middle">RISK: ${node.riskScore}/100 [${node.riskTier || 'CLEAN'}]</text>`
+      ? `<text y="${num(node.radius, 16) + 38}" fill="${node.riskTier === 'CRITICAL' ? '#f87171' : node.riskTier === 'HIGH' ? '#fbbf24' : '#22c55e'}" font-size="9" font-family="monospace" font-weight="bold" text-anchor="middle">RISK: ${esc(Math.round(num(node.riskScore, 0)))}/100 [${esc(node.riskTier || 'UNKNOWN')}]</text>`
       : '';
 
     nodesSvg += `
-      <g transform="translate(${node.x}, ${node.y})">
-        <circle r="${node.radius}" fill="${fill}" stroke="${stroke}" stroke-width="${node.riskTier === 'CRITICAL' ? '3.5' : '2.5'}" />
-        <text y="${node.radius + 14}" fill="#f8fafc" font-size="11" font-family="system-ui, sans-serif" font-weight="600" text-anchor="middle">${node.label}</text>
-        <text y="${node.radius + 26}" fill="#94a3b8" font-size="9" font-family="monospace" text-anchor="middle">${node.ip}</text>
+      <g transform="translate(${num(node.x, 0)}, ${num(node.y, 0)})">
+        <circle r="${num(node.radius, 16)}" fill="${fill}" stroke="${stroke}" stroke-width="${node.riskTier === 'CRITICAL' ? '3.5' : '2.5'}" />
+        <text y="${num(node.radius, 16) + 14}" fill="#f8fafc" font-size="11" font-family="system-ui, sans-serif" font-weight="600" text-anchor="middle">${esc(node.label ?? '')}</text>
+        <text y="${num(node.radius, 16) + 26}" fill="#94a3b8" font-size="9" font-family="monospace" text-anchor="middle">${esc(node.ip ?? '')}</text>
         ${riskBadge}
       </g>
     `;
@@ -79,7 +110,7 @@ export function generateHeadlessSvg(graph, options = {}) {
   <rect width="100%" height="100%" fill="#0b0f19" />
   <circle cx="${width / 2}" cy="${height / 2}" r="${Math.min(width, height) * 0.45}" fill="url(#bgGlow)" />
   
-  <text x="24" y="36" fill="#f8fafc" font-size="18" font-family="system-ui, sans-serif" font-weight="bold">${title}</text>
+  <text x="24" y="36" fill="#f8fafc" font-size="18" font-family="system-ui, sans-serif" font-weight="bold">${esc(title)}</text>
   <text x="24" y="56" fill="#64748b" font-size="12" font-family="monospace">Generated with NastyMap · ${graph.nodes?.length || 0} nodes · ${graph.links?.length || 0} links</text>
 
   <g id="links">
@@ -98,8 +129,10 @@ export function generateHeadlessSvg(graph, options = {}) {
  * @returns {string} Standalone HTML document
  */
 export function generateHtmlReport(scan, graph) {
+  scan = scan && typeof scan === 'object' ? scan : { hosts: [] };
+  graph = graph && typeof graph === 'object' ? graph : { nodes: [], links: [], subnets: [] };
   const svgContent = generateHeadlessSvg(graph, {
-    title: `Nmap Scan Topology: ${scan.args || scan.target || 'Network Scan'}`
+    title: `Nmap Scan Topology: ${redactScanArgs(scan.args) || scan.target || 'Network Scan'}`
   });
 
   const hostsList = (scan.hosts || [])
@@ -113,27 +146,27 @@ export function generateHtmlReport(scan, graph) {
         .filter((p) => p.state === 'open')
         .map((p) => {
           const sName = p.service?.product
-            ? ` (${p.service.product}${p.service.version ? ' ' + p.service.version : ''})`
+            ? ` (${esc(p.service.product)}${p.service.version ? ' ' + esc(p.service.version) : ''})`
             : p.service?.name
-              ? ` (${p.service.name})`
+              ? ` (${esc(p.service.name)})`
               : '';
-          return `${p.portid || p.port}/${p.protocol}${sName}`;
+          return `${esc(p.portid ?? p.port ?? '')}/${esc(p.protocol ?? '')}${sName}`;
         })
         .join(', ');
 
       const vulnBadge = h.vulnerabilitiesCount && h.vulnerabilitiesCount > 0
-        ? `<span style="color:#ef4444; font-weight:bold;">⚠️ ${h.vulnerabilitiesCount} CVE/Vuln</span>`
+        ? `<span style="color:#ef4444; font-weight:bold;">⚠️ ${esc(h.vulnerabilitiesCount)} vuln-script finding(s)</span>`
         : '<span style="color:#64748b;">-</span>';
 
       return `
       <tr style="border-bottom: 1px solid #1e293b;">
-        <td style="padding: 10px 14px; font-family: monospace; color: #38bdf8; font-weight: bold;">${h.ipv4 || h.id}</td>
-        <td style="padding: 10px 14px; color: #f8fafc;">${h.primaryHostname || '-'}</td>
+        <td style="padding: 10px 14px; font-family: monospace; color: #38bdf8; font-weight: bold;">${esc(h.ipv4 || h.id || '')}</td>
+        <td style="padding: 10px 14px; color: #f8fafc;">${esc(h.primaryHostname || '-')}</td>
         <td style="padding: 10px 14px;">${statusBadge}</td>
-        <td style="padding: 10px 14px; color: #94a3b8;">${h.primaryOs || h.osFamily || 'Unknown'}</td>
+        <td style="padding: 10px 14px; color: #94a3b8;">${esc(h.primaryOs || h.osFamily || 'Unknown')}</td>
         <td style="padding: 10px 14px; color: #cbd5e1; font-family: monospace;">${openPorts || '<span style="color:#64748b;">None</span>'}</td>
         <td style="padding: 10px 14px;">${vulnBadge}</td>
-        <td style="padding: 10px 14px; color: #94a3b8;">${h.latencyMs !== undefined ? `${h.latencyMs} ms` : '-'}</td>
+        <td style="padding: 10px 14px; color: #94a3b8;">${h.latencyMs !== undefined && Number.isFinite(Number(h.latencyMs)) ? `${esc(h.latencyMs)} ms` : '-'}</td>
       </tr>
       `;
     })
@@ -144,6 +177,7 @@ export function generateHtmlReport(scan, graph) {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
   <title>NastyMap - Security Topology & Network Scan Report</title>
   <style>
     :root {
@@ -247,8 +281,8 @@ export function generateHtmlReport(scan, graph) {
     <div class="header">
       <div>
         <h1 style="margin: 0 0 6px 0; font-size: 26px; color: var(--primary);">🛡️ NastyMap Security Topology Report</h1>
-        <p style="margin: 0; color: var(--muted); font-family: monospace; font-size: 13px;">Command: ${scan.args || scan.target || 'Nmap Network Scan'}</p>
-        <p style="margin: 4px 0 0 0; color: #64748b; font-size: 12px;">Scanned: ${scan.startstr || new Date().toISOString()} · Nmap v${scan.version || '7.x'} · File: ${scan.filename || 'active'}</p>
+        <p style="margin: 0; color: var(--muted); font-family: monospace; font-size: 13px;">Command: ${esc(redactScanArgs(scan.args) || scan.target || 'Nmap Network Scan')}</p>
+        <p style="margin: 4px 0 0 0; color: #64748b; font-size: 12px;">Scanned: ${esc(scan.startstr || new Date().toISOString())} · Nmap v${esc(scan.version || '7.x')} · File: ${esc(scan.filename || 'active')}</p>
       </div>
       <div style="text-align: right;">
         <span style="display:inline-block; padding: 4px 12px; border-radius: 9999px; background: #1e1b4b; color: #a5b4fc; font-size: 12px; font-weight: bold; border: 1px solid #3730a3;">
@@ -267,7 +301,7 @@ export function generateHtmlReport(scan, graph) {
         <div class="stat-label">Live Hosts (Up)</div>
       </div>
       <div class="stat-card">
-        <div class="stat-val" style="color: #f59e0b;">${(scan.hosts || []).reduce((acc, h) => acc + (h.openPortsCount || 0), 0)}</div>
+        <div class="stat-val" style="color: #f59e0b;">${(scan.hosts || []).reduce((acc, h) => acc + (Number.isFinite(Number(h.openPortsCount)) ? Number(h.openPortsCount) : 0), 0)}</div>
         <div class="stat-label">Open Network Ports</div>
       </div>
       <div class="stat-card">

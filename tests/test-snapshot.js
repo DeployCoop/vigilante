@@ -109,6 +109,46 @@ async function runTests() {
   assert.strictEqual(verifyMissing.valid, false, 'missing disk_diff.json must fail verification, not throw');
   console.log('✔ Test 8 passed: verifySnapshotIntegrity fails closed on truncated/missing bundle files.');
 
+
+  // Test 9 (sweep4 B-2/B-3/B-27/B-28/B-59): fail-closed honesty
+  await assert.rejects(() => captureContainerVolatiles(999999999), /does not exist/, 'bogus pid must fail closed');
+  await assert.rejects(() => captureContainerVolatiles(-1), /positive integer/);
+  await assert.rejects(() => captureContainerVolatiles('x'), /positive integer/);
+  const mockVol = await captureContainerVolatiles(999999999, { allowSynthetic: true });
+  assert.strictEqual(mockVol.synthetic, true);
+  assert.strictEqual(mockVol.runner, 'none');
+  await assert.rejects(() => captureContainerDiff(path.join(tempBase, 'no-such-dir')), /does not exist/);
+  const emptyDiff = await captureContainerDiff('');
+  assert.strictEqual(emptyDiff.incomplete, true, 'absent rootfs is incomplete, not clean');
+  const cappedDiff = await captureContainerDiff(rootfsDir, { caps: { maxFiles: 1 } });
+  assert.strictEqual(cappedDiff.incomplete, true, 'cap truncation marks incomplete');
+  assert.ok(cappedDiff.errors.length >= 1);
+  const noRootfs = await createForensicsSnapshot(
+    { podName: 'p', containerId: 'c', pid: process.pid },
+    { outputDir: path.join(tempBase, 'snaps2') }
+  );
+  assert.strictEqual(noRootfs.incomplete, true, 'snapshot without rootfs marked incomplete');
+  assert.strictEqual(noRootfs.manifest.incomplete, true);
+  assert.strictEqual((await verifySnapshotIntegrity(noRootfs.snapshotDir)).valid, true);
+  // Transplanted bundle (renamed dir) must fail (B-28)
+  const movedDir = path.join(tempBase, 'snaps2', 'snapshot-transplanted');
+  await fs.rename(noRootfs.snapshotDir, movedDir);
+  assert.strictEqual((await verifySnapshotIntegrity(movedDir)).valid, false, 'renamed bundle must fail verification');
+  // Synthetic seal only on explicit opt-in, marked end to end (B-2)
+  await assert.rejects(
+    () => createForensicsSnapshot({ podName: 'p', containerId: 'c', pid: 999999999 }, { outputDir: path.join(tempBase, 'snaps3') }),
+    /does not exist/
+  );
+  const synthSnap = await createForensicsSnapshot(
+    { podName: 'p', containerId: 'c', pid: 999999999, rootfsDir },
+    { outputDir: path.join(tempBase, 'snaps3'), allowSynthetic: true }
+  );
+  assert.strictEqual(synthSnap.synthetic, true);
+  assert.strictEqual(synthSnap.manifest.synthetic, true);
+  assert.strictEqual(synthSnap.manifest.runner, 'none');
+  assert.strictEqual((await verifySnapshotIntegrity(synthSnap.snapshotDir)).valid, true);
+  console.log('✔ Test 9 passed: B-2/B-3 fail-closed, B-28 transplant refusal, incomplete marking.');
+
   // Cleanup
   await fs.rm(tempBase, { recursive: true, force: true });
 

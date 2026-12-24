@@ -187,7 +187,8 @@ const diff = compareNmapScans(parsed, parsedCurrent);
 assert.strictEqual(diff.summary.hostsAdded, 1, '1 rogue host added (10.0.1.99)');
 assert.strictEqual(diff.addedHosts[0].ip, '10.0.1.99');
 assert.strictEqual(diff.summary.portsAdded, 2, '2 new ports opened (4444 on .10, 3389 on .99)');
-assert.strictEqual(diff.modifiedHosts.length, 1, '1 host modified (.10 added port 4444)');
+assert.strictEqual(diff.modifiedHosts.length, 2, '2 hosts modified (.10 added port 4444; .1 extrainfo changed)');
+assert.ok(diff.modifiedHosts.some((h) => h.ip === '10.0.1.1' && h.portDiffs.some((d) => d.details?.extrainfoChanged)), 'extrainfo change detected (B-42)');
 console.log('✔ Test 5 passed: compareNmapScans detected rogue host 10.0.1.99 and new port 4444.');
 
 // Test 6: MCP Integration
@@ -240,6 +241,72 @@ try {
 } finally {
   await client.close();
   await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+}
+
+
+// Test 7 (sweep4 B-1/15/38/39/40/41/42/52/71/73/74): exporter XSS,
+// geo honesty, topology hypothetical links + dossier redaction, parser
+// completeness/heuristic, diff protocol keying.
+{
+  const evilScan = {
+    args: 'nmap --script-args user=admin,pass=hunter2 -sV 10.0.0.1',
+    target: '10.0.0.1', startstr: 'now', version: '7.94', filename: 'x.xml',
+    hosts: [{
+      ipv4: '10.0.0.1', primaryHostname: '<script>alert(1)</script>', isUp: true,
+      status: { state: 'up' }, primaryOs: 'Linux', openPortsCount: 1, vulnerabilitiesCount: 1,
+      ports: [{ portid: 80, protocol: 'tcp', state: 'open', service: { product: '"><svg onload=alert(2)>', version: '1' } }]
+    }]
+  };
+  const evilGraph = { nodes: [{ id: 'a', label: '<script>alert(3)</script>', ip: '10.0.0.1', x: 1, y: 2, radius: 10, color: 'red;}</style><script>alert(4)</script>', riskScore: 'x', riskTier: '<b>CRITICAL</b>' }], links: [], subnets: [] };
+  const html = generateHtmlReport(evilScan, evilGraph);
+  assert.ok(!html.includes('<script>alert'), 'B-1: script payload must be escaped in HTML');
+  assert.ok(html.includes('&lt;script&gt;alert(1)'), 'B-1: hostname escaped');
+  assert.ok(!html.includes('hunter2'), 'B-52: script-args credentials redacted');
+  const svg = generateHeadlessSvg(evilGraph, { title: '<script>alert(5)</script>' });
+  assert.ok(!svg.includes('<script>alert'), 'B-1: script payload must be escaped in SVG');
+  assert.ok(!svg.includes('undefined'), 'B-74: no undefined numerics in SVG');
+  assert.ok(generateHeadlessSvg(null).includes('<svg'), 'B-74: null graph does not throw');
+  assert.ok(generateHtmlReport(null, null).includes('<!DOCTYPE html>'), 'B-74: null scan does not throw');
+
+  const geoUnknown = geocodeIp('203.0.113.7');
+  assert.strictEqual(geoUnknown.isPrivate, true, 'B-71: TEST-NET-3 is non-public');
+  const geoPub = geocodeIp('198.51.100.9');
+  assert.strictEqual(geoPub.lat, null, 'B-15: no invented coordinates');
+  assert.strictEqual(isPrivateIp('100.64.1.1'), true, 'B-71: CGNAT private');
+  assert.strictEqual(isPrivateIp('FE80::1'), true, 'B-71: uppercase link-local');
+  assert.strictEqual(isPrivateIp('::ffff:10.0.0.1'), true, 'B-71: v4-mapped private');
+  assert.strictEqual(isPrivateIp('127.0.0.2'), true, 'B-71: 127/8 loopback');
+
+  const topo = generateTopology({ hosts: [
+    { ipv4: '10.0.0.1', status: { state: 'up' }, ports: [{ portid: 445, protocol: 'tcp', state: 'open' }] },
+    { ipv4: '10.0.0.2', status: { state: 'up' }, ports: [{ portid: 22, protocol: 'tcp', state: 'open' }] },
+    { ipv4: '10.0.0.2', status: { state: 'up' }, ports: [] },
+    { ipv4: 'scanner-origin', status: { state: 'up' }, ports: [] }
+  ] }, { dossiers: { '10.0.0.1': { riskScore: 90, riskTier: 'CRITICAL', secret: 'DO-NOT-LEAK' } } });
+  const lat = topo.links.filter((l) => l.type === 'potential-lateral-exposure');
+  assert.ok(lat.length >= 1 && lat.every((l) => l.synthetic === true && /hypothetical/.test(l.label)), 'B-38: lateral links hypothetical/synthetic');
+  assert.ok(!JSON.stringify(topo).includes('DO-NOT-LEAK'), 'B-39: raw dossier must not ride into graph');
+  assert.strictEqual(topo.nodes.find((n) => n.ip === '10.0.0.1').riskTier, 'CRITICAL');
+  assert.strictEqual(new Set(topo.nodes.map((n) => n.id)).size, topo.nodes.length, 'B-73: node ids unique despite duplicate IP / scanner-origin host');
+
+  const truncated = parseNmapXml('<?xml version="1.0"?><nmaprun args="nmap -oX out.xml 10.0.0.1"><host><status state="up"/><address addr="10.0.0.1" addrtype="ipv4"/></host></nmaprun>');
+  assert.strictEqual(truncated.complete, false, 'B-40: truncated scan not complete');
+  assert.strictEqual(truncated.runStats.finished.exit, 'unknown', 'B-40: truncated scan exit unknown, not success');
+  assert.strictEqual(truncated.target, '10.0.0.1', 'B-72: target skips -oX value');
+  const entity = parseNmapXml('<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "xxxxxxxxxx">]><nmaprun></nmaprun>');
+  assert.strictEqual(entity.isValid, false, 'B-40: ENTITY declarations refused');
+  const vulnXml = parseNmapXml(`<?xml version="1.0"?><nmaprun args="nmap 10.0.0.1"><host><status state="up"/><address addr="10.0.0.1" addrtype="ipv4"/><ports><port protocol="tcp" portid="445"><state state="open"/><script id="smb-vuln-ms17-010" output="State: NOT VULNERABLE"/></port><port protocol="tcp" portid="80"><state state="open"/><script id="http-vuln-cve2011-3192" output="VULNERABLE: CVE-2011-3192"/></port></ports><hostscript><script id="host-vuln-check" output="123"/></hostscript></host><runstats><finished exit="success"/><hosts up="1" down="0" total="1"/></runstats></nmaprun>`);
+  assert.strictEqual(vulnXml.hosts[0].vulnerabilitiesCount, 1, 'B-41: NOT VULNERABLE does not count; numeric output does not crash');
+  assert.strictEqual(vulnXml.hosts[0].vulnerabilitiesHeuristic, true);
+  assert.strictEqual(vulnXml.complete, true);
+
+  const protoDiff = compareNmapScans(
+    { hosts: [{ ipv4: '10.0.0.1', ports: [{ portid: 53, protocol: 'tcp', state: 'open' }] }] },
+    { hosts: [{ ipv4: '10.0.0.1', ports: [{ portid: 53, protocol: 'udp', state: 'open' }] }] }
+  );
+  assert.strictEqual(protoDiff.summary.portsAdded, 1, 'B-42: 53/udp is an added port');
+  assert.strictEqual(protoDiff.summary.portsRemoved, 1, 'B-42: 53/tcp is a removed port');
+  console.log('✔ Test 7 passed: sweep4 nastymap regressions (B-1/15/38/39/40/41/42/52/71/73/74).');
 }
 
 console.log('\n🎉 All NastyMap Integration & Swapped Render tests passed successfully!\n');

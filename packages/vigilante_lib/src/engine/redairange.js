@@ -215,18 +215,21 @@ export function listRedAiRangeScenarios({ kind = null, difficulty = null, search
   return list;
 }
 
-const FORBIDDEN_HOST_MOUNTS = [
-  '/var/run/docker.sock',
-  '/run/docker.sock',
-  '/etc/shadow',
-  '/etc/rancher',
-  '/proc/sysrq-trigger',
-  '/'
-];
+const ALLOWED_SERVICE_KEYS = new Set([
+  'image', 'container_name', 'restart', 'ports', 'expose', 'environment',
+  'env_file', 'read_only', 'security_opt', 'labels', 'command', 'entrypoint',
+  'volumes', 'tmpfs', 'networks', 'depends_on', 'healthcheck', 'user',
+  'working_dir', 'hostname', 'cap_drop', 'cap_add', 'stop_grace_period',
+  'init', 'tty', 'stdin_open', 'profiles', 'deploy', 'logging', 'dns'
+]);
+const ALLOWED_CAP_ADD = new Set(['NET_BIND_SERVICE', 'CHOWN', 'SETUID', 'SETGID', 'DAC_OVERRIDE', 'FOWNER', 'KILL']);
+const NAMED_VOLUME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 /**
- * Validate a RedAiRange scenario compose.yaml against Vigilante isolation guardrails.
- * Rejects host docker.sock mounts, host root mounts, and host PID/network escape configs.
+ * Validate a RedAiRange scenario compose.yaml against isolation guardrails.
+ * Allowlist-based (B-11): unknown service keys, host mounts, host
+ * namespaces, dangerous caps, devices, env_file/build/configs/secrets,
+ * and non-loopback port binds are rejected.
  */
 export function validateStackComposeYaml(rawYaml) {
   const errors = [];
@@ -235,75 +238,101 @@ export function validateStackComposeYaml(rawYaml) {
   if (typeof rawYaml !== 'string' || !rawYaml.trim()) {
     return { valid: false, errors: ['Compose YAML must be a non-empty string'], warnings, services: [] };
   }
-
   let doc;
   try {
     doc = yamlLoad(rawYaml);
   } catch (err) {
     return { valid: false, errors: [`Invalid YAML syntax: ${err.message}`], warnings, services: [] };
   }
-
   if (!doc || typeof doc !== 'object' || !doc.services || typeof doc.services !== 'object') {
     return { valid: false, errors: ['Compose manifest must define a top-level "services" map'], warnings, services: [] };
   }
-
-  const serviceNames = Object.keys(doc.services);
-  if (serviceNames.length === 0) {
-    errors.push('Compose manifest must declare at least one service');
+  for (const topKey of Object.keys(doc)) {
+    if (!['services', 'networks', 'volumes', 'name'].includes(topKey)) {
+      errors.push(`Top-level key '${topKey}' is not allowed in RedAiRange scenario stacks`);
+    }
   }
+  const serviceNames = Object.keys(doc.services);
+  if (serviceNames.length === 0) errors.push('Compose manifest must declare at least one service');
 
   for (const svcName of serviceNames) {
     const svc = doc.services[svcName];
-    if (!svc || typeof svc !== 'object') {
+    if (!svc || typeof svc !== 'object' || Array.isArray(svc)) {
       errors.push(`Service '${svcName}' must be an object`);
       continue;
     }
-
-    if (!svc.image && !svc.build) {
-      errors.push(`Service '${svcName}' must define an "image" or "build" directive`);
+    for (const key of Object.keys(svc)) {
+      if (!ALLOWED_SERVICE_KEYS.has(key)) {
+        errors.push(`Service '${svcName}' key '${key}' is not in the allowlist`);
+      }
     }
-
-    if (svc.privileged === true) {
-      errors.push(`Service '${svcName}' sets privileged: true, which is disallowed inside RedAiRange scenario stacks`);
+    if (!svc.image) {
+      errors.push(`Service '${svcName}' must define an "image" directive (build: is not allowed)`);
     }
-
-    if (svc.network_mode === 'host') {
-      errors.push(`Service '${svcName}' uses network_mode: host, which violates DinD network isolation`);
+    if (svc.privileged === true || svc.privileged === 'true' || svc.privileged === 1) {
+      errors.push(`Service '${svcName}' sets privileged, which is disallowed`);
     }
-
-    if (svc.pid === 'host' || svc.ipc === 'host') {
-      errors.push(`Service '${svcName}' shares host namespace (pid/ipc: host), which is disallowed`);
+    if (svc.network_mode !== undefined && !['bridge', 'none'].includes(svc.network_mode) &&
+        !(typeof svc.network_mode === 'string' && svc.network_mode.startsWith('service:') &&
+          serviceNames.includes(svc.network_mode.slice('service:'.length)))) {
+      errors.push(`Service '${svcName}' network_mode '${svc.network_mode}' violates DinD network isolation`);
     }
-
+    for (const nsKey of ['pid', 'ipc', 'cgroup', 'userns_mode']) {
+      if (svc[nsKey] !== undefined) {
+        errors.push(`Service '${svcName}' sets ${nsKey}, which is disallowed`);
+      }
+    }
+    if (svc.env_file !== undefined) {
+      errors.push(`Service '${svcName}' env_file is disallowed (host file disclosure)`);
+    }
+    for (const cap of Array.isArray(svc.cap_add) ? svc.cap_add : []) {
+      if (!ALLOWED_CAP_ADD.has(String(cap).toUpperCase())) {
+        errors.push(`Service '${svcName}' cap_add '${cap}' is not in the safe set`);
+      }
+    }
+    for (const opt of Array.isArray(svc.security_opt) ? svc.security_opt : []) {
+      if (/unconfined|label\s*:\s*disable/i.test(String(opt))) {
+        errors.push(`Service '${svcName}' security_opt '${opt}' disables confinement`);
+      }
+    }
     const volumes = Array.isArray(svc.volumes) ? svc.volumes : [];
     for (const vol of volumes) {
-      const source = typeof vol === 'string' ? vol.split(':')[0]?.trim() : vol?.source;
-      if (!source) continue;
-      const normalizedSource = path.posix.normalize(source);
-      if (
-        FORBIDDEN_HOST_MOUNTS.includes(normalizedSource) ||
-        normalizedSource.endsWith('docker.sock') ||
-        normalizedSource === '/etc' ||
-        normalizedSource === '/root'
-      ) {
-        errors.push(`Service '${svcName}' mounts forbidden host path '${source}'`);
+      let source;
+      let type;
+      if (typeof vol === 'string') {
+        source = vol.split(':')[0]?.trim();
+      } else if (vol && typeof vol === 'object') {
+        source = vol.source;
+        type = vol.type;
+        if (type && type !== 'volume' && type !== 'tmpfs') {
+          errors.push(`Service '${svcName}' volume type '${type}' is disallowed (bind mounts escape isolation)`);
+          continue;
+        }
       }
-      if (source.includes('..')) {
-        errors.push(`Service '${svcName}' volume source '${source}' contains path traversal ('..')`);
+      if (!source) {
+        // Anonymous volume (target only) is fine.
+        if (typeof vol === 'string' && vol.startsWith('/')) continue;
+        continue;
+      }
+      if (!NAMED_VOLUME.test(source)) {
+        errors.push(`Service '${svcName}' volume source '${source}' is not a named volume (host/relative paths are disallowed)`);
       }
     }
-
+    const ports = Array.isArray(svc.ports) ? svc.ports : [];
+    for (const port of ports) {
+      const spec = typeof port === 'object' && port !== null
+        ? `${port.host_ip || ''}:${port.published || ''}:${port.target || ''}`
+        : String(port);
+      if (!/^(127\.0\.0\.1|\[::1\]):/.test(spec)) {
+        errors.push(`Service '${svcName}' port '${spec}' must bind loopback explicitly (127.0.0.1:host:container)`);
+      }
+    }
     if (typeof svc.image === 'string' && !svc.image.includes(':') && !svc.image.includes('@sha256:')) {
       warnings.push(`Service '${svcName}' image '${svc.image}' does not pin a tag or digest`);
     }
   }
 
-  return {
-    valid: errors.length === 0,
-    errors,
-    warnings,
-    services: serviceNames
-  };
+  return { valid: errors.length === 0, errors, warnings, services: serviceNames };
 }
 
 /**
@@ -342,10 +371,10 @@ export function generateScenarioComposeYaml(scenarioId, {
   const composeObj = {
     services: {
       [scenario.stackDir]: {
-        image: 'python:3.11.18-slim', // R44 (#74): exact tag 3.11-slim resolved to 2026-12-24 (sha256:460ebf26...)
+        image: scenario.image,
         container_name: `rar-${scenario.id}`,
         restart: 'unless-stopped',
-        ports: [`127.0.0.1:${targetPort}:8000`],
+        ports: [`127.0.0.1:${targetPort}:${scenario.port}`],
         environment: env,
         read_only: false,
         security_opt: ['no-new-privileges:true'],
@@ -354,12 +383,6 @@ export function generateScenarioComposeYaml(scenarioId, {
           'vigilante.redairange.kind': scenario.kind,
           'vigilante.redairange.managed': 'true'
         },
-        command: [
-          'python3',
-          '-m',
-          'http.server',
-          '8000'
-        ]
       }
     },
     networks: {
@@ -419,7 +442,17 @@ export function redactAiCtfRecord(record) {
 /**
  * Build CTF challenge templates derived from RedAiRange target scenarios for the Tournament Engine.
  */
+const DOMAIN_PATTERN = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+export function assertValidDomain(domain) {
+  if (typeof domain !== 'string' || !DOMAIN_PATTERN.test(domain)) {
+    throw new Error(`Invalid domain '${domain}': expected a hostname like vigilante.local`);
+  }
+  return domain;
+}
+
 export function buildAiCtfChallengeCatalog({ domain = 'vigilante.local', namespace = 'redairange' } = {}) {
+  assertValidDomain(domain);
+  assertDnsLabel(namespace, 'namespace');
   const isStandardNs = namespace === 'default' || namespace === 'redairange';
   const uiHost = isStandardNs ? `redairange.${domain}` : `${namespace}-redairange.${domain}`;
 
@@ -446,27 +479,70 @@ export function buildAiCtfChallengeCatalog({ domain = 'vigilante.local', namespa
     }));
 }
 
+const MAX_BRIDGE_RECORDS = 500;
+
 /**
- * Load persisted bridged AI-CTF challenge records from XDG config dir.
+ * Load persisted bridged AI-CTF challenge records.
+ * Corrupt store fails closed: renamed aside + throw, never silently []
+ * (which would let the next write erase every prior record) (B-18).
  */
 async function readBridgeStore() {
   const file = getRedAiRangeBridgeFile();
+  if (!fsSync.existsSync(file)) return [];
+  const raw = await fs.readFile(file, 'utf8');
+  let parsed;
   try {
-    if (!fsSync.existsSync(file)) return [];
-    const raw = await fs.readFile(file, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const aside = `${file}.corrupt-${Date.now()}`;
+    await fs.rename(file, aside).catch(() => {});
+    throw new Error(`RedAiRange bridge store is corrupt (${err.message}); moved aside to ${aside}`);
   }
+  if (!Array.isArray(parsed)) {
+    const aside = `${file}.corrupt-${Date.now()}`;
+    await fs.rename(file, aside).catch(() => {});
+    throw new Error(`RedAiRange bridge store is not an array; moved aside to ${aside}`);
+  }
+  return parsed;
 }
 
 async function writeBridgeStore(records) {
   const file = getRedAiRangeBridgeFile();
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(records, null, 2), 'utf8');
+  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const capped = records.length > MAX_BRIDGE_RECORDS
+    ? records.slice(records.length - MAX_BRIDGE_RECORDS)
+    : records;
+  const tmp = `${file}.tmp-${crypto.randomBytes(6).toString('hex')}`;
+  await fs.writeFile(tmp, JSON.stringify(capped, null, 2), { encoding: 'utf8', mode: 0o600 });
   await fs.rename(tmp, file);
+}
+
+/** Serialize bridge-store read-modify-write across processes (B-18). */
+async function withBridgeStoreLock(fn) {
+  const file = getRedAiRangeBridgeFile();
+  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const lockPath = `${file}.lock`;
+  const deadline = Date.now() + 10000;
+  let handle = null;
+  while (!handle) {
+    try {
+      handle = await fs.open(lockPath, 'wx', 0o600);
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      try {
+        const stat = await fs.stat(lockPath);
+        if (Date.now() - stat.mtimeMs > 30000) await fs.unlink(lockPath);
+      } catch { /* lock vanished; retry */ }
+      if (Date.now() > deadline) throw new Error('Timed out acquiring RedAiRange bridge store lock');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await handle.close().catch(() => {});
+    await fs.unlink(lockPath).catch(() => {});
+  }
 }
 
 /**
@@ -490,10 +566,13 @@ export async function provisionAiCtfChallenge({
     throw new Error(`Unknown RedAiRange scenario '${scenarioId}'`);
   }
   assertDnsLabel(namespace, 'namespace');
+  assertValidDomain(domain);
 
-  const cleanTeam = String(teamId || 'team-alpha').trim().replace(/[^a-zA-Z0-9_-]/g, '');
-  if (!cleanTeam) {
-    throw new Error('Invalid teamId for AI-CTF bridge');
+  // B-19: reject, don't strip — stripping collapses distinct teams
+  // (team.a vs teama) onto one flag/stack dir.
+  const cleanTeam = String(teamId ?? '').trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(cleanTeam)) {
+    throw new Error(`Invalid teamId '${teamId}': expected 1-32 chars of [A-Za-z0-9_-] starting alphanumeric`);
   }
 
   // Fail-closed secret check & per-team HMAC flag derivation
@@ -516,9 +595,13 @@ export async function provisionAiCtfChallenge({
   const isStandardNs = namespace === 'default' || namespace === 'redairange';
   const uiUrl = isStandardNs ? `https://redairange.${domain}` : `https://${namespace}-redairange.${domain}`;
 
-  let synthetic = Boolean(mock);
-  let runner = mock ? 'none' : 'kubectl-exec';
-  let status = mock ? 'simulated' : 'provisioned';
+  // B-6: live path only seeds compose.yaml into the pod; nothing starts
+  // the stack, so the record is synthetic/seeded-not-running until a
+  // start is verified. liveSeeded tracks the pod artifact for teardown.
+  let synthetic = true;
+  let runner = 'none';
+  let status = mock ? 'simulated' : 'seeded-not-running';
+  let liveSeeded = false;
 
   if (!mock) {
     const kubeEnv = getKubeExecutionEnv();
@@ -553,10 +636,11 @@ export async function provisionAiCtfChallenge({
           '-c', 'redairange',
           ...ctxArgs,
           '--',
-          'sh', '-c', 'mkdir -p "$1" && cat > "$2"', '_', stackPath, targetFile
+          'sh', '-c', 'umask 077 && mkdir -p "$1" && cat > "$2" && chmod 600 "$2"', '_', stackPath, targetFile
         ],
         { input: composeYaml, env: kubeEnv }
       );
+      liveSeeded = true;
     } catch (err) {
       throw new Error(`RedAiRange AI-CTF provisioning failed in cluster '${clusterName}': ${err.message}`);
     }
@@ -575,7 +659,9 @@ export async function provisionAiCtfChallenge({
     stackPath,
     port: scenario.port,
     rangeUiUrl: uiUrl,
-    scenarioEndpoint: `http://127.0.0.1:${scenario.port}`,
+    scenarioEndpoint: null,
+    endpointVerified: false,
+    liveSeeded,
     owaspLlm: scenario.owaspLlm,
     mitreAtlas: scenario.mitreAtlas,
     status,
@@ -586,9 +672,16 @@ export async function provisionAiCtfChallenge({
     createdAt: new Date().toISOString()
   };
 
-  const existing = await readBridgeStore();
-  existing.push(record);
-  await writeBridgeStore(existing);
+  // Persist without plaintext flag/compose (B-18): flag is re-derivable
+  // from the secret; compose embeds it. Return value keeps both for the
+  // provisioning caller.
+  const { flag: _flag, composeYaml: _compose, ...persisted } = record;
+  persisted.flagHash = crypto.createHash('sha256').update(flag).digest('hex');
+  await withBridgeStoreLock(async () => {
+    const existing = await readBridgeStore();
+    existing.push(persisted);
+    await writeBridgeStore(existing);
+  });
 
   return record;
 }
@@ -605,7 +698,9 @@ export async function listBridgedAiChallenges({ teamId = null, includeSecrets = 
 }
 
 /**
- * Tear down a bridged AI-CTF challenge from the registry (and pod stack directory when live).
+ * Tear down a bridged AI-CTF challenge. Cleanup outcome is surfaced
+ * (B-17): on pod-cleanup failure the record is kept and success:false.
+ * Caller `mock` cannot skip cleanup for a live-seeded record.
  */
 export async function teardownBridgedAiChallenge({
   bridgeId = '',
@@ -616,60 +711,85 @@ export async function teardownBridgedAiChallenge({
   if (!bridgeId || typeof bridgeId !== 'string') {
     throw new Error('bridgeId is required');
   }
-  const records = await readBridgeStore();
-  const idx = records.findIndex((r) => r.id === bridgeId);
-  if (idx === -1) {
-    return { success: false, removed: false, error: `Bridged AI-CTF record '${bridgeId}' not found` };
-  }
-
-  const target = records[idx];
-  if (!mock && !target.synthetic) {
-    try {
-      const kubeEnv = getKubeExecutionEnv();
-      const ctxArgs = await getClusterContextArgs(target.clusterName || clusterName, provider);
-      const { stdout: podNameRaw } = await execa(
-        'kubectl',
-        [
-          'get', 'pods',
-          '-n', target.namespace || 'redairange',
-          '-l', 'app.kubernetes.io/name=redairange',
-          '-o', 'jsonpath={.items[0].metadata.name}',
-          '--request-timeout=5s',
-          ...ctxArgs
-        ],
-        { env: kubeEnv }
-      );
-      const podName = podNameRaw.trim();
-      if (podName && target.stackDir) {
-        const safePath = resolveSafeStackPath('/opt/stacks', target.stackDir);
-        await execa(
-          'kubectl',
-          [
-            'exec', podName,
-            '-n', target.namespace || 'redairange',
-            '-c', 'redairange',
-            ...ctxArgs,
-            '--',
-            'rm', '-rf', '--', safePath
-          ],
-          { env: kubeEnv }
-        );
-      }
-    } catch {
-      // Best-effort cleanup if pod is already gone
+  return withBridgeStoreLock(async () => {
+    const records = await readBridgeStore();
+    const idx = records.findIndex((r) => r.id === bridgeId);
+    if (idx === -1) {
+      return { success: false, removed: false, podCleanup: 'not-attempted', error: `Bridged AI-CTF record '${bridgeId}' not found` };
     }
-  }
+    const target = records[idx];
+    const needsPodCleanup = Boolean(target.liveSeeded) || target.synthetic === false;
+    let podCleanup = needsPodCleanup ? 'failed' : 'not-live';
+    let cleanupError = null;
 
-  records.splice(idx, 1);
-  await writeBridgeStore(records);
+    if (needsPodCleanup) {
+      if (!target.stackDir) {
+        cleanupError = 'record has no stackDir; cannot locate pod stack to remove';
+      } else {
+        try {
+          const kubeEnv = getKubeExecutionEnv();
+          const ctxArgs = await getClusterContextArgs(target.clusterName || clusterName, provider);
+          const { stdout: podNameRaw } = await execa(
+            'kubectl',
+            [
+              'get', 'pods',
+              '-n', target.namespace || 'redairange',
+              '-l', 'app.kubernetes.io/name=redairange',
+              '-o', 'jsonpath={.items[0].metadata.name}',
+              '--request-timeout=5s',
+              ...ctxArgs
+            ],
+            { env: kubeEnv }
+          );
+          const podName = podNameRaw.trim();
+          if (!podName) {
+            // Pod gone => its ephemeral stack dir is gone with it.
+            podCleanup = 'skipped-no-pod';
+          } else {
+            const safePath = resolveSafeStackPath('/opt/stacks', target.stackDir);
+            await execa(
+              'kubectl',
+              [
+                'exec', podName,
+                '-n', target.namespace || 'redairange',
+                '-c', 'redairange',
+                ...ctxArgs,
+                '--',
+                'rm', '-rf', '--', safePath
+              ],
+              { env: kubeEnv }
+            );
+            podCleanup = 'done';
+          }
+        } catch (err) {
+          cleanupError = err.message;
+        }
+      }
+    }
 
-  return {
-    success: true,
-    removed: true,
-    bridgeId,
-    scenarioId: target.scenarioId,
-    teamId: target.teamId
-  };
+    if (needsPodCleanup && podCleanup === 'failed') {
+      return {
+        success: false,
+        removed: false,
+        bridgeId,
+        scenarioId: target.scenarioId,
+        teamId: target.teamId,
+        podCleanup,
+        error: `Pod cleanup failed; record kept so the flag-bearing stack is not orphaned silently: ${cleanupError}`
+      };
+    }
+
+    records.splice(idx, 1);
+    await writeBridgeStore(records);
+    return {
+      success: true,
+      removed: true,
+      bridgeId,
+      scenarioId: target.scenarioId,
+      teamId: target.teamId,
+      podCleanup
+    };
+  });
 }
 
 /**
@@ -734,6 +854,10 @@ export function evaluateAiAttackTelemetry(scenarioId) {
   };
 
   return {
+    // Static recommendation mapping, not measured telemetry (B-56e).
+    synthetic: true,
+    runner: 'none',
+    mappingKind: 'static-recommendation',
     scenarioId: scenario.id,
     scenarioName: scenario.name,
     kind: scenario.kind,
