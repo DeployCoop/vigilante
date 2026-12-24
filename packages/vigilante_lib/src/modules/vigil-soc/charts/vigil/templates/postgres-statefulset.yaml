@@ -24,7 +24,7 @@ spec:
         fsGroup: 999
       containers:
         - name: postgres
-          image: "{{ .Values.postgresql.image.repository }}:{{ .Values.postgresql.image.tag }}"
+          image: "{{ .Values.postgresql.image.repository }}{{ if .Values.postgresql.image.digest }}@{{ .Values.postgresql.image.digest }}{{ else }}:{{ .Values.postgresql.image.tag }}{{ end }}"
           imagePullPolicy: {{ .Values.postgresql.image.pullPolicy | default "IfNotPresent" }}
           ports:
             - name: postgres

@@ -49,3 +49,12 @@ ingress:
 persistence:
   enabled: true
   size: 5Gi
+
+# FG-10: pin allowlisted scan-target hostnames to vetted IPs so pod
+# DNS cannot rebind them at scan time, e.g.
+#   hostAliases:
+#     - ip: "203.0.113.10"
+#       hostnames: ["target.example.com"]
+# The engine returns the checked mapping as resolvedHosts on
+# campaign creation. Wildcard scope cannot be pinned.
+hostAliases: []

@@ -112,7 +112,7 @@ export class OpenCtiModule extends BaseModule {
       platformImage: 'opencti/platform:7.261127.0',
       workerImage: 'opencti/worker:7.261127.0',
       redisImage: 'redis:8.10.1',
-      rabbitmqImage: 'rabbitmq:4.3-management',
+      rabbitmqImage: 'rabbitmq:4.3.9-management', // R44 (#74): exact tag 4.3-management resolved to 2026-12-24
       s3Image: 'pgsty/silo:RELEASE.2026-11-12T00-00-00Z',
       platformPort: 8080,
       searchEngine: 'opensearch (module dependency; engine_client=opensearch)',

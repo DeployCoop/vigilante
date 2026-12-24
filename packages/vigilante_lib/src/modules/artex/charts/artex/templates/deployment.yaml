@@ -21,6 +21,15 @@ spec:
       # V04: dedicated SA, no API token in the pentest workload.
       serviceAccountName: {{ include "artex.fullname" . }}
       automountServiceAccountToken: false
+      {{- with .Values.hostAliases }}
+      # FG-10: operator-pinned name->IP mappings for allowlisted scan
+      # targets. Pinned names resolve via /etc/hosts in the pod, so a
+      # rebinding DNS answer at scan time cannot redirect them away
+      # from the addresses the operator vetted (the engine returns
+      # the checked mapping as resolvedHosts on campaign creation).
+      hostAliases:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: {{ .Values.securityContext.runAsUser }}

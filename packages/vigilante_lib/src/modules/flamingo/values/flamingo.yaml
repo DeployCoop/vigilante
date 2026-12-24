@@ -8,7 +8,8 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/joshuacox/flamingo
-  # TODO(#74): no verifiable version tag (checked 2026-12-14).
+  # TODO(#74): no verifiable version tag/digest -- anonymous
+  # ghcr.io pull denied 403 on 2026-12-24 (private/unpublished).
   tag: "latest"
 
 config:

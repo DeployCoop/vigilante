@@ -10,7 +10,7 @@ data:
   gen_ai_target.yaml: |
     services:
       gen_ai_target:
-        image: python:3.11-slim
+        image: python:3.11.18-slim # R44 (#74): exact tag 3.11-slim resolved to 2026-12-24
         container_name: rar-gen-ai-target
         restart: unless-stopped
         ports:
@@ -24,7 +24,7 @@ data:
   adversarial_playground.yaml: |
     services:
       adversarial_playground:
-        image: python:3.11-slim
+        image: python:3.11.18-slim # R44 (#74): exact tag 3.11-slim resolved to 2026-12-24
         container_name: rar-adversarial-playground
         restart: unless-stopped
         ports:
@@ -38,7 +38,7 @@ data:
   evasion_attacks.yaml: |
     services:
       evasion_attacks:
-        image: python:3.11-slim
+        image: python:3.11.18-slim # R44 (#74): exact tag 3.11-slim resolved to 2026-12-24
         container_name: rar-evasion-attacks
         restart: unless-stopped
         ports:
@@ -52,7 +52,7 @@ data:
   model_tampering.yaml: |
     services:
       model_tampering:
-        image: python:3.11-slim
+        image: python:3.11.18-slim # R44 (#74): exact tag 3.11-slim resolved to 2026-12-24
         container_name: rar-model-tampering
         restart: unless-stopped
         ports:
@@ -66,7 +66,7 @@ data:
   privacy_attacks.yaml: |
     services:
       privacy_attacks:
-        image: python:3.11-slim
+        image: python:3.11.18-slim # R44 (#74): exact tag 3.11-slim resolved to 2026-12-24
         container_name: rar-privacy-attacks
         restart: unless-stopped
         ports:
@@ -80,7 +80,7 @@ data:
   defense_ai_target.yaml: |
     services:
       defense_ai_target:
-        image: python:3.11-slim
+        image: python:3.11.18-slim # R44 (#74): exact tag 3.11-slim resolved to 2026-12-24
         container_name: rar-defense-ai-target
         restart: unless-stopped
         ports:
@@ -94,7 +94,7 @@ data:
   blackcart_arsenal.yaml: |
     services:
       blackcart_arsenal:
-        image: python:3.11-slim
+        image: python:3.11.18-slim # R44 (#74): exact tag 3.11-slim resolved to 2026-12-24
         container_name: rar-blackcart-arsenal
         restart: unless-stopped
         ports:

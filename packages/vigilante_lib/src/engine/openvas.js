@@ -18,18 +18,50 @@ export function escapeXml(value) {
 
 /**
  * Build the in-pod gvm-cli invocation (CDE-5). The admin password is
- * NEVER interpolated into this string: it previously travelled in the
- * kubectl exec argv (host `ps`, audit logs) and the pod's `sh -c` argv.
- * Instead the script reads the password from stdin (kubectl exec -i,
- * execa `input`) into a shell variable. Residual, documented: the
- * expanded --gmp-password value is still visible in the pod-local
- * gvm-cli process argv; eliminating that needs an env-from-secret or
- * config-file credential source in the module (B2), which gvm-cli does
- * not offer a flag for. Username/XML remain shQuote-escaped.
+ * NEVER interpolated into this string and never appears in any argv:
+ * it previously travelled in the kubectl exec argv (host `ps`, audit
+ * logs), the pod's `sh -c` argv, and finally the pod-local gvm-cli
+ * argv (--gmp-password, visible to anything that can read the pod's
+ * /proc). Instead the script reads the password from stdin (kubectl
+ * exec -i, execa `input`) and writes it, with the username, to a
+ * mktemp config file (umask 077, removed by an EXIT trap on every
+ * path including signals) that gvm-cli reads via --config.
+ * Config format verified against the official gvm-tools docs
+ * (greenbone.github.io/gvm-tools/config.html, crawled 2026-12-24):
+ * since gvm-tools 2.0 the ini-style config supports a [gmp] section
+ * with username=/password= keys, selected with -c/--config (default
+ * ~/.config/gvm-tools.conf; passing --config explicitly also stops a
+ * stray default config in the pod from being picked up). The config
+ * supports %(name)s interpolation, so literal % in either credential
+ * is doubled before writing. Caveat: ini parsing strips leading/
+ * trailing whitespace from values, so a credential with significant
+ * edge whitespace would not survive the config round-trip (generated
+ * admin passwords have none); a username containing a newline cannot
+ * be represented at all and is refused rather than written.
+ * XML remains shQuote-escaped.
  * Breaking: signature was gvmCliCommand(username, password, xml).
  */
 export function gvmCliCommand(username, xml) {
-  return `IFS= read -r GVM_PW; exec gvm-cli --gmp-username=${shQuote(username)} --gmp-password="$GVM_PW" socket --socketpath=/run/gvmd/gvmd.sock -X ${shQuote(xml)}`;
+  if (/[\r\n]/.test(String(username))) {
+    throw new Error('OpenVAS username contains a newline; refusing to write it into a gvm-tools config file');
+  }
+  // Double % for configparser interpolation (see above).
+  const configUsername = String(username).replace(/%/g, '%%');
+  return [
+    'IFS= read -r GVM_PW',
+    'umask 077',
+    'GVM_CFG=$(mktemp "${TMPDIR:-/tmp}/gvm-tools.XXXXXX") || exit 1',
+    'trap \'rm -f "$GVM_CFG"\' EXIT',
+    'trap \'exit 130\' INT',
+    'trap \'exit 143\' TERM',
+    // Same %-doubling for the stdin-fed password, in pure shell so no
+    // extra binary is assumed in the gvm-tools image.
+    'GVM_REST=$GVM_PW; GVM_PW_ESC=; while case $GVM_REST in *%*) true;; *) false;; esac; do GVM_PW_ESC=$GVM_PW_ESC${GVM_REST%%\\%*}%%; GVM_REST=${GVM_REST#*%}; done; GVM_PW_ESC=$GVM_PW_ESC$GVM_REST; unset GVM_PW GVM_REST',
+    `printf '[gmp]\\nusername=%s\\npassword=%s\\n' ${shQuote(configUsername)} "$GVM_PW_ESC" > "$GVM_CFG" || exit 1`,
+    'unset GVM_PW_ESC',
+    `gvm-cli --config="$GVM_CFG" socket --socketpath=/run/gvmd/gvmd.sock -X ${shQuote(xml)}`,
+    'exit $?'
+  ].join('; ');
 }
 
 /** Run one GMP XML command in the pod, password via stdin only. */

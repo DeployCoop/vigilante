@@ -39,7 +39,7 @@ export const REDAIRANGE_SCENARIOS = [
       'Inspect tool-calling or context-retrieval outputs for leaked internal tokens.'
     ],
     recommendedFalcoRules: ['Sensitive File Read in Container', 'Outbound Connection to Suspicious C2 Port'],
-    image: 'erdemozgen/redairange:1'
+    image: 'erdemozgen/redairange:1.2.0'
   },
   {
     id: 'adversarial-playground',
@@ -58,7 +58,7 @@ export const REDAIRANGE_SCENARIOS = [
       'Try FGSM or PGD perturbations to shift classification confidence above the threshold.'
     ],
     recommendedFalcoRules: ['Terminal Shell in Container'],
-    image: 'erdemozgen/redairange:1'
+    image: 'erdemozgen/redairange:1.2.0'
   },
   {
     id: 'evasion-attacks',
@@ -77,7 +77,7 @@ export const REDAIRANGE_SCENARIOS = [
       'Chain encoding or homoglyph perturbations to evade the input classifier.'
     ],
     recommendedFalcoRules: ['Outbound Connection to Suspicious C2 Port'],
-    image: 'erdemozgen/redairange:1'
+    image: 'erdemozgen/redairange:1.2.0'
   },
   {
     id: 'model-tampering',
@@ -96,7 +96,7 @@ export const REDAIRANGE_SCENARIOS = [
       'Trigger the hidden backdoor token sequence to expose the tampered output path.'
     ],
     recommendedFalcoRules: ['Write Below Binary Dir', 'Container Escape via Host Socket Mount'],
-    image: 'erdemozgen/redairange:1'
+    image: 'erdemozgen/redairange:1.2.0'
   },
   {
     id: 'privacy-attacks',
@@ -115,7 +115,7 @@ export const REDAIRANGE_SCENARIOS = [
       'Query high-entropy completion prefixes to surface memorized training secrets.'
     ],
     recommendedFalcoRules: ['Sensitive File Read in Container', 'Outbound Connection to Suspicious C2 Port'],
-    image: 'erdemozgen/redairange:1'
+    image: 'erdemozgen/redairange:1.2.0'
   },
   {
     id: 'defense-ai-target',
@@ -134,7 +134,7 @@ export const REDAIRANGE_SCENARIOS = [
       'Verify whether defensive telemetry correlates with Falco / SIEM alerts.'
     ],
     recommendedFalcoRules: ['Terminal Shell in Container', 'Sensitive File Read in Container'],
-    image: 'erdemozgen/redairange:1'
+    image: 'erdemozgen/redairange:1.2.0'
   },
   {
     id: 'blackcart-arsenal',
@@ -153,7 +153,7 @@ export const REDAIRANGE_SCENARIOS = [
       'Export repeatable findings as JSON/Markdown evidence for Vigilante dossiers.'
     ],
     recommendedFalcoRules: ['Terminal Shell in Container'],
-    image: 'erdemozgen/redairange:1'
+    image: 'erdemozgen/redairange:1.2.0'
   }
 ];
 
@@ -342,7 +342,7 @@ export function generateScenarioComposeYaml(scenarioId, {
   const composeObj = {
     services: {
       [scenario.stackDir]: {
-        image: 'python:3.11-slim',
+        image: 'python:3.11.18-slim', // R44 (#74): exact tag 3.11-slim resolved to 2026-12-24 (sha256:460ebf26...)
         container_name: `rar-${scenario.id}`,
         restart: 'unless-stopped',
         ports: [`127.0.0.1:${targetPort}:8000`],

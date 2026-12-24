@@ -22,7 +22,7 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       initContainers:
         - name: pg-init
-          image: {{ .Values.psgvm.image.repository }}:{{ .Values.psgvm.image.tag }}
+          image: "{{ .Values.psgvm.image.repository }}{{ if .Values.psgvm.image.digest }}@{{ .Values.psgvm.image.digest }}{{ else }}:{{ .Values.psgvm.image.tag }}{{ end }}"
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c", "/init-scripts/init-postgres.sh"]
           env:
@@ -41,7 +41,7 @@ spec:
 
         {{- if .Values.initFeeds }}
         - name: notus-data
-          image: registry.community.greenbone.net/community/notus-data
+          image: registry.community.greenbone.net/community/notus-data@sha256:d97ec4a818d1f184733752f41697f3a6cb6d456f0efb9ccbfe7fcdf1f14cd493 # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: shared-storage
@@ -49,7 +49,7 @@ spec:
               subPath: notus-data
 
         - name: scap-data
-          image: registry.community.greenbone.net/community/scap-data
+          image: registry.community.greenbone.net/community/scap-data@sha256:d63e34ce48d86e00d1330231475c3621136d67b8061c5ec5c58fcbdf1c95fc6a # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: gvmd-storage
@@ -57,7 +57,7 @@ spec:
               subPath: scap-data
 
         - name: cert-bund-data
-          image: registry.community.greenbone.net/community/cert-bund-data
+          image: registry.community.greenbone.net/community/cert-bund-data@sha256:2d282778596ed7cd8d07881eb0e1ca3898932e5d095d9a808f37b9d44503ffc7 # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: gvmd-storage
@@ -65,7 +65,7 @@ spec:
               subPath: cert-data
 
         - name: dfn-cert-data
-          image: registry.community.greenbone.net/community/dfn-cert-data
+          image: registry.community.greenbone.net/community/dfn-cert-data@sha256:b8bc0a8ca4329743b8ce123e40bbd5bda780b45e6d568a250f0d41575d488058 # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: gvmd-storage
@@ -73,7 +73,7 @@ spec:
               subPath: cert-data
 
         - name: data-objects
-          image: registry.community.greenbone.net/community/data-objects
+          image: registry.community.greenbone.net/community/data-objects@sha256:f6a107b2bccd67bc68c67c84d01824b2cd19ba00d3e3adecf7020f3fc4b5c72e # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           env:
             - name: FEED_RELEASE
@@ -84,7 +84,7 @@ spec:
               subPath: data-objects/gvmd
 
         - name: report-formats
-          image: registry.community.greenbone.net/community/report-formats
+          image: registry.community.greenbone.net/community/report-formats@sha256:848a0e3026ddb8b1b4359c2cd463ee60e9d75ccaec2d50077990a1d1d5de8018 # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           env:
             - name: FEED_RELEASE
@@ -95,7 +95,7 @@ spec:
               subPath: data-objects/gvmd
 
         - name: gpg-data
-          image: registry.community.greenbone.net/community/gpg-data
+          image: registry.community.greenbone.net/community/gpg-data@sha256:af0a9d948c07feb07fb685f27406283988f1f93e90a1eaf77003fcfb25d89970 # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: openvas-storage
@@ -103,7 +103,7 @@ spec:
               subPath: gnupg/gpg-data
 
         - name: vulnerability-tests
-          image: registry.community.greenbone.net/community/vulnerability-tests
+          image: registry.community.greenbone.net/community/vulnerability-tests@sha256:971257a5ef2bb01eadb699bfa38f690e18a1579fe41ab2ca45ba159b31171bcb # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           env:
             - name: FEED_RELEASE
@@ -115,7 +115,7 @@ spec:
         {{- end }}
 
         - name: configure-openvas
-          image: registry.community.greenbone.net/community/openvas-scanner:stable
+          image: registry.community.greenbone.net/community/openvas-scanner@sha256:f1fd24242b56d475bb9494bb0182731983a315c3608b5e98b5b3574aeae92d97 # R44 (#74): :stable resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: openvas-storage
@@ -138,7 +138,7 @@ spec:
 
       containers:
         - name: redis-server
-          image: registry.community.greenbone.net/community/redis-server
+          image: registry.community.greenbone.net/community/redis-server@sha256:6da6a7c7221aa3ab231961fd6ca001d552b6a2c7727ac6201c6d8a360baa963a # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: shared-storage
@@ -161,7 +161,7 @@ spec:
           {{- end }}
 
         - name: pg-gvm
-          image: {{ .Values.psgvm.image.repository }}:{{ .Values.psgvm.image.tag }}
+          image: "{{ .Values.psgvm.image.repository }}{{ if .Values.psgvm.image.digest }}@{{ .Values.psgvm.image.digest }}{{ else }}:{{ .Values.psgvm.image.tag }}{{ end }}"
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: psql-storage
@@ -191,7 +191,7 @@ spec:
           {{- end }}
 
         - name: gvmd
-          image: registry.community.greenbone.net/community/gvmd:stable
+          image: registry.community.greenbone.net/community/gvmd@sha256:ff520f8bc31a2e27532f2be70d9a2eba1900dcdff922ff0a28b0c00b196078e3 # R44 (#74): :stable resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           env:
             - name: ADMIN_USERNAME
@@ -249,7 +249,7 @@ spec:
           {{- end }}
 
         - name: gsa
-          image: registry.community.greenbone.net/community/gsa:stable
+          image: registry.community.greenbone.net/community/gsa@sha256:64d7f20d203827edbef881c691aa1a4e263ecd1e0f305ee828d3eb2e39d9cd60 # R44 (#74): :stable resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           ports:
             - name: gsa
@@ -280,7 +280,7 @@ spec:
           {{- end }}
 
         - name: openvas
-          image: registry.community.greenbone.net/community/openvas-scanner:stable
+          image: registry.community.greenbone.net/community/openvas-scanner@sha256:f1fd24242b56d475bb9494bb0182731983a315c3608b5e98b5b3574aeae92d97 # R44 (#74): :stable resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: openvas-storage
@@ -295,7 +295,7 @@ spec:
           {{- end }}
 
         - name: openvasd
-          image: registry.community.greenbone.net/community/openvas-scanner:stable
+          image: registry.community.greenbone.net/community/openvas-scanner@sha256:f1fd24242b56d475bb9494bb0182731983a315c3608b5e98b5b3574aeae92d97 # R44 (#74): :stable resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           ports:
             - name: openvasd
@@ -330,7 +330,7 @@ spec:
           {{- end }}
 
         - name: ospd-openvas
-          image: {{ .Values.ospd.image.repository }}:{{ .Values.ospd.image.tag }}
+          image: "{{ .Values.ospd.image.repository }}{{ if .Values.ospd.image.digest }}@{{ .Values.ospd.image.digest }}{{ else }}:{{ .Values.ospd.image.tag }}{{ end }}"
           imagePullPolicy: IfNotPresent
           securityContext:
             capabilities:
@@ -370,7 +370,7 @@ spec:
           {{- end }}
 
         - name: gvm-tools
-          image: registry.community.greenbone.net/community/gvm-tools
+          image: registry.community.greenbone.net/community/gvm-tools@sha256:53d294ab34b1a7fe3582826560aa8a6dcdfb395e396b195a03dd7d4b3b9cd885 # R44 (#74): :latest resolved 2026-12-24
           imagePullPolicy: IfNotPresent
           volumeMounts:
             - name: gvmd-socket

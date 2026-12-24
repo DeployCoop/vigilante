@@ -73,7 +73,7 @@ redis:
 rabbitmq:
   image:
     repository: rabbitmq
-    tag: "4.3-management"
+    tag: "4.3.9-management" # R44 (#74): exact tag 4.3-management resolved to 2026-12-24 (sha256:4dd5091d...)
     pullPolicy: IfNotPresent
   user: opencti
   persistence:

@@ -77,6 +77,12 @@ async function runTests() {
     assert.ok(/type: ClusterIP\s*\n\s*ports:\s*\n\s*- name: proxy/.test(svc), 'proxy Service must be ClusterIP-only');
     const netpol = await tpl('networkpolicy.yaml');
     assert.ok(netpol.includes('169.254.0.0/16'), 'NetworkPolicy must exclude metadata range');
+    // FG-10: 0.0.0.0/8 excluded too (rebind-to-0.0.0.0 loopback alias).
+    assert.ok(netpol.includes('- 0.0.0.0/8'), 'NetworkPolicy must exclude 0.0.0.0/8');
+    // FG-10: chart supports operator hostAliases pinning in the pod spec.
+    const deployment = await tpl('deployment.yaml');
+    assert.ok(deployment.includes('hostAliases:'), 'Deployment must render hostAliases when set');
+    assert.ok(deployment.includes('.Values.hostAliases'), 'Deployment hostAliases must come from values');
 
     const defaultValuesPath = path.resolve('packages/vigilante_lib/src/modules/artex/values/artex.yaml');
     const args = await resolveChartValuesArgs({
@@ -93,11 +99,25 @@ async function runTests() {
     assert.ok(rendered.includes('artex.pentest.local'));
 
     try {
-      await execFileAsync('helm', [
+      const { stdout: renderedDefault } = await execFileAsync('helm', [
         'template', 'artex', chartDir,
         '--set', 'secrets.postgresPassword=testpass',
         '--set', 'secrets.runnerToken=testtoken'
       ]);
+      // FG-10: no hostAliases by default; netpol exclusions rendered.
+      assert.ok(!renderedDefault.includes('hostAliases:'), 'hostAliases must be absent by default');
+      assert.ok(renderedDefault.includes('- 0.0.0.0/8'), 'rendered NetworkPolicy must exclude 0.0.0.0/8');
+      assert.ok(renderedDefault.includes('- 169.254.0.0/16'), 'rendered NetworkPolicy must exclude metadata range');
+      // FG-10: operator pin renders into the pod spec verbatim.
+      const { stdout: renderedPinned } = await execFileAsync('helm', [
+        'template', 'artex', chartDir,
+        '--set', 'secrets.postgresPassword=testpass',
+        '--set', 'secrets.runnerToken=testtoken',
+        '--set-json', 'hostAliases=[{"ip":"203.0.113.10","hostnames":["target.example.com"]}]'
+      ]);
+      assert.ok(renderedPinned.includes('hostAliases:'), 'pinned render must include hostAliases');
+      assert.ok(renderedPinned.includes('ip: 203.0.113.10'), 'pinned render must include the pinned IP');
+      assert.ok(renderedPinned.includes('- target.example.com'), 'pinned render must include the pinned hostname');
       console.log('✔ Test 2 passed: Helm chart YAML and helm template rendering.');
     } catch (err) {
       if (err.code === 'ENOENT') {
@@ -258,6 +278,56 @@ async function runTests() {
     assert.strictEqual(findingsGate.isError, true);
     await client.close();
     console.log('✔ Test 6 passed: MCP resources, tools, and artex_start_campaign confirm gate.');
+
+    // 7. FG-10 DNS TOCTOU: checked name->IP mapping is returned as
+    // resolvedHosts; wildcard scope is explicitly unpinned; metadata
+    // resolution and resolution failure still fail closed.
+    const publicLookup = async () => [{ address: '203.0.113.10', family: 4 }];
+    const hostCamp = await createArtexCampaign(
+      { name: 'fg10-host', target: 'https://target.example.com/app', scope: ['target.example.com'] },
+      { url: baseUrl, token: 'test-token', allowedTargets: ['target.example.com'], dnsLookup: publicLookup }
+    );
+    assert.deepStrictEqual(hostCamp.resolvedHosts,
+      [{ host: 'target.example.com', addresses: ['203.0.113.10'] }]);
+
+    const wildCamp = await createArtexCampaign(
+      { name: 'fg10-wild', target: 'https://sub.example.com/', scope: ['*.example.com'] },
+      { url: baseUrl, token: 'test-token', allowedTargets: ['*.example.com'], dnsLookup: publicLookup }
+    );
+    const wildEntry = wildCamp.resolvedHosts.find((e) => e.host === '*.example.com');
+    assert.ok(wildEntry && wildEntry.wildcard === true && wildEntry.addresses.length === 0,
+      'wildcard scope must be recorded explicitly as unpinned');
+    assert.ok(wildCamp.resolvedHosts.some((e) => e.host === 'sub.example.com'
+      && e.addresses.includes('203.0.113.10')), 'concrete target host must carry its checked addresses');
+
+    // Rebinding to metadata at check time: refused, nothing launched.
+    await assert.rejects(
+      () => createArtexCampaign(
+        { name: 'fg10-meta', target: 'https://target.example.com/', scope: ['target.example.com'] },
+        { url: baseUrl, allowedTargets: ['target.example.com'],
+          dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }] }),
+      /blocked metadata\/link-local/);
+    // Mixed answer with one blocked address: refused.
+    await assert.rejects(
+      () => createArtexCampaign(
+        { name: 'fg10-mixed', target: 'https://target.example.com/', scope: ['target.example.com'] },
+        { url: baseUrl, allowedTargets: ['target.example.com'],
+          dnsLookup: async () => [{ address: '203.0.113.10', family: 4 }, { address: '0.0.0.0', family: 4 }] }),
+      /blocked metadata\/link-local/);
+    // Resolution failure: fail closed.
+    await assert.rejects(
+      () => createArtexCampaign(
+        { name: 'fg10-nx', target: 'https://target.example.com/', scope: ['target.example.com'] },
+        { url: baseUrl, allowedTargets: ['target.example.com'],
+          dnsLookup: async () => { const e = new Error('nope'); e.code = 'ENOTFOUND'; throw e; } }),
+      /could not be resolved/);
+    // IP-literal campaign: no resolvedHosts noise (unchanged shape).
+    const ipCamp = await createArtexCampaign(
+      { name: 'fg10-ip', target: 'http://127.0.0.1:8080' },
+      { url: baseUrl, token: 'test-token' }
+    );
+    assert.strictEqual(ipCamp.resolvedHosts, undefined);
+    console.log('✔ Test 7 passed: FG-10 checked resolutions returned, wildcard unpinned, metadata/failure fail closed.');
   } finally {
     if (server) {
       await new Promise((resolve) => server.close(resolve));

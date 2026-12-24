@@ -88,10 +88,11 @@ async function runTests() {
 
   // CDE-5: password never in the gvm-cli command string.
   const cmd = gvmCliCommand('admin', '<get_version/>');
-  assert.ok(!cmd.includes('gmp-password=' + "'"), 'password must not be interpolated');
+  assert.ok(!cmd.includes('--gmp-password'), 'no password flag in argv at all (CDE-5 residual closed)');
   assert.ok(cmd.includes('read -r GVM_PW'), 'password is read from stdin');
-  assert.ok(cmd.includes('--gmp-password="$GVM_PW"'), 'password expands from the stdin variable, not a literal');
-  assert.ok(cmd.includes('--gmp-username='), 'username still passed');
+  assert.ok(cmd.includes('--config="$GVM_CFG"'), 'credentials come from the mktemp config file');
+  assert.ok(!cmd.includes('--gmp-username'), 'username also moves into the config, not argv');
+  assert.ok(cmd.includes('umask 077') && cmd.includes('mktemp') && cmd.includes("trap 'rm -f"), 'config is 0600 mktemp, removed by trap');
   console.log('✔ CDE-5: gvmCliCommand carries no password; stdin delivery.');
 
   // CDE-6: zero rules != CLEAN; buffer source flagged.

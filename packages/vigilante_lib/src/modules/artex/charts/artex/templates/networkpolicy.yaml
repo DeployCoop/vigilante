@@ -72,6 +72,10 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              # FG-10: 0.0.0.0/8 included — a DNS answer rebinding to
+              # 0.0.0.0 reaches the pod's own loopback on Linux, and
+              # 127.0.0.0/8 alone does not cover that alias.
+              - 0.0.0.0/8
               - 10.0.0.0/8
               - 172.16.0.0/12
               - 192.168.0.0/16

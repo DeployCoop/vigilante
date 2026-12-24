@@ -337,11 +337,20 @@ export function isArtexTargetWithinScope(target, scopeEntry) {
  * closed (options.skipDnsResolution is a server-side escape hatch for
  * names only resolvable inside the target network; options.dnsLookup
  * is injectable for tests).
+ *
+ * Returns the checked address list for hostname targets, or null when
+ * there is nothing to check/pin (IP literal, localhost, or skipped).
+ * FG-10 TOCTOU note: ARTEX re-resolves inside its long-running pod at
+ * scan time, so this check alone cannot pin the answer. The checked
+ * mapping is surfaced to the caller (resolvedHosts) for operator
+ * pinning via the chart's hostAliases values; the chart NetworkPolicy
+ * egress exclusions are the in-cluster backstop. See
+ * createArtexCampaign.
  */
 async function assertHostResolvesSafely(host, options) {
   const bare = host.replace(/^\*\./, '');
-  if (bare === 'localhost' || parseIpv4(bare) !== null || bare.includes(':')) return;
-  if (options.skipDnsResolution) return;
+  if (bare === 'localhost' || parseIpv4(bare) !== null || bare.includes(':')) return null;
+  if (options.skipDnsResolution) return null;
   const lookup = options.dnsLookup || ((h) => dns.lookup(h, { all: true }));
   let addresses;
   try {
@@ -353,12 +362,17 @@ async function assertHostResolvesSafely(host, options) {
   if (list.length === 0) {
     throw new Error(`ARTEX target host '${bare}' resolved to no addresses; refusing to launch`);
   }
+  const checked = [];
   for (const addr of list) {
     const ip = typeof addr === 'string' ? addr : addr?.address;
     if (ip && isBlockedIpLiteral(ip)) {
       throw new Error(`ARTEX target host '${bare}' resolves to blocked metadata/link-local address ${ip}`);
     }
+    if (ip && (parseIpv4(ip) !== null || ip.includes(':')) && !checked.includes(ip)) {
+      checked.push(ip);
+    }
   }
+  return checked;
 }
 
 /**
@@ -425,16 +439,65 @@ export async function createArtexCampaign(params = {}, options = {}) {
         `ARTEX scope entry '${scope[i]}' is not in the operator allowlist: set ARTEX_ALLOWED_TARGETS or artex.allowedTargets in config (wildcard scope requires an explicit operator wildcard entry)`);
     }
   }
-  await assertHostResolvesSafely(parsedTarget.host, options);
+  // FG-10 TOCTOU: the name->IP mapping is checked here, but ARTEX
+  // re-resolves inside its long-running pod at scan time — there is
+  // no per-campaign pod spec on this side to pin hostAliases into,
+  // so a rebinding answer could differ from what was checked. What
+  // bounds that window today: (1) the chart NetworkPolicy excludes
+  // metadata/link-local/private/CGNAT/loopback egress from the ARTEX
+  // pod, so a rebound answer cannot reach those ranges (CNI
+  // enforcement permitting — verify live); (2) operators can pin
+  // allowlisted names to vetted IPs via the chart's hostAliases
+  // values, after which pod resolution cannot rebind those names.
+  // The checked mapping is returned to the caller as resolvedHosts
+  // so exactly what was vetted is visible and pinnable. It is NOT
+  // sent in the campaign body: whether ARTEX honours (or tolerates)
+  // such a field is unverified upstream; if upstream confirms pin
+  // support, adding it to the body below is the one-line change.
+  // Wildcard scope cannot be pinned (subdomains are unbounded); it
+  // is recorded explicitly as unpinned — apex checked only — and
+  // relies on the NetworkPolicy backstop.
+  const resolvedHosts = [];
+  const seenHosts = new Set();
+  const checkHost = async (host) => {
+    if (seenHosts.has(host)) return;
+    seenHosts.add(host);
+    const checked = await assertHostResolvesSafely(host, options);
+    if (host.startsWith('*.')) {
+      resolvedHosts.push({
+        host,
+        addresses: [],
+        wildcard: true,
+        note: options.skipDnsResolution
+          ? 'wildcard scope cannot be pinned; DNS check skipped by server-side option'
+          : 'wildcard scope cannot be pinned; apex checked only, NetworkPolicy egress exclusions are the backstop'
+      });
+    } else if (checked) {
+      resolvedHosts.push({ host, addresses: checked });
+    } else if (options.skipDnsResolution && host !== 'localhost'
+        && parseIpv4(host) === null && !host.includes(':')) {
+      resolvedHosts.push({
+        host,
+        addresses: [],
+        skipped: true,
+        note: 'DNS resolution skipped by server-side option; name unchecked and unpinned'
+      });
+    }
+  };
+  await checkHost(parsedTarget.host);
   for (const parsed of parsedScope) {
-    await assertHostResolvesSafely(parsed.host, options);
+    await checkHost(parsed.host);
   }
 
   const data = await artexFetch('/api/campaigns', {
     ...options, method: 'POST',
     body: { name, target, scope, denyRules, approvalMode, maxTurns, llmProvider, llmModel }
   });
-  return data?.campaign || data;
+  const campaign = data?.campaign || data;
+  if (resolvedHosts.length && campaign && typeof campaign === 'object') {
+    campaign.resolvedHosts = resolvedHosts;
+  }
+  return campaign;
 }
 
 function normalizeArtexFinding(raw = {}) {

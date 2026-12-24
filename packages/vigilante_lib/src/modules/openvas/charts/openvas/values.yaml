@@ -14,11 +14,11 @@ psgvm:
   POSTGRES_VERSION: "17"
   image:
     repository: registry.community.greenbone.net/community/pg-gvm
-    # TODO(#74): upstream Greenbone publishes only the floating `stable`
-    # tag for this component (their compose/docs use :stable for
-    # component compatibility); no verifiable exact version tag found
-    # 2026-12-14. Pin by digest once verified against FEED_RELEASE.
+    # R44 (#74): upstream publishes only floating tags; digest-pinned
+    # to what :stable resolved to on 2026-12-24. `tag` is the
+    # fallback used only when digest is cleared by the operator.
     tag: stable
+    digest: "sha256:4f03fb67e8d2fbe142402b5bbf78bda8c89ae5e2b0fa88d6c0a4aa0f72891ad0"
   persistence:
     enabled: true
     storageClass: ""
@@ -80,11 +80,11 @@ gvmTools:
 ospd:
   image:
     repository: registry.community.greenbone.net/community/ospd-openvas
-    # TODO(#74): upstream Greenbone publishes only the floating `stable`
-    # tag for this component (their compose/docs use :stable for
-    # component compatibility); no verifiable exact version tag found
-    # 2026-12-14. Pin by digest once verified against FEED_RELEASE.
+    # R44 (#74): upstream publishes only floating tags; digest-pinned
+    # to what :stable resolved to on 2026-12-24. `tag` is the
+    # fallback used only when digest is cleared by the operator.
     tag: stable
+    digest: "sha256:31a85272abc77521c98451ce6834ed7d2f887e98ff1b26ff3fd94f00d000b169"
 
 # Log levels: 4=Errors, 8=Critical, 16=Warnings, 32=Messages, 64=Information, 128=Debug
 logLevel: 16

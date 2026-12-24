@@ -50,29 +50,7 @@ function isExactRef(ref) {
 // exactly; `fileIncludes` narrows an entry to one file (used for the
 // empty first-party vigil tags, whose ref is empty by design).
 const KNOWN_EXCEPTIONS = [
-  { ref: 'ghcr.io/pennyw0rth/netexec:latest', reason: 'TODO(#74): no verifiable version tag upstream yet' },
-  { ref: 'ghcr.io/joshuacox/flamingo:latest', reason: 'TODO(#74): no verifiable version tag upstream yet (JS constant + chart values + override values)' },
-  { ref: 'registry.community.greenbone.net/community/pg-gvm:stable', reason: 'TODO(#74): Greenbone publishes :stable; no exact tag verified (chart values + override values)' },
-  { ref: 'registry.community.greenbone.net/community/ospd-openvas:stable', reason: 'TODO(#74): Greenbone publishes :stable; no exact tag verified (chart values + override values)' },
-  { ref: 'registry.community.greenbone.net/community/notus-data', reason: 'TODO(#74): Greenbone data image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'registry.community.greenbone.net/community/scap-data', reason: 'TODO(#74): Greenbone data image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'registry.community.greenbone.net/community/cert-bund-data', reason: 'TODO(#74): Greenbone data image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'registry.community.greenbone.net/community/dfn-cert-data', reason: 'TODO(#74): Greenbone data image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'registry.community.greenbone.net/community/data-objects', reason: 'TODO(#74): Greenbone data image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'registry.community.greenbone.net/community/report-formats', reason: 'TODO(#74): Greenbone data image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'registry.community.greenbone.net/community/gpg-data', reason: 'TODO(#74): Greenbone data image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'registry.community.greenbone.net/community/vulnerability-tests', reason: 'TODO(#74): Greenbone data image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'registry.community.greenbone.net/community/openvas-scanner:stable', reason: 'TODO(#74): Greenbone publishes :stable; no exact tag verified (deployment template literals)' },
-  { ref: 'registry.community.greenbone.net/community/redis-server', reason: 'TODO(#74): Greenbone redis image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'registry.community.greenbone.net/community/gvmd:stable', reason: 'TODO(#74): Greenbone publishes :stable; no exact tag verified (deployment template literals)' },
-  { ref: 'registry.community.greenbone.net/community/gsa:stable', reason: 'TODO(#74): Greenbone publishes :stable; no exact tag verified (deployment template literals)' },
-  { ref: 'registry.community.greenbone.net/community/gvm-tools', reason: 'TODO(#74): Greenbone tools image, untagged in deployment template (implicit :latest); no exact tag verified, do not guess' },
-  { ref: 'rabbitmq:4.3-management', reason: 'FG-15: minor-float in opencti chart values; exact 4.3.x-management tag not verified, do not guess' },
-  { ref: 'postgres:16.16-alpine', reason: 'FG-15: two-component upstream versioning (Postgres 16.16 is the exact patch release); tag is mutable, digest pin still TODO(#74)' },
-  { ref: 'busybox:1.36', reason: 'FG-15: minor-float hardcoded in redairange template; align with BUSYBOX_IMAGE in engine/kctf.js and remove this entry' },
-  { ref: 'erdemozgen/redairange:1', reason: 'FG-6: major-float literal in engine/redairange.js scenario catalog (x7); chart values pin 1.2.0 -- align the literals and remove this entry' },
-  { ref: 'python:3.11-slim', reason: 'FG-6: minor-float literal in engine/redairange.js compose generation; exact 3.11.x-slim tag not verified, do not guess' },
-  { ref: '', fileIncludes: 'modules/vigil-soc/charts/vigil/values.yaml', reason: 'FG-15: first-party vigil backend/daemon/workers/agent images, empty repository+tag fall back to .Chart.AppVersion; template must fail on empty tag instead' },
+  { ref: 'ghcr.io/joshuacox/flamingo:latest', reason: 'TODO(#74): anonymous ghcr.io pull denied 403 on 2026-12-24 (private/unpublished, locally built/imported); no verifiable tag/digest to pin (JS constant + chart values + override values)' },
 ];
 
 const refs = []; // { ref, where }
@@ -89,8 +67,9 @@ for (const [name, ref] of Object.entries(pinned)) addRef(ref, `JS constant ${nam
 addRef(NETEXEC_IMAGE, 'JS constant NETEXEC_IMAGE');
 addRef(FLAMINGO_IMAGE, 'JS constant FLAMINGO_IMAGE');
 assert.strictEqual(ARTEX_IMAGE_PINNED, true);
-// Known-unpinned exceptions (#74): flags must stay false until pinned.
-assert.strictEqual(NETEXEC_IMAGE_PINNED, false);
+// Netexec is digest-pinned (#74, 2026-12-24); flamingo stays a
+// known-unpinned exception until it is published (403 anonymous).
+assert.strictEqual(NETEXEC_IMAGE_PINNED, true);
 assert.strictEqual(FLAMINGO_IMAGE_PINNED, false);
 
 // Every built-in kCTF template image is pinned.
@@ -122,6 +101,21 @@ for (const file of walk(path.join(root, SRC), ['.js'])) {
   for (const m of text.matchAll(/\bimage:\s*'([A-Za-z0-9][A-Za-z0-9._/-]*:[A-Za-z0-9][A-Za-z0-9._-]*)'/g)) {
     addRef(m[1], `JS image literal in ${rel(file)}`);
   }
+  // Assignment-form literals (let image = '...'; the deception canary
+  // decoy default hid here as alpine:latest until 2026-12-24).
+  for (const m of text.matchAll(/\bimage\s*=\s*'([A-Za-z0-9][A-Za-z0-9._/-]*:[A-Za-z0-9][A-Za-z0-9._-]*)'/g)) {
+    addRef(m[1], `JS image assignment in ${rel(file)}`);
+  }
+}
+
+// 2b. apps/web compose-example literals: unquoted `image: <ref>` lines
+//     inside template strings (the redairange page's default compose
+//     YAML carried python:3.11-slim outside the src/ scan).
+for (const file of walk(path.join(root, 'apps/web/src'), ['.ts', '.tsx'])) {
+  const text = fs.readFileSync(file, 'utf8');
+  for (const m of text.matchAll(/^\s*image:\s*([A-Za-z0-9][A-Za-z0-9._/-]*:[A-Za-z0-9][A-Za-z0-9._-]*)\s*$/gm)) {
+    addRef(m[1], `web compose image literal in ${rel(file)}`);
+  }
 }
 
 // 3. YAML scan: chart values, override values, manifests, templates.
@@ -140,7 +134,12 @@ function scanYaml(file) {
     const where = `${rel(file)}:${block.line}`;
     if (block.digest) addRef(`${block.repository}@${block.digest}`, where);
     else if (block.repository !== undefined || block.tag !== undefined) {
-      addRef(block.repository && block.tag ? `${block.repository}:${block.tag}` : '', where);
+      // FG-15: an empty repository with an explicit tag is the vigil
+      // chart's auto-derive-from-global-namespace form; the tag is
+      // the pin and the template fails closed when it is empty.
+      if (block.repository && block.tag) addRef(`${block.repository}:${block.tag}`, where);
+      else if (!block.repository && block.tag) addRef(`(auto-derived):${block.tag}`, where);
+      else addRef('', where);
     }
     block = null;
   };
