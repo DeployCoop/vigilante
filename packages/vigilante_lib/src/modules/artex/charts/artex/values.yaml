@@ -35,8 +35,11 @@ secrets:
   postgresPassword: ""
   runnerToken: ""
 
+# D-11: ingress off by default in the chart (FG-2/FG-4 pattern); the
+# module override values enable it with a TLS secret. The console API
+# carries a runner token — never expose it over plaintext HTTP.
 ingress:
-  enabled: true
+  enabled: false
   className: traefik
   annotations: {}
   hosts:
@@ -44,7 +47,10 @@ ingress:
       paths:
         - path: /
           pathType: Prefix
-  tls: []
+  tls:
+    - secretName: artex-tls
+      hosts:
+        - artex.vigilante.local
 
 persistence:
   enabled: true

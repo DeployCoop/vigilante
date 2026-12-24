@@ -33,6 +33,14 @@ neo4j:
   # delete the stored file and reinstall.
   password: ""
 
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+
 admin:
   principalName: admin
   # No default: the install generates a random password, stores it 0600
@@ -62,3 +70,8 @@ resources:
   limits:
     cpu: 1000m
     memory: 2Gi
+
+# D-15: default-deny + same-release allows (see templates/networkpolicy.yaml).
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: kube-system

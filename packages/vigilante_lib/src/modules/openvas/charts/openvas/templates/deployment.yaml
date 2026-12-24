@@ -136,6 +136,7 @@ spec:
               touch /var/log/openvas/openvas.log
               chmod 666 /var/log/openvas/openvas.log 2>/dev/null || true
 
+      automountServiceAccountToken: false
       containers:
         - name: redis-server
           image: registry.community.greenbone.net/community/redis-server@sha256:6da6a7c7221aa3ab231961fd6ca001d552b6a2c7727ac6201c6d8a360baa963a # R44 (#74): :latest resolved 2026-12-24
@@ -333,8 +334,12 @@ spec:
           image: "{{ .Values.ospd.image.repository }}{{ if .Values.ospd.image.digest }}@{{ .Values.ospd.image.digest }}{{ else }}:{{ .Values.ospd.image.tag }}{{ end }}"
           imagePullPolicy: IfNotPresent
           securityContext:
+            allowPrivilegeEscalation: false
             capabilities:
+              drop: ["ALL"]
               add: ["NET_ADMIN", "NET_RAW"]
+            seccompProfile:
+              type: RuntimeDefault
           command: ["ospd-openvas", "-f", "--config", "/etc/gvm/ospd-openvas.conf", "--notus-feed-dir", "/var/lib/notus/advisories", "-m", "666"]
           readinessProbe:
             exec:

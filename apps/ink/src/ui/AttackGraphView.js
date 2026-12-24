@@ -13,17 +13,40 @@ import {
   findShortestAttackPath
 } from '../engine/attackgraph.js';
 
-export function AttackGraphView({ onReturn = null }) {
+/**
+ * D-5: `buildCompositeAttackGraph()` with no inputs returns the
+ * engine's invented default graph, flagged `synthetic: true` (graph
+ * level and per node/edge) precisely so no consumer presents it as
+ * observed topology. This view previously ignored the flag and
+ * rendered crown-jewel / blast-radius results as fact. It now accepts
+ * real telemetry inputs as props (`nmapHosts`, `k8sWorkloads`,
+ * `bloodhoundPaths`) and banners the synthetic default graph
+ * prominently whenever it is what is on screen.
+ */
+export function AttackGraphView({
+  onReturn = null,
+  nmapHosts = [],
+  k8sWorkloads = [],
+  bloodhoundPaths = []
+}) {
   const theme = useTheme();
   const { exit } = useApp();
 
-  const graph = useMemo(() => buildCompositeAttackGraph(), []);
+  const graph = useMemo(
+    () => buildCompositeAttackGraph(nmapHosts, k8sWorkloads, bloodhoundPaths),
+    [nmapHosts, k8sWorkloads, bloodhoundPaths]
+  );
+  const isSynthetic = graph.synthetic === true;
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [showBlastRadius, setShowBlastRadius] = useState(true);
-  const [targetCrownJewel, setTargetCrownJewel] = useState('sa-cluster-admin');
+  // Default target is the graph's own first crown jewel (if any) —
+  // never a hardcoded id that may not exist in a real graph.
+  const [targetCrownJewel, setTargetCrownJewel] = useState(
+    () => graph.nodes.find(n => n.tier === 'CrownJewel')?.id || null
+  );
   const [showPath, setShowPath] = useState(false);
 
-  const selectedNode = graph.nodes[selectedIndex] || graph.nodes[0];
+  const selectedNode = graph.nodes[selectedIndex] || graph.nodes[0] || null;
 
   const blastRadius = useMemo(() => {
     if (!selectedNode) return null;
@@ -53,7 +76,7 @@ export function AttackGraphView({ onReturn = null }) {
       setSelectedIndex(idx => Math.max(0, idx - 1));
     }
     if (key.downArrow || input === 'j') {
-      setSelectedIndex(idx => Math.min(graph.nodes.length - 1, idx + 1));
+      setSelectedIndex(idx => Math.min(Math.max(0, graph.nodes.length - 1), idx + 1));
     }
 
     // Toggle Blast Radius view
@@ -121,11 +144,29 @@ export function AttackGraphView({ onReturn = null }) {
       React.createElement(
         Box,
         null,
+        isSynthetic
+          ? React.createElement(Text, { color: 'yellow', bold: true }, '[SYNTHETIC DEMO GRAPH] ')
+          : null,
         React.createElement(Text, { color: 'yellow', bold: true }, `Nodes: ${graph.nodes.length} `),
         React.createElement(Text, { color: 'gray' }, `| Edges: ${graph.edges.length} | `),
-        React.createElement(Text, { color: 'red', bold: true }, `Crown Jewels: ${graph.stats.crownJewels}`)
+        React.createElement(Text, { color: 'red', bold: true }, `Crown Jewels: ${graph.stats?.crownJewels ?? 'unknown'}`)
       )
     ),
+
+    isSynthetic
+      ? React.createElement(
+          Box,
+          { borderStyle: 'single', borderColor: 'yellow', paddingX: 1, marginBottom: 1 },
+          React.createElement(
+            Text,
+            { color: 'yellow', bold: true },
+            '⚠ SYNTHETIC DEMO GRAPH: no telemetry inputs were provided, so the engine ' +
+              'returned its invented default topology. Nodes, crown jewels, blast radius ' +
+              'and attack paths below describe that demo graph, NOT observed infrastructure. ' +
+              'Pass nmapHosts / k8sWorkloads / bloodhoundPaths for a real graph.'
+          )
+        )
+      : null,
 
     // Hotkey navigation
     React.createElement(
@@ -138,13 +179,25 @@ export function AttackGraphView({ onReturn = null }) {
       React.createElement(Text, { color: 'cyan', bold: true }, '[p] '),
       React.createElement(Text, { color: 'white' }, `Trace Path to Crown Jewel (${showPath ? 'ON' : 'OFF'})  `),
       React.createElement(Text, { color: 'yellow', bold: true }, '[t] '),
-      React.createElement(Text, { color: 'white' }, `Target: ${targetCrownJewel}  `),
+      React.createElement(Text, { color: 'white' }, `Target: ${targetCrownJewel || 'none'}  `),
       React.createElement(Text, { color: 'gray', bold: true }, '[q/Esc] '),
       React.createElement(Text, { color: 'white' }, 'Exit')
     ),
 
-    // Split Layout
-    React.createElement(
+    // Split Layout (or honest empty state for a real-but-empty graph)
+    !selectedNode
+      ? React.createElement(
+          Box,
+          { borderStyle: 'double', borderColor: 'yellow', flexDirection: 'column', padding: 1 },
+          React.createElement(Text, { color: 'yellow', bold: true }, '⚠ NO GRAPH NODES'),
+          React.createElement(
+            Text,
+            { color: 'white' },
+            'The provided telemetry produced an empty graph, so blast radius and ' +
+              'attack paths are UNKNOWN.'
+          )
+        )
+      : React.createElement(
       Box,
       { flexDirection: 'row', width: '100%' },
 

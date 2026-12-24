@@ -1,0 +1,35 @@
+# D-15: honeypot — enabled service ports stay reachable (that is the
+# trap), but egress is DNS-only so a compromised decoy cannot call out
+# or pivot. Replies ride conntrack.
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "flamingo.fullname" . }}
+  namespace: {{ include "flamingo.namespace" . }}
+  labels:
+    {{- include "flamingo.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "flamingo.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        {{- range $name, $svc := .Values.service.ports }}
+        {{- if $svc.enabled }}
+        - protocol: {{ $svc.protocol | default "TCP" }}
+          port: {{ $svc.port }}
+        {{- end }}
+        {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}

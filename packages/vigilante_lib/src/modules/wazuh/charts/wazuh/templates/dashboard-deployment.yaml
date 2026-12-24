@@ -39,6 +39,7 @@ spec:
               done
               echo "timed out waiting for wazuh-indexer:9200 and wazuh-manager:55000" >&2
               exit 1
+      automountServiceAccountToken: false
       containers:
         - name: wazuh-dashboard
           image: {{ .Values.images.dashboard }}

@@ -145,3 +145,9 @@ ingress:
     - secretName: opencti-tls
       hosts:
         - opencti.vigilante.local
+
+# D-15: default-deny + same-release allows (see templates/networkpolicy.yaml).
+# Requires a CNI that enforces NetworkPolicy; verify enforcement live.
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: kube-system

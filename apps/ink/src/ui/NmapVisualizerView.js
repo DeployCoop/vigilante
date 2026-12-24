@@ -113,8 +113,13 @@ export const NmapVisualizerView = memo(function NmapVisualizerView({
   // Load existing evidence for selected host
   useEffect(() => {
     if (selectedHost) {
+      // D-14: catch → feedback line instead of an unhandled rejection;
+      // clear the list so stale evidence for another host is not shown.
       listHostEvidence(networkTarget, selectedHost.ip).then(items => {
         setHostEvidenceList(items);
+      }).catch((err) => {
+        setHostEvidenceList([]);
+        setFeedback({ type: 'error', text: `✖ Could not load evidence for ${selectedHost.ip}: ${err.message}` });
       });
     } else {
       setHostEvidenceList([]);
@@ -427,7 +432,10 @@ export const NmapVisualizerView = memo(function NmapVisualizerView({
       isRunning: false,
       command: `openvas-scan --target ${host.ip}`,
       output: summary,
-      success: true,
+      // runHostVulnerabilityScan returns no success flag: findings are
+      // heuristic (status HEURISTIC_ONLY, synthetic:true), so this must
+      // not render as a successful scan.
+      success: res.success === true,
       savedFile: `evidence/${networkTarget.replace(/\//g, '_')}/${host.ip}/openvas_report.json`
     });
   };
@@ -469,7 +477,7 @@ export const NmapVisualizerView = memo(function NmapVisualizerView({
       isRunning: false,
       command: `Parallel forensic triage probes against ${host.ip}`,
       output: summaryText,
-      success: true,
+      success: res.success === true,
       savedFile: `evidence/${networkTarget.replace(/\//g, '_')}/${host.ip}/triage_summary.json`
     });
   };

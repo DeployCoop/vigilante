@@ -5,6 +5,9 @@ image:
 
 driver:
   kind: modern_ebpf
+  # D-12: capability-based by default; true restores full privileged
+  # only if the eBPF driver cannot load on your kernel.
+  privileged: false
 
 falcosidekick:
   enabled: true
@@ -36,6 +39,19 @@ ingress:
     - secretName: falco-tls
       hosts:
         - falco.vigilante.local
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: kube-system
+
+# D-16: sidekick workload resources (was unbounded).
+sidekickResources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
 
 resources:
   requests:

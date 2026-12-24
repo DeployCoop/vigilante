@@ -1782,6 +1782,7 @@ const AppContent = ({
       ? React.createElement(BattleStationView, {
           domain,
           clusterName,
+          clusterProvider,
           namespace: targetNamespace,
           onNavigate: (target) => {
             if (target === 'HUB' || target === 'menu') {

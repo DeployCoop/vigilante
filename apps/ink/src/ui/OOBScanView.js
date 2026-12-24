@@ -37,6 +37,9 @@ export const OOBScanView = memo(function OOBScanView({
   const [selectedProfileIdx, setSelectedProfileIdx] = useState(0);
   const [feedback, setFeedback] = useState(null);
   const [oobscanInfo, setOobscanInfo] = useState({ installed: false, version: '' });
+  // D-9 (CDE-20 pattern): pending destructive action ({kind:'delete-scan', scan})
+  // awaiting [y] confirmation. A single keypress must not delete a saved scan.
+  const [pendingDestructive, setPendingDestructive] = useState(null);
 
   // Custom Input State
   const [isInputMode, setIsInputMode] = useState(false);
@@ -45,7 +48,10 @@ export const OOBScanView = memo(function OOBScanView({
   const { registerPanes } = useClipboard();
 
   useEffect(() => {
-    checkOobscanInstalled().then(setOobscanInfo);
+    // D-14: a rejection here must not crash the TUI (PodsView pattern).
+    checkOobscanInstalled().then(setOobscanInfo).catch((err) => {
+      setFeedback({ type: 'error', message: `✖ Could not check oobscan installation: ${err.message}` });
+    });
     const discovered = detectOobTargets({ ip, domain });
     setTargets(discovered);
   }, [ip, domain]);
@@ -131,6 +137,23 @@ export const OOBScanView = memo(function OOBScanView({
       return;
     }
 
+    // Confirmation gate: only [y] executes, anything else cancels.
+    if (pendingDestructive) {
+      const pending = pendingDestructive;
+      setPendingDestructive(null);
+      if ((input || '').toLowerCase() === 'y') {
+        deleteSavedOobScan(pending.scan.filePath)
+          .then(() => {
+            loadScans();
+            setFeedback({ type: 'info', message: `Deleted ${pending.scan.filename}` });
+          })
+          .catch(err => setFeedback({ type: 'error', message: err.message }));
+      } else {
+        setFeedback({ type: 'info', message: `Delete of '${pending.scan.filename}' cancelled.` });
+      }
+      return;
+    }
+
     if (key.tab) {
       setActiveTab(prev => (prev + 1) % 3);
       setFeedback(null);
@@ -148,7 +171,10 @@ export const OOBScanView = memo(function OOBScanView({
 
     if (input === 'r') {
       loadScans();
-      checkOobscanInstalled().then(setOobscanInfo);
+      // D-14: catch → feedback line instead of an unhandled rejection.
+      checkOobscanInstalled().then(setOobscanInfo).catch((err) => {
+        setFeedback({ type: 'error', message: `✖ Could not check oobscan installation: ${err.message}` });
+      });
       setFeedback({ type: 'info', message: 'Refreshed OOB scans and binary status.' });
       return;
     }
@@ -186,12 +212,9 @@ export const OOBScanView = memo(function OOBScanView({
       } else if (key.return) {
         setActiveTab(2); // Jump into BMC inspector for this scan
       } else if (input === 'd' && activeScan) {
-        deleteSavedOobScan(activeScan.filePath)
-          .then(() => {
-            loadScans();
-            setFeedback({ type: 'info', message: `Deleted ${activeScan.filename}` });
-          })
-          .catch(err => setFeedback({ type: 'error', message: err.message }));
+        // D-9: [d] only arms the confirmation; [y] deletes.
+        setPendingDestructive({ kind: 'delete-scan', scan: activeScan });
+        setFeedback(null);
       } else if (input === 'p' && activeScan) {
         openInSystemPager(activeScan.filePath);
       } else if (input === 'e' && activeScan) {
@@ -217,8 +240,11 @@ export const OOBScanView = memo(function OOBScanView({
           setFeedback({ type: 'success', message: 'Copied Hashcat -m 7300 command to clipboard!' });
         } else if (activeBmc.creds?.length > 0) {
           const cred = activeBmc.creds[0];
-          copyToClipboard(`${cred.user}:${cred.pass}`);
-          setFeedback({ type: 'success', message: `Copied credentials (${cred.user}:${cred.pass}) to clipboard!` });
+          // Engine no longer returns plaintext creds (passPresent only):
+          // copy the honest descriptor, never cred.pass (undefined).
+          copyToClipboard(`${cred.user} (${cred.protocol}, ${cred.status}${cred.passPresent ? ', password captured \u2014 see scan artifact' : ''})`);
+          // D-8: feedback names host/user only — never echo the password.
+          setFeedback({ type: 'success', message: `Copied credentials for ${cred.user}@${activeBmc.host || 'BMC'} to clipboard!` });
         } else {
           copyToClipboard(activeBmc.host);
           setFeedback({ type: 'info', message: `Copied BMC host ${activeBmc.host} to clipboard!` });
@@ -227,7 +253,7 @@ export const OOBScanView = memo(function OOBScanView({
         exportRakpHashes(activeScan.filePath)
           .then(res => {
             loadScans();
-            setFeedback({ type: 'success', message: `Exported ${res.count} RAKP hashes to ${path.basename(res.hashcatFile)}` });
+            setFeedback({ type: 'success', message: res.hashcatFile ? `Exported ${res.count} RAKP hashes to ${path.basename(res.hashcatFile)}` : 'No hashes exported (zero RAKP hashes in this scan)' });
           })
           .catch(err => setFeedback({ type: 'error', message: err.message }));
       } else if (input === 'p' && activeScan) {
@@ -312,6 +338,19 @@ export const OOBScanView = memo(function OOBScanView({
         )
       )
     ),
+
+    // D-9 confirmation banner
+    pendingDestructive
+      ? React.createElement(
+          Box,
+          { marginBottom: 1, paddingX: 1, borderStyle: 'single', borderColor: theme.error || 'red' },
+          React.createElement(
+            Text,
+            { color: theme.error || 'red', bold: true },
+            `⚠ Delete saved OOB scan '${pendingDestructive.scan.filename}'? Press [y] to confirm, any other key to cancel.`
+          )
+        )
+      : null,
 
     // Feedback Alert
     feedback
@@ -705,7 +744,10 @@ export const OOBScanView = memo(function OOBScanView({
                               Box,
                               { flexDirection: 'column', borderStyle: 'single', borderColor: 'green', padding: 1 },
                               React.createElement(Text, { bold: true, color: 'green' }, '🔓 Default / Weak Credentials Identified:'),
-                              activeBmc.creds.map((c, i) => React.createElement(Text, { key: i, color: 'green' }, `• ${c.user}:${c.pass} (${c.protocol})`))
+                              // D-8 residual: mask discovered creds in the BMC
+                              // Inspector pane -- user/protocol/status and
+                              // passPresent only, never plaintext.
+                              activeBmc.creds.map((c, i) => React.createElement(Text, { key: i, color: 'green' }, `\u2022 ${c.user} (${c.protocol}, ${c.status}${c.passPresent ? ', password captured \u2014 see scan artifact' : ''})`))
                             )
                           : null,
 

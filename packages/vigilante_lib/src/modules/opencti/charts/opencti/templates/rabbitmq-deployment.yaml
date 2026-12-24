@@ -15,6 +15,7 @@ spec:
       labels:
         {{- include "opencti.componentLabels" (dict "context" . "component" "rabbitmq") | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: rabbitmq
           image: {{ include "opencti.image" (dict "context" . "component" "rabbitmq") | quote }}

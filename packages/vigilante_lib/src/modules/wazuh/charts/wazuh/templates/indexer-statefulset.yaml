@@ -65,6 +65,7 @@ spec:
               subPath: certs.yml
             - name: data
               mountPath: /var/lib/wazuh-indexer
+      automountServiceAccountToken: false
       containers:
         - name: wazuh-indexer
           image: {{ .Values.images.indexer }}

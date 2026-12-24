@@ -21,9 +21,18 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: sidekick
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: falcosidekick
           image: "{{ .Values.falcosidekick.image.repository }}:{{ .Values.falcosidekick.image.tag }}"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.sidekickResources | nindent 12 }}
           ports:
             - containerPort: 2801
               name: sidekick
@@ -35,12 +44,28 @@ spec:
         {{- if .Values.falcosidekick.ui.enabled }}
         - name: falcosidekick-ui
           image: "{{ .Values.falcosidekick.ui.image.repository }}:{{ .Values.falcosidekick.ui.image.tag }}"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.sidekickResources | nindent 12 }}
           ports:
             - containerPort: 2802
               name: sidekick-ui
         - name: falcosidekick-redis
           image: "{{ .Values.falcosidekick.redis.image.repository }}:{{ .Values.falcosidekick.redis.image.tag }}"
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.sidekickResources | nindent 12 }}
           ports:
             - containerPort: 6379
               name: redis
