@@ -1,0 +1,8 @@
+11-Dec-2026 02:00:05.090 queries: info: client @0x8a1b1001 10.20.30.21#41022 (gateway.vigilante.local): query: gateway.vigilante.local IN A +E(0)K
+11-Dec-2026 03:30:09.180 queries: info: client @0x8a1b1002 10.20.30.23#39117 (backup.internal): query: backup.internal IN A +E(0)K
+11-Dec-2026 06:12:20.300 queries: info: client @0x8a1b1003 10.20.30.22#40255 (gateway.vigilante.local): query: gateway.vigilante.local IN A +E(0)K
+11-Dec-2026 09:15:03.110 queries: info: client @0x8a1b1004 10.20.30.21#41098 (gateway.vigilante.local): query: gateway.vigilante.local IN A +E(0)K
+11-Dec-2026 10:02:31.470 queries: info: client @0x8a1b1005 10.20.30.48#51330 (build-01.internal): query: build-01.internal IN A +E(0)K
+11-Dec-2026 11:20:14.130 queries: info: client @0x8a1b1006 10.20.30.23#39180 (backup.internal): query: backup.internal IN A +E(0)K
+11-Dec-2026 14:37:08.180 queries: info: client @0x8a1b1007 {{IMPOSTOR_IP}}#52241 (gateway.vigilante.local): query: gateway.vigilante.local IN A +E(0)K
+11-Dec-2026 14:39:02.440 queries: info: client @0x8a1b1008 {{IMPOSTOR_IP}}#52258 ({{EXFIL_DOMAIN}}): query: {{EXFIL_DOMAIN}} IN A +E(0)K

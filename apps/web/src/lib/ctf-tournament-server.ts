@@ -4,7 +4,7 @@ import path from 'node:path';
 import { TournamentEngine, TOURNAMENT_STATES } from 'vigilante_lib/engine/tournament.js';
 import { publicChallengeTemplates } from 'vigilante_lib/engine/kctf.js';
 import { writeTournamentStateFile } from 'vigilante_lib/engine/tournament-state.js';
-import { listHunts, loadHuntManifest } from 'vigilante_lib/engine/hunt.js';
+import { ensureHuntSeed, listHunts, loadHuntManifest } from 'vigilante_lib/engine/hunt.js';
 import { buildAiCtfChallengeCatalog } from 'vigilante_lib/engine/redairange.js';
 import { getVigilanteConfigDir, resolveCtfFlagSecret } from 'vigilante_lib/engine/config.js';
 import { errorMessage } from '@/lib/envelope';
@@ -74,6 +74,21 @@ export async function getTournamentEngine(): Promise<TournamentEngine> {
     } catch {
       // Challenge may already be registered
     }
+  }
+
+  // Seeded hunt IOCs: ensure this event has a hunt seed before any hunt
+  // registers, so answer keys and served dataset evidence derive the
+  // same per-event IOCs on every surface (web, CLI, MCP) and across
+  // restarts. Env VIGILANTE_HUNT_SEED wins; an empty env value forces
+  // unseeded canonical; otherwise a seed is generated once and persisted
+  // to <configDir>/ctf-hunt-seed.json (0600). The seed itself never
+  // enters tournament state, metadata, or any API response. A corrupt
+  // seed file fails loud in the log and hunts are skipped below rather
+  // than silently reverting to canonical answers.
+  try {
+    ensureHuntSeed();
+  } catch (err) {
+    console.warn('[tournament] Hunt seed unavailable:', errorMessage(err));
   }
 
   // Seed built-in hunt scenarios (static telemetry investigations):

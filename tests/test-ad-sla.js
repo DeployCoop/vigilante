@@ -2,6 +2,7 @@ import assert from 'node:assert';
 import { TournamentEngine, TOURNAMENT_MODES } from '../src/engine/tournament.js';
 import {
   AttackDefenseRunner,
+  AD_POINTS,
   generateAdTickFlag,
   parseAdFlag,
   SLA_STATUS
@@ -22,17 +23,20 @@ const teamRed = engine.registerTeam({ name: 'Red Dragons' });
 const teamBlue = engine.registerTeam({ name: 'Blue Phantoms' });
 const teamGreen = engine.registerTeam({ name: 'Green Vipers' });
 
-// Instantiate AttackDefenseRunner
+// Instantiate AttackDefenseRunner on the unified AD_POINTS defaults —
+// the single AD scoring table (tournament.js carries no second scorer).
 const runner = new AttackDefenseRunner({
   tournamentEngine: engine,
   tickDurationSeconds: 60,
-  defensePointsPerTick: 100,
-  attackPointsPerCapture: 150,
-  slaPenaltyDown: 50,
-  slaPenaltyFaulty: 25,
   flagGraceTicks: 1,
   mockProbes: true
 });
+assert.strictEqual(runner.defensePointsPerTick, AD_POINTS.defensePerTick);
+assert.strictEqual(runner.attackPointsPerCapture, AD_POINTS.attackPerCapture);
+assert.strictEqual(runner.slaPenaltyDown, AD_POINTS.slaPenaltyDown);
+assert.strictEqual(runner.slaPenaltyFaulty, AD_POINTS.slaPenaltyFaulty);
+assert.strictEqual(engine.runAttackDefenseTick, undefined,
+  'TournamentEngine must not carry a second AD scorer');
 
 // Test 1: Flag generation & parsing
 const testFlag = generateAdTickFlag({
@@ -170,6 +174,38 @@ console.log('✔ Test 8 passed: Valid PCAP traffic capture generated for adversa
     process.removeListener('unhandledRejection', onUnhandled);
   }
   console.log('✔ Test 10 passed: throwing tick logged by start() instead of an unhandled rejection.');
+}
+
+// Test 11: double-count guard — a second runner on the same engine
+// cannot tick concurrently with the first, nor re-award a capture the
+// first already paid. One engine, one AD ledger.
+{
+  const runner2 = new AttackDefenseRunner({ tournamentEngine: engine, mockProbes: true });
+  // Fresh capture paid through runner, then replayed through runner2:
+  // the shared per-engine ledger must reject it as a duplicate.
+  const curTick = engine.adState.currentTick;
+  const greenFlag = runner.injectedFlags.get(`ad-service-vault:${teamGreen.id}:${curTick}`).flag;
+  const paid = runner.submitAttackFlag({ attackerTeamId: teamBlue.id, flag: greenFlag });
+  assert.strictEqual(paid.success, true, 'Fresh capture through first runner pays');
+  const blueAttackBefore = teamBlue.adAttackScore;
+  const reAward = runner2.submitAttackFlag({ attackerTeamId: teamBlue.id, flag: greenFlag });
+  assert.strictEqual(reAward.success, false, 'Second runner must not re-award a paid capture');
+  assert.ok(reAward.reason.includes('already submitted'), `Duplicate reason expected, got: ${reAward.reason}`);
+  assert.strictEqual(teamBlue.adAttackScore, blueAttackBefore, 'Attack score unchanged by duplicate capture');
+
+  // Concurrent ticks: start one tick without awaiting, a tick from the
+  // other runner on the same engine must be skipped, and the engine
+  // tick counter must advance exactly once.
+  const tickBefore = engine.adState.currentTick;
+  // runner2 drives (runner was stop()ed in Test 10); runner's concurrent
+  // tick must be skipped by the per-engine guard.
+  const first = runner2.stepTick();
+  const second = await runner.stepTick();
+  assert.strictEqual(second, null, 'Concurrent tick from a second runner must be skipped');
+  const firstResult = await first;
+  assert.ok(firstResult && firstResult.tick === tickBefore + 1, 'First tick completes exactly once');
+  assert.strictEqual(engine.adState.currentTick, tickBefore + 1, 'Tick counter advanced exactly once');
+  console.log('✔ Test 11 passed: second runner cannot double-tick or double-award captures.');
 }
 
 console.log('\n🎉 All Autonomous Attack-Defense SLA Runner tests passed successfully!\n');

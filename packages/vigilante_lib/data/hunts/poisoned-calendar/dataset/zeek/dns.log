@@ -1,0 +1,19 @@
+#separator \x09
+#set_separator	,
+#empty_field	(empty)
+#unset_field	-
+#path	dns
+#open	2026-12-03-18-00-00
+#fields	ts	uid	id.orig_h	id.orig_p	id.resp_h	id.resp_p	proto	trans_id	rtt	query	qclass	qclass_name	qtype	qtype_name	rcode	rcode_name	AA	TC	RD	RA	Z	answers	TTLs	rejected
+#types	time	string	addr	port	addr	port	enum	count	interval	string	count	count	string	count	string	count	string	bool	bool	bool	bool	count	vector[string]	vector[interval]	bool
+1796320810.112	Di1a2b3c4d5e6f01	10.20.30.12	41208	10.20.0.53	53	udp	1001	0.012	gateway.vigilante.local	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.10	60.000	F
+1796320815.220	Dj2b3c4d5e6f7a02	10.20.30.13	38841	10.20.0.53	53	udp	1002	0.011	reports.internal	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.20	60.000	F
+1796328011.005	Dk3c4d5e6f7a8b03	10.20.30.15	51022	10.20.0.53	53	udp	1003	0.009	logstore.vigilante.local	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.30	60.000	F
+1796330475.770	Dl4d5e6f7a8b9c04	10.20.30.14	53100	10.20.0.53	53	udp	1004	0.010	calendar.internal	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.40	60.000	F
+1796330582.200	Dm5e6f7a8b9c0d05	10.20.30.14	53109	10.20.0.53	53	udp	1005	0.008	{{EXFIL_DOMAIN}}	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	{{EXFIL_IP}}	60.000	F
+1796330651.903	Dn6f7a8b9c0d1e06	10.20.30.14	53112	10.20.0.53	53	udp	1006	0.015	{{STOLEN_VALUE|b64frag:0}}.001.exf.{{EXFIL_DOMAIN}}	1	1	C_INTERNET	16	TXT	0	NOERROR	F	F	T	T	0	-	-	F
+1796330702.415	Do7a8b9c0d1e2f07	10.20.30.14	53118	10.20.0.53	53	udp	1007	0.014	{{STOLEN_VALUE|b64frag:1}}.002.exf.{{EXFIL_DOMAIN}}	1	1	C_INTERNET	16	TXT	0	NOERROR	F	F	T	T	0	-	-	F
+1796330793.027	Dp8b9c0d1e2f3a08	10.20.30.14	53125	10.20.0.53	53	udp	1008	0.016	{{STOLEN_VALUE|b64frag:2}}.003.exf.{{EXFIL_DOMAIN}}	1	1	C_INTERNET	16	TXT	0	NOERROR	F	F	T	T	0	-	-	F
+1796330839.540	Dq9c0d1e2f3a4b09	10.20.30.14	53131	10.20.0.53	53	udp	1009	0.013	{{STOLEN_VALUE|b64frag:3}}.004.exf.{{EXFIL_DOMAIN}}	1	1	C_INTERNET	16	TXT	0	NOERROR	F	F	T	T	0	-	-	F
+1796331612.880	Dr0d1e2f3a4b5c10	10.20.30.13	39902	10.20.0.53	53	udp	1010	0.009	reports.internal	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.20	60.000	F
+#close	2026-12-03-22-00-00

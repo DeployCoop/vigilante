@@ -1,0 +1,5 @@
+# Hunt datasets are shipped content, not runtime logs: the repo-wide
+# *.log ignore silently kept dataset evidence files (dns/, zeek/,
+# firewall/) out of git, so fresh clones shipped hunts missing their
+# log evidence. Un-ignore logs under the hunts data tree.
+!*.log

@@ -1,0 +1,11 @@
+hostname,ip,owner,managed,edr_agent,notes
+agent-ledger,10.20.30.21,finance-platform,yes,yes,ledgerbot host
+agent-deploy,10.20.30.22,platform,yes,yes,deploybot host
+agent-backup,10.20.30.23,platform,yes,yes,backupbot host
+ws-priya,10.20.30.31,priya,yes,yes,finance operator workstation
+jump-01,10.20.30.48,platform,yes,yes,contractor jump host
+gateway,10.20.40.10,platform,yes,yes,agent gateway
+idp,10.20.40.15,platform,yes,yes,identity provider
+backup-store,10.20.40.50,platform,yes,yes,internal backup storage
+build-01,10.20.40.60,platform,yes,yes,contractor build server
+dns-01,10.20.0.53,platform,yes,yes,company resolver

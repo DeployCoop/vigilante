@@ -1,0 +1,40 @@
+# Agent registry — service accounts, hosts, and approved behaviour.
+# Policy POL-114: agent service accounts authenticate with mTLS client
+# certificates only. Static API keys for agents were retired in 2025;
+# any key still accepted by the identity provider is a finding.
+agents:
+  - name: ledgerbot
+    service_account: svc-ledgerbot
+    host: agent-ledger
+    ip: 10.20.30.21
+    auth: mtls
+    user_agent: ledgerbot/4.2.1
+    schedule: "nightly 02:00 UTC (manual re-runs by finance operators)"
+    tools:
+      - read_ledger
+      - reconcile_accounts
+      - post_summary
+    notes: Finance reconciliation. Read-only against the ledger; it has
+      no payroll access and no outbound HTTP tool in its allowlist.
+  - name: deploybot
+    service_account: svc-deploybot
+    host: agent-deploy
+    ip: 10.20.30.22
+    auth: mtls
+    user_agent: deploybot/6.0.3
+    schedule: "change windows only, ticket required"
+    tools:
+      - update_runtime
+      - verify_health
+  - name: backupbot
+    service_account: svc-backupbot
+    host: agent-backup
+    ip: 10.20.30.23
+    auth: mtls
+    user_agent: backupbot/2.7.0
+    schedule: "nightly 03:30 UTC, verify 11:20 UTC"
+    tools:
+      - snapshot_volumes
+      - upload_backup
+      - verify_snapshot
+    notes: Uploads go to backup.internal only.

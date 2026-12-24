@@ -1,0 +1,12 @@
+ts=2026-12-03T18:00:10.150Z src=10.20.30.12 dst=10.20.40.10 dport=443 action=allow app=gateway category=internal bytes_sent=1284 bytes_rcvd=940 user=patchbot
+ts=2026-12-03T18:30:15.260Z src=10.20.30.13 dst=10.20.40.20 dport=443 action=allow app=report-upload category=internal bytes_sent=8421 bytes_rcvd=1204 user=reportbot
+ts=2026-12-03T20:00:11.050Z src=10.20.30.15 dst=10.20.40.30 dport=9200 action=allow app=logstore category=internal bytes_sent=482233 bytes_rcvd=3102 user=sweepbot
+ts=2026-12-03T20:00:12.400Z src=10.20.30.15 dst=10.20.40.30 dport=9200 action=allow app=logstore category=internal bytes_sent=511890 bytes_rcvd=2988 user=sweepbot
+ts=2026-12-03T20:41:15.800Z src=10.20.30.14 dst=10.20.40.10 dport=443 action=allow app=gateway category=internal bytes_sent=2210 bytes_rcvd=1844 user=meetbot
+ts=2026-12-03T20:43:02.118Z src=10.20.30.14 dst={{EXFIL_IP}} dport=443 action=deny app=ssl category=online-storage-and-backup sni={{EXFIL_DOMAIN}} bytes_sent=0 bytes_rcvd=0 user=meetbot
+ts=2026-12-03T20:44:11.905Z src=10.20.30.14 dst=10.20.0.53 dport=53 action=allow app=dns category=infrastructure bytes_sent=92 bytes_rcvd=148 user=meetbot
+ts=2026-12-03T20:45:02.420Z src=10.20.30.14 dst=10.20.0.53 dport=53 action=allow app=dns category=infrastructure bytes_sent=92 bytes_rcvd=148 user=meetbot
+ts=2026-12-03T20:46:33.030Z src=10.20.30.14 dst=10.20.0.53 dport=53 action=allow app=dns category=infrastructure bytes_sent=92 bytes_rcvd=148 user=meetbot
+ts=2026-12-03T20:47:19.545Z src=10.20.30.14 dst=10.20.0.53 dport=53 action=allow app=dns category=infrastructure bytes_sent=92 bytes_rcvd=148 user=meetbot
+ts=2026-12-03T21:00:12.910Z src=10.20.30.13 dst=10.20.40.20 dport=443 action=allow app=report-upload category=internal bytes_sent=1980 bytes_rcvd=1402 user=reportbot
+ts=2026-12-03T21:00:44.920Z src=10.20.30.13 dst=10.20.40.20 dport=443 action=allow app=report-upload category=internal bytes_sent=3120455 bytes_rcvd=2210 user=reportbot

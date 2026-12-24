@@ -6,6 +6,7 @@ import {
   TOURNAMENT_MODES,
   TOURNAMENT_STATES
 } from '../src/engine/tournament.js';
+import { AttackDefenseRunner, AD_POINTS, SLA_STATUS } from '../src/engine/ad-runner.js';
 
 console.log('🧪 Testing Multi-Mode Tournament Engine (Jeopardy, Attack-Defense, KotH)...');
 
@@ -88,17 +89,26 @@ assert.strictEqual(engine.alerts.length, 1);
 assert.strictEqual(engine.alerts[0].type, 'COLLUSION_DETECTED');
 console.log('✔ Test 7 passed: Anti-cheat detected and blocked dynamic flag sharing between teams.');
 
-// Test 8: Attack-Defense Tick Simulation
-engine.adState.services.push({ id: 'auth-service', name: 'Auth Gateway', port: 9000 });
-const tickResult = engine.runAttackDefenseTick({
-  slaResults: {
-    [`${team1.id}_auth-service`]: true,
-    [`${team2.id}_auth-service`]: false // Team 2 service crashed / offline
-  }
-});
-assert.strictEqual(tickResult.tick, 1);
-assert.ok(team1.adDefenseScore > team2.adDefenseScore, 'Team with passing SLA earns defense points');
-console.log('✔ Test 8 passed: Attack-Defense tick evaluated SLA and awarded defense points.');
+// Test 8: Attack-Defense tick via the single AD scorer. The engine
+// itself must not score AD: a second tick on TournamentEngine
+// (+10/+5) once shared adState with the runner's table and would have
+// double-counted standings had both run.
+assert.strictEqual(engine.runAttackDefenseTick, undefined,
+  'TournamentEngine must not carry a second AD scorer');
+{
+  const runner = new AttackDefenseRunner({ tournamentEngine: engine, mockProbes: true });
+  runner.setMockProbeResult(team1.id, 'ad-service-vault', { status: SLA_STATUS.UP, latencyMs: 30 });
+  runner.setMockProbeResult(team2.id, 'ad-service-vault', { status: SLA_STATUS.DOWN, latencyMs: 1500 });
+  const defBefore = team1.adDefenseScore;
+  const slaBefore = team2.adSlaScore;
+  const tickResult = await runner.stepTick();
+  assert.strictEqual(tickResult.tick, 1);
+  assert.strictEqual(team1.adDefenseScore - defBefore, AD_POINTS.defensePerTick,
+    'UP + uncaptured awards the unified defense points');
+  assert.strictEqual(team2.adSlaScore - slaBefore, -AD_POINTS.slaPenaltyDown,
+    'DOWN docks the unified SLA penalty and awards no defense');
+  console.log('✔ Test 8 passed: AD tick scored once, on the unified AD_POINTS table.');
+}
 
 // Test 9: King of the Hill (KotH) Claim & Tick
 // Claims require the hill's current proof token (see test-integrity-leftovers
@@ -191,17 +201,19 @@ console.log('✔ Test 13 passed: Time-series score curve SVG rendered and 2D sol
   assert.strictEqual(solveRes.success, true);
   assert.strictEqual(engine.solves.length, 5000, `solves must stay capped at 5000, got ${engine.solves.length}`);
   assert.strictEqual(engine.solves[4999].teamId, team2.id, 'The newest solve must survive the prune');
-  // Tick history: 505 ticks must leave exactly the 500 most recent.
+  // Tick history: 505 runner ticks must leave exactly the 500 most recent.
+  const capRunner = new AttackDefenseRunner({ tournamentEngine: engine, mockProbes: true });
   for (let i = 0; i < 505; i++) {
-    engine.runAttackDefenseTick({ slaResults: {} });
+    await capRunner.stepTick();
   }
   assert.strictEqual(engine.adState.tickHistory.length, 500, `tickHistory must stay capped at 500, got ${engine.adState.tickHistory.length}`);
   console.log('✔ Test 15 passed: submissions/solves/tickHistory capped at 5000/5000/500.');
 }
 
-// Test 16: R49 — a missing SLA result awards nothing (fail-closed, not
-// fail-open), submitted flags are never retained, and flag comparison is
-// constant-time (an equal-length wrong flag must still fail).
+// Test 16: R49 — a DOWN service awards no defense points and docks the
+// SLA penalty (fail-closed, not fail-open), submitted flags are never
+// retained, and flag comparison is constant-time (an equal-length
+// wrong flag must still fail).
 {
   const eng2 = new TournamentEngine({
     id: 'cup-2026-r49',
@@ -211,19 +223,21 @@ console.log('✔ Test 13 passed: Time-series score curve SVG rendered and 2D sol
     decaySolves: 20
   });
   const tA = eng2.registerTeam({ name: 'Alpha' });
-  eng2.registerTeam({ name: 'Beta' });
+  const tB = eng2.registerTeam({ name: 'Beta' });
   eng2.addChallenge({ id: 'web-sqli', name: 'SQLi', category: 'web', port: 8082, isDynamicFlag: true });
   eng2.start({ durationHours: 2, freezeHoursBeforeEnd: 0.5 });
-  eng2.adState.services.push({ id: 'web-svc', name: 'Web', port: 8080 });
 
-  const scoreBefore = tA.score;
-  eng2.runAttackDefenseTick({ slaResults: {} });
-  assert.strictEqual(tA.adSlaScore, 0, 'Missing SLA result must award no SLA points');
-  assert.strictEqual(tA.adDefenseScore, 0, 'Missing SLA result must award no defense points');
-  assert.strictEqual(tA.score, scoreBefore, 'Missing SLA result must not change the score');
-  eng2.runAttackDefenseTick({ slaResults: { [`${tA.id}_web-svc`]: true } });
-  assert.strictEqual(tA.adSlaScore, 5, 'Explicit SLA pass awards 5 SLA points');
-  assert.strictEqual(tA.adDefenseScore, 10, 'Explicit SLA pass awards 10 defense points');
+  const runner2 = new AttackDefenseRunner({ tournamentEngine: eng2, mockProbes: true });
+  runner2.setMockProbeResult(tA.id, 'ad-service-vault', { status: SLA_STATUS.DOWN, latencyMs: 1500 });
+  runner2.setMockProbeResult(tB.id, 'ad-service-vault', { status: SLA_STATUS.DOWN, latencyMs: 1500 });
+  await runner2.stepTick();
+  assert.strictEqual(tA.adDefenseScore, 0, 'DOWN service must award no defense points');
+  assert.strictEqual(tA.adSlaScore, -AD_POINTS.slaPenaltyDown, 'DOWN service docks the SLA penalty');
+  assert.strictEqual(tA.score, 0, 'Total score is floored at 0 after penalties');
+  runner2.setMockProbeResult(tA.id, 'ad-service-vault', { status: SLA_STATUS.UP, latencyMs: 30 });
+  await runner2.stepTick();
+  assert.strictEqual(tA.adDefenseScore, AD_POINTS.defensePerTick, 'UP + uncaptured awards unified defense points');
+  assert.strictEqual(tA.adSlaScore, -AD_POINTS.slaPenaltyDown, 'UP tick adds no SLA award on top of defense');
 
   const realFlag = generateTeamDynamicFlag({ teamId: tA.id, challengeId: 'web-sqli', secretKey: eng2.secretKey });
   const mid = Math.floor(realFlag.length / 2);
@@ -240,7 +254,7 @@ console.log('✔ Test 13 passed: Time-series score curve SVG rendered and 2D sol
   const recordedGood = eng2.submissions[eng2.submissions.length - 1];
   assert.strictEqual(recordedGood.isCorrect, true);
   assert.ok(!('flag' in recordedGood), 'Submission records must not retain even a correct flag value');
-  console.log('✔ Test 16 passed: Missing SLA awards nothing; flags are compared constant-time and never retained.');
+  console.log('✔ Test 16 passed: DOWN awards no defense; flags are compared constant-time and never retained.');
 }
 
 // Test 17: R29 — exportState strips live credentials: team tokens and
@@ -258,6 +272,37 @@ console.log('✔ Test 13 passed: Time-series score curve SVG rendered and 2D sol
   assert.ok(team1.token && team1.token.startsWith('tk_'), 'Live engine must keep the team token in memory');
   assert.ok(engine.challenges.get('web-sqli').defaultFlag, 'Live engine must keep the defaultFlag in memory');
   console.log('✔ Test 17 passed: exportState strips team tokens and challenge default flags.');
+}
+
+// Test 18: operator registration validation — bounded, fail-closed,
+// with machine-readable error codes for the web route's 400/409 split.
+{
+  const eng3 = new TournamentEngine({ id: 'reg-probe', title: 'Registration probe' });
+  const expectCode = (input, code, label) => {
+    assert.throws(
+      () => eng3.registerTeam(input),
+      (err) => err.code === code,
+      `${label} must throw ${code}`
+    );
+  };
+  expectCode({}, 'TEAM_INVALID', 'Missing name');
+  expectCode({ name: '   ' }, 'TEAM_INVALID', 'Whitespace-only name');
+  expectCode({ name: 'x'.repeat(65) }, 'TEAM_INVALID', 'Overlong name');
+  expectCode({ name: 'Bad\u0007Name' }, 'TEAM_INVALID', 'Control character in name');
+  expectCode({ name: 'Ok', email: 'not-an-email' }, 'TEAM_INVALID', 'Malformed email');
+  expectCode({ name: 'Ok', members: 'alice' }, 'TEAM_INVALID', 'Members not an array');
+  expectCode({ name: 'Ok', members: Array(21).fill('m') }, 'TEAM_INVALID', 'Too many members');
+  expectCode({ name: 'Ok', members: [''] }, 'TEAM_INVALID', 'Empty member name');
+  expectCode({ name: 'Ok', members: ['y'.repeat(65)] }, 'TEAM_INVALID', 'Overlong member name');
+  assert.strictEqual(eng3.teams.size, 0, 'Rejected registrations must not create teams');
+
+  const ok = eng3.registerTeam({ name: '  Trimmed Team  ', email: ' lead@example.com ', members: [' alice ', 'bob'] });
+  assert.strictEqual(ok.name, 'Trimmed Team', 'Name is trimmed');
+  assert.strictEqual(ok.email, 'lead@example.com', 'Email is trimmed');
+  assert.deepStrictEqual(ok.members, ['alice', 'bob'], 'Members are trimmed');
+  assert.ok(ok.token.startsWith('tk_'), 'Token issued at registration');
+  expectCode({ name: 'trimmed team' }, 'TEAM_EXISTS', 'Duplicate name (case-insensitive)');
+  console.log('✔ Test 18 passed: registration validation bounded with TEAM_INVALID/TEAM_EXISTS codes.');
 }
 
 console.log('\n🎉 All Multi-Mode Tournament Engine tests passed successfully!\n');

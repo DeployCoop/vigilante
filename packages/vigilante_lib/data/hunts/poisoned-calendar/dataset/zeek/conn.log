@@ -1,0 +1,21 @@
+#separator \x09
+#set_separator	,
+#empty_field	(empty)
+#unset_field	-
+#path	conn
+#open	2026-12-03-18-00-00
+#fields	ts	uid	id.orig_h	id.orig_p	id.resp_h	id.resp_p	proto	service	duration	orig_bytes	resp_bytes	conn_state	local_orig	local_resp	missed_bytes	history	orig_pkts	orig_ip_bytes	resp_pkts	resp_ip_bytes	tunnel_parents
+#types	time	string	addr	port	addr	port	enum	string	interval	count	count	string	bool	bool	count	string	count	count	count	count	set<string>
+1796320810.150	Ch1a2b3c4d5e6f01	10.20.30.12	41208	10.20.40.10	443	tcp	ssl	0.412	1284	940	SF	-	-	0	ShADadfF	6	1024	5	880	-
+1796320815.260	Ci2b3c4d5e6f7a02	10.20.30.13	38841	10.20.40.20	443	tcp	ssl	0.388	8421	1204	SF	-	-	0	ShADadfF	9	2100	7	1100	-
+1796328011.050	Cj3c4d5e6f7a8b03	10.20.30.15	51022	10.20.40.30	9200	tcp	-	1.204	482233	3102	SF	-	-	0	ShADadfF	120	48200	40	3100	-
+1796328012.400	Ck4d5e6f7a8b9c04	10.20.30.15	51023	10.20.40.30	9200	tcp	-	1.310	511890	2988	SF	-	-	0	ShADadfF	128	51100	38	2900	-
+1796330475.800	Cl5e6f7a8b9c0d05	10.20.30.14	53100	10.20.40.10	443	tcp	ssl	0.512	2210	1844	SF	-	-	0	ShADadfF	8	1800	6	1500	-
+1796330582.118	Cm6f7a8b9c0d1e06	10.20.30.14	53109	{{EXFIL_IP}}	443	tcp	ssl	0.001	0	0	S0	-	-	0	S	1	60	0	0	-
+1796330651.905	Cn7a8b9c0d1e2f07	10.20.30.14	53112	10.20.0.53	53	udp	dns	0.041	92	148	SF	-	-	0	Dd	1	92	1	148	-
+1796330702.420	Co8b9c0d1e2f3a08	10.20.30.14	53118	10.20.0.53	53	udp	dns	0.039	92	148	SF	-	-	0	Dd	1	92	1	148	-
+1796330793.030	Cp9c0d1e2f3a4b09	10.20.30.14	53125	10.20.0.53	53	udp	dns	0.044	92	148	SF	-	-	0	Dd	1	92	1	148	-
+1796330839.545	Cq0d1e2f3a4b5c10	10.20.30.14	53131	10.20.0.53	53	udp	dns	0.038	92	148	SF	-	-	0	Dd	1	92	1	148	-
+1796331612.910	Cr1e2f3a4b5c6d11	10.20.30.13	39902	10.20.40.20	443	tcp	ssl	0.401	1980	1402	SF	-	-	0	ShADadfF	7	1700	5	1200	-
+1796331644.920	Cs2f3a4b5c6d7e12	10.20.30.13	39910	10.20.40.20	443	tcp	ssl	2.104	3120455	2210	SF	-	-	0	ShADadfF	210	3120000	18	2100	-
+#close	2026-12-03-22-00-00

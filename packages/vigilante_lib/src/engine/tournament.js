@@ -28,18 +28,23 @@ export const FIRST_BLOOD_BONUSES = [
   { rank: 3, multiplier: 0.02, label: 'Third Blood (3rd)', badge: '🥉' }
 ];
 
-// M-histories: submissions/solves/tickHistory grew without bound for the
-// life of a tournament, and submitFlag's rate-limit check filtered the
-// entire submissions array per submit (O(n) per submit). Histories are
+// M-histories: submissions/solves grew without bound for the life of a
+// tournament, and submitFlag's rate-limit check filtered the entire
+// submissions array per submit (O(n) per submit). Histories are
 // capped to the most recent entries; rate limiting uses a per-pair
 // timestamp window (see recentSubmissions) instead of the full array.
-// The tick-history cap matches ad-runner.js (both push to the same
-// adState.tickHistory array).
+// The AD tick-history cap lives in ad-runner.js, the single AD scorer.
 export const MAX_SUBMISSIONS = 5000;
 export const MAX_SOLVES = 5000;
-export const MAX_TICK_HISTORY = 500;
 export const SUBMISSION_RATE_LIMIT = 5;
 export const SUBMISSION_RATE_WINDOW_MS = 60000;
+
+// Team registration bounds (registerTeam). Names/members are rendered
+// on scoreboards and persisted; keep them short and control-char free.
+export const TEAM_NAME_MAX_LENGTH = 64;
+export const TEAM_EMAIL_MAX_LENGTH = 254;
+export const TEAM_MEMBERS_MAX = 20;
+export const TEAM_MEMBER_NAME_MAX_LENGTH = 64;
 
 /**
  * Calculates dynamic decay points for a Jeopardy challenge based on total solves
@@ -263,17 +268,64 @@ export class TournamentEngine {
   }
 
   /**
-   * Register a new team with unique API token and dynamic credentials
+   * Register a new team with unique API token and dynamic credentials.
+   * The token is returned to the caller exactly once (here); it is
+   * never persisted — exportState() strips it and the state loaders
+   * strip legacy copies — so a restarted portal cannot re-issue it.
+   * Validation is bounded and fail-closed: this is the operator
+   * registration path (web POST /api/ctf/teams, CLI ctf teams), and
+   * name/members land on scoreboards and in persisted state.
+   * Errors carry a `code`: TEAM_INVALID (400) or TEAM_EXISTS (409).
+   * @param {{ name: string, email?: string|null, members?: string[] }} input
+   * @returns {Object} the new team record, including its one-time token
    */
-  registerTeam({ name, email = null, members = [] }) {
+  registerTeam({ name, email = null, members = [] } = {}) {
+    const invalid = (message) => {
+      const err = new Error(message);
+      err.code = 'TEAM_INVALID';
+      return err;
+    };
     if (!name || typeof name !== 'string') {
-      throw new Error('Valid team name is required');
+      throw invalid('Valid team name is required');
     }
-
     const cleanName = name.trim();
+    if (!cleanName) {
+      throw invalid('Valid team name is required');
+    }
+    if (cleanName.length > TEAM_NAME_MAX_LENGTH) {
+      throw invalid(`Team name must be at most ${TEAM_NAME_MAX_LENGTH} characters`);
+    }
+    if (/[\u0000-\u001f\u007f]/.test(cleanName)) {
+      throw invalid('Team name must not contain control characters');
+    }
+    let cleanEmail = null;
+    if (email !== null && email !== undefined && email !== '') {
+      if (typeof email !== 'string' || email.trim().length > TEAM_EMAIL_MAX_LENGTH ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+        throw invalid('Team email must be a valid email address');
+      }
+      cleanEmail = email.trim();
+    }
+    if (!Array.isArray(members)) {
+      throw invalid('Team members must be an array of names');
+    }
+    if (members.length > TEAM_MEMBERS_MAX) {
+      throw invalid(`Team may have at most ${TEAM_MEMBERS_MAX} members`);
+    }
+    const cleanMembers = members.map((member) => {
+      if (typeof member !== 'string' || !member.trim() ||
+          member.trim().length > TEAM_MEMBER_NAME_MAX_LENGTH ||
+          /[\u0000-\u001f\u007f]/.test(member)) {
+        throw invalid(`Each team member must be a name of at most ${TEAM_MEMBER_NAME_MAX_LENGTH} characters`);
+      }
+      return member.trim();
+    });
+
     for (const team of this.teams.values()) {
       if (team.name.toLowerCase() === cleanName.toLowerCase()) {
-        throw new Error(`Team '${cleanName}' is already registered`);
+        const err = new Error(`Team '${cleanName}' is already registered`);
+        err.code = 'TEAM_EXISTS';
+        throw err;
       }
     }
 
@@ -283,8 +335,8 @@ export class TournamentEngine {
     const newTeam = {
       id: teamId,
       name: cleanName,
-      email,
-      members,
+      email: cleanEmail,
+      members: cleanMembers,
       token: teamToken,
       score: 0,
       jeopardyScore: 0,
@@ -786,55 +838,15 @@ export class TournamentEngine {
     return this.recordCorrectSolve({ team, challenge, now });
   }
 
-  /**
-   * Run one Attack-Defense tick (SLA evaluation, attack flag checks, defense awards)
-   */
-  runAttackDefenseTick({ slaResults = {} } = {}) {
-    this.adState.currentTick += 1;
-    const tick = this.adState.currentTick;
-    const tickData = {
-      tick,
-      timestamp: new Date().toISOString(),
-      events: []
-    };
-
-    const defenseAwardPerService = 10;
-    const slaAwardPerService = 5;
-
-    for (const [teamId, team] of this.teams.entries()) {
-      let teamTickDef = 0;
-      let teamTickSla = 0;
-
-      for (const service of this.adState.services) {
-        // A missing SLA result means the check never ran: it must NOT
-        // award points. Defaulting to true paid 5 SLA + 10 defense
-        // points per service per tick for a check that never happened.
-        const teamSlaPass = slaResults[`${teamId}_${service.id}`] ?? false;
-
-        if (teamSlaPass) {
-          teamTickSla += slaAwardPerService;
-          teamTickDef += defenseAwardPerService;
-        }
-      }
-
-      team.adDefenseScore += teamTickDef;
-      team.adSlaScore += teamTickSla;
-      team.score += teamTickDef + teamTickSla;
-
-      tickData.events.push({
-        teamId,
-        teamName: team.name,
-        defenseEarned: teamTickDef,
-        slaEarned: teamTickSla
-      });
-    }
-
-    this.adState.tickHistory.push(tickData);
-    if (this.adState.tickHistory.length > MAX_TICK_HISTORY) {
-      this.adState.tickHistory.splice(0, this.adState.tickHistory.length - MAX_TICK_HISTORY);
-    }
-    return tickData;
-  }
+  // Attack-Defense scoring lives in exactly one place:
+  // AttackDefenseRunner (engine/ad-runner.js, AD_POINTS table). A second
+  // scorer used to live here (runAttackDefenseTick: +10 defense/+5 SLA,
+  // no attack, no penalties) writing the same adState/team scores as
+  // the runner's +100/−50/−25/+150 table — had both ever run, standings
+  // would double-count at two different rates. It had no production
+  // caller (tests only) and was removed 2026-12-24; do not re-add a
+  // tick here. adState on this engine is the shared record the runner
+  // advances (currentTick, tickHistory).
 
   /**
    * Read a hill's current proof token (organizer / hill-service channel).
