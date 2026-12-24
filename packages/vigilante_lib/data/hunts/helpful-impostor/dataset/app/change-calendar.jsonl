@@ -1,0 +1,5 @@
+{"timestamp": "2026-12-10T17:40:00Z", "ticket": "CHG-204", "actor": "deploybot", "action": "agent-runtime 5.1.0 -> 5.1.1 rollout", "window": "2026-12-11 06:00-07:00 UTC", "approved_by": "priya", "status": "approved"}
+{"timestamp": "2026-12-11T06:19:50Z", "ticket": "CHG-204", "actor": "deploybot", "action": "rollout complete, health verified", "window": "2026-12-11 06:00-07:00 UTC", "approved_by": "priya", "status": "completed"}
+{"timestamp": "2026-12-11T08:58:00Z", "ticket": "OPS-881", "actor": "priya", "action": "manual ledgerbot re-run to clear 3 unreconciled accounts from nightly warning", "window": "2026-12-11 09:00-10:00 UTC", "approved_by": "priya", "status": "approved"}
+{"timestamp": "2026-12-11T09:17:10Z", "ticket": "OPS-881", "actor": "priya", "action": "re-run complete, all accounts reconciled", "window": "2026-12-11 09:00-10:00 UTC", "approved_by": "priya", "status": "completed"}
+{"timestamp": "2026-12-11T09:30:00Z", "ticket": "CHG-207", "actor": "marcus", "action": "contractor build-server access via jump host", "window": "2026-12-11 10:00-12:00 UTC", "approved_by": "priya", "status": "approved"}

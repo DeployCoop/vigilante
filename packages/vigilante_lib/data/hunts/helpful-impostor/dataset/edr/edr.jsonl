@@ -1,0 +1,12 @@
+{"timestamp": "2026-12-11T02:00:05Z", "host": "agent-ledger", "ip": "10.20.30.21", "event": "process_start", "image": "/usr/bin/ledgerbot", "pid": 4102, "user": "svc-ledgerbot", "note": "nightly reconciliation run"}
+{"timestamp": "2026-12-11T02:02:16Z", "host": "agent-ledger", "ip": "10.20.30.21", "event": "process_exit", "image": "/usr/bin/ledgerbot", "pid": 4102, "user": "svc-ledgerbot", "result": "exit 0 (warning: 3 accounts unreconciled)"}
+{"timestamp": "2026-12-11T03:30:04Z", "host": "agent-backup", "ip": "10.20.30.23", "event": "process_start", "image": "/usr/bin/backupbot", "pid": 2877, "user": "svc-backupbot", "note": "nightly backup"}
+{"timestamp": "2026-12-11T03:41:53Z", "host": "agent-backup", "ip": "10.20.30.23", "event": "process_exit", "image": "/usr/bin/backupbot", "pid": 2877, "user": "svc-backupbot", "result": "exit 0"}
+{"timestamp": "2026-12-11T06:12:20Z", "host": "agent-deploy", "ip": "10.20.30.22", "event": "process_start", "image": "/usr/bin/deploybot", "pid": 1930, "user": "svc-deploybot", "note": "CHG-204 runtime rollout"}
+{"timestamp": "2026-12-11T06:19:45Z", "host": "agent-deploy", "ip": "10.20.30.22", "event": "process_exit", "image": "/usr/bin/deploybot", "pid": 1930, "user": "svc-deploybot", "result": "exit 0"}
+{"timestamp": "2026-12-11T09:15:03Z", "host": "agent-ledger", "ip": "10.20.30.21", "event": "process_start", "image": "/usr/bin/ledgerbot", "pid": 4155, "user": "svc-ledgerbot", "note": "manual re-run triggered by priya (OPS-881)"}
+{"timestamp": "2026-12-11T09:17:03Z", "host": "agent-ledger", "ip": "10.20.30.21", "event": "process_exit", "image": "/usr/bin/ledgerbot", "pid": 4155, "user": "svc-ledgerbot", "result": "exit 0"}
+{"timestamp": "2026-12-11T10:02:31Z", "host": "jump-01", "ip": "10.20.30.48", "event": "process_start", "image": "/usr/bin/ssh", "pid": 5521, "user": "marcus", "note": "contractor session to build-01 (CHG-207)"}
+{"timestamp": "2026-12-11T11:20:14Z", "host": "agent-backup", "ip": "10.20.30.23", "event": "process_start", "image": "/usr/bin/backupbot", "pid": 2901, "user": "svc-backupbot", "note": "snapshot verify"}
+{"timestamp": "2026-12-11T11:20:20Z", "host": "agent-backup", "ip": "10.20.30.23", "event": "process_exit", "image": "/usr/bin/backupbot", "pid": 2901, "user": "svc-backupbot", "result": "exit 0"}
+{"timestamp": "2026-12-11T15:00:00Z", "host": "agent-ledger", "ip": "10.20.30.21", "event": "heartbeat", "image": "/usr/bin/edr-agent", "pid": 900, "user": "root", "note": "no alerts in last 24h"}

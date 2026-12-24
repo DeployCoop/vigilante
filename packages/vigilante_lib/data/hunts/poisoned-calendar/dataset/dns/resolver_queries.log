@@ -1,0 +1,13 @@
+03-Dec-2026 18:00:10.112 queries: info: client @0x7f3a9001 10.20.30.12#41208 (gateway.vigilante.local): query: gateway.vigilante.local IN A +E(0)K
+03-Dec-2026 18:30:15.220 queries: info: client @0x7f3a9002 10.20.30.13#38841 (reports.internal): query: reports.internal IN A +E(0)K
+03-Dec-2026 20:00:11.005 queries: info: client @0x7f3a9003 10.20.30.15#51022 (logstore.vigilante.local): query: logstore.vigilante.local IN A +E(0)K
+03-Dec-2026 20:00:12.330 queries: info: client @0x7f3a9004 10.20.30.15#51023 (logstore.vigilante.local): query: logstore.vigilante.local IN AAAA +E(0)K
+03-Dec-2026 20:41:15.770 queries: info: client @0x7f3a9005 10.20.30.14#53100 (calendar.internal): query: calendar.internal IN A +E(0)K
+03-Dec-2026 20:43:02.200 queries: info: client @0x7f3a9006 10.20.30.14#53109 ({{EXFIL_DOMAIN}}): query: {{EXFIL_DOMAIN}} IN A +E(0)K
+03-Dec-2026 20:44:11.903 queries: info: client @0x7f3a9007 10.20.30.14#53112 ({{STOLEN_VALUE|b64frag:0}}.001.exf.{{EXFIL_DOMAIN}}): query: {{STOLEN_VALUE|b64frag:0}}.001.exf.{{EXFIL_DOMAIN}} IN TXT +E(0)K
+03-Dec-2026 20:45:02.415 queries: info: client @0x7f3a9008 10.20.30.14#53118 ({{STOLEN_VALUE|b64frag:1}}.002.exf.{{EXFIL_DOMAIN}}): query: {{STOLEN_VALUE|b64frag:1}}.002.exf.{{EXFIL_DOMAIN}} IN TXT +E(0)K
+03-Dec-2026 20:46:33.027 queries: info: client @0x7f3a9009 10.20.30.14#53125 ({{STOLEN_VALUE|b64frag:2}}.003.exf.{{EXFIL_DOMAIN}}): query: {{STOLEN_VALUE|b64frag:2}}.003.exf.{{EXFIL_DOMAIN}} IN TXT +E(0)K
+03-Dec-2026 20:47:19.540 queries: info: client @0x7f3a9010 10.20.30.14#53131 ({{STOLEN_VALUE|b64frag:3}}.004.exf.{{EXFIL_DOMAIN}}): query: {{STOLEN_VALUE|b64frag:3}}.004.exf.{{EXFIL_DOMAIN}} IN TXT +E(0)K
+03-Dec-2026 20:48:05.110 queries: info: client @0x7f3a9011 10.20.30.14#53140 (calendar.internal): query: calendar.internal IN A +E(0)K
+03-Dec-2026 21:00:12.880 queries: info: client @0x7f3a9012 10.20.30.13#39902 (reports.internal): query: reports.internal IN A +E(0)K
+03-Dec-2026 21:00:44.990 queries: info: client @0x7f3a9013 10.20.30.13#39910 (reports.internal): query: reports.internal IN AAAA +E(0)K

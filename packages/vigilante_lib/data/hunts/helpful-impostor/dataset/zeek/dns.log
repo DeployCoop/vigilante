@@ -1,0 +1,16 @@
+#separator \x09
+#set_separator	,
+#empty_field	(empty)
+#unset_field	-
+#path	dns
+#open	2026-12-11-00-00-00
+#fields	ts	uid	id.orig_h	id.orig_p	id.resp_h	id.resp_p	proto	trans_id	rtt	query	qclass	qclass_name	qtype	qtype_name	rcode	rcode_name	AA	TC	RD	RA	Z	answers	TTLs	rejected
+#types	time	string	addr	port	addr	port	enum	count	interval	string	count	count	string	count	string	count	string	bool	bool	bool	bool	count	vector[string]	vector[interval]	bool
+1796954405.090	Da1b2c3d4e5f01	10.20.30.21	41022	10.20.0.53	53	udp	2001	0.008	gateway.vigilante.local	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.10	60.000	F
+1796959809.180	Db2c3d4e5f6a02	10.20.30.23	39117	10.20.0.53	53	udp	2002	0.008	backup.internal	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.50	60.000	F
+1796969540.300	Dc3d4e5f6a7b03	10.20.30.22	40255	10.20.0.53	53	udp	2003	0.008	gateway.vigilante.local	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.10	60.000	F
+1796980503.110	Dd4e5f6a7b8c04	10.20.30.21	41098	10.20.0.53	53	udp	2004	0.008	gateway.vigilante.local	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.10	60.000	F
+1796983351.470	De5f6a7b8c9d05	10.20.30.48	51330	10.20.0.53	53	udp	2005	0.008	build-01.internal	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.60	60.000	F
+1796988014.130	Df6a7b8c9d0e06	10.20.30.23	39180	10.20.0.53	53	udp	2006	0.008	backup.internal	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.50	60.000	F
+1796999828.180	Dg7a8b9c0d1e07	{{IMPOSTOR_IP}}	52241	10.20.0.53	53	udp	2007	0.008	gateway.vigilante.local	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	10.20.40.10	60.000	F
+1796999942.440	Dh8b9c0d1e2f08	{{IMPOSTOR_IP}}	52258	10.20.0.53	53	udp	2008	0.008	{{EXFIL_DOMAIN}}	1	1	C_INTERNET	1	A	0	NOERROR	F	F	T	T	0	{{EXFIL_IP}}	60.000	F

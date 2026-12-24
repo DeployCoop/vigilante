@@ -14,6 +14,7 @@ process.env.XDG_CONFIG_HOME = tmpXdg;
 const SECRET = 'hunt-test-secret';
 delete process.env.VIGILANTE_CTF_SECRET;
 delete process.env.VIGILANTE_HUNTS_DIR;
+delete process.env.VIGILANTE_HUNT_SEED;
 
 // Strip proxy env vars: the sandbox proxy breaks local test runs.
 for (const v of ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'all_proxy']) {
@@ -28,7 +29,11 @@ const {
   listHuntDatasetFiles,
   readHuntDatasetFile,
   publicHuntMetadata,
-  validateHuntManifest
+  validateHuntManifest,
+  seedHuntManifest,
+  resolveHuntSeed,
+  ensureHuntSeed,
+  getHuntSeedFilePath
 } = await import('../src/engine/hunt.js');
 const {
   TournamentEngine,
@@ -243,5 +248,232 @@ try {
 }
 assert.ok(downloadFailed, 'downloading an unknown hunt must exit non-zero');
 console.log('✔ Test 11 passed: CLI lists, shows, and downloads the dataset — never the manifest.');
+
+// Test 12: seeded IOCs — unseeded is byte-identical canonical; seeded
+// answers and dataset evidence move together (incl. base64 fragments)
+async function servedDataset(huntId, seed) {
+  const out = {};
+  for (const rel of await listHuntDatasetFiles(huntId)) {
+    out[rel] = (await readHuntDatasetFile(huntId, rel, { seed })).content;
+  }
+  return out;
+}
+const unseededManifest = await loadHuntManifest(HUNT_ID, { seed: null });
+for (const [findingId, answer] of Object.entries(CANONICAL)) {
+  assert.strictEqual(
+    unseededManifest.findings.find(f => f.id === findingId).answer, answer,
+    `unseeded answer for ${findingId} must be the canonical value`
+  );
+}
+assert.ok(!('seedTokens' in unseededManifest), 'seeded manifest form must strip seedTokens');
+const unseededFiles = await servedDataset(HUNT_ID, null);
+for (const [rel, content] of Object.entries(unseededFiles)) {
+  assert.ok(!content.includes('{{'), `unseeded ${rel} must contain no placeholders`);
+}
+assert.ok(unseededFiles['dns/resolver_queries.log'].includes('VklHLTd.001.exf.metrics-collector.example'),
+  'unseeded DNS fragments must be the shipped canonical fragments');
+assert.ok(unseededFiles['firewall/firewall.log'].includes('sni=metrics-collector.example'),
+  'unseeded firewall SNI must be the canonical domain');
+assert.ok(unseededFiles['firewall/firewall.log'].includes('dst=198.51.100.77'),
+  'unseeded firewall dst must be the canonical exfil IP');
+
+const SEED_A = 'event-alpha-seed';
+const seededManifest = await loadHuntManifest(HUNT_ID, { seed: SEED_A });
+const seededAnswers = Object.fromEntries(seededManifest.findings.map(f => [f.id, f.answer]));
+assert.notStrictEqual(seededAnswers['exfil-domain'], CANONICAL['exfil-domain'], 'seeded domain must differ from canonical');
+assert.ok(seededAnswers['exfil-domain'].endsWith('.example'), 'seeded domain must stay under .example');
+assert.notStrictEqual(seededAnswers['stolen-value'], CANONICAL['stolen-value'], 'seeded stolen value must differ from canonical');
+assert.match(seededAnswers['stolen-value'], /^VIG-[0-9a-f]{16}$/, 'seeded stolen value must preserve the VIG-<16 hex> format');
+assert.strictEqual(seededAnswers['rogue-agent'], CANONICAL['rogue-agent'], 'unseeded findings keep canonical answers');
+const seededFiles = await servedDataset(HUNT_ID, SEED_A);
+const seededAll = Object.values(seededFiles).join('\n');
+assert.ok(!seededAll.includes('{{'), 'seeded dataset must contain no placeholders');
+assert.ok(!seededAll.includes(CANONICAL['exfil-domain']), 'seeded dataset must not contain the canonical domain');
+assert.ok(!seededAll.includes('198.51.100.77'), 'seeded dataset must not contain the canonical exfil IP');
+assert.ok(seededFiles['firewall/firewall.log'].includes(`sni=${seededAnswers['exfil-domain']}`),
+  'seeded firewall SNI must be the seeded domain (evidence matches answer key)');
+// DNS fragments in the seeded dataset reassemble to the seeded value.
+const fragLabels = [...seededFiles['dns/resolver_queries.log'].matchAll(/\(([A-Za-z0-9+/]+)\.00\d\.exf\./g)].map(m => m[1]);
+assert.strictEqual(fragLabels.length, 4, 'seeded DNS log must carry 4 fragments');
+const reassembled = Buffer.from(fragLabels.join('') + '=', 'base64').toString('utf8');
+assert.strictEqual(reassembled, seededAnswers['stolen-value'],
+  'seeded DNS fragments must reassemble to the seeded stolen value');
+// Engine scores the seeded answer and rejects the canonical one.
+const seededEngine = new TournamentEngine({ secretKey: SECRET });
+seededEngine.registerHunt(seededManifest);
+seededEngine.start({ durationHours: 2 });
+const seededTeam = seededEngine.registerTeam({ name: 'Seeded' });
+const canonicalAttempt = seededEngine.submitHuntAnswer({ teamId: seededTeam.id, huntId: HUNT_ID, findingId: 'exfil-domain', answer: CANONICAL['exfil-domain'] });
+assert.strictEqual(canonicalAttempt.success, false, 'canonical answer must not score under seeding');
+const seededAttempt = seededEngine.submitHuntAnswer({ teamId: seededTeam.id, huntId: HUNT_ID, findingId: 'exfil-domain', answer: seededAnswers['exfil-domain'] });
+assert.strictEqual(seededAttempt.success, true, 'seeded answer must score under seeding');
+console.log('✔ Test 12 passed: unseeded canonical byte-identical; seeded answers + evidence move together, fragments reassemble.');
+
+// Test 13: determinism — same seed identical, different seed different;
+// metadata and exported state leak neither answers nor the seed
+const seededAgain = await loadHuntManifest(HUNT_ID, { seed: SEED_A });
+assert.deepStrictEqual(
+  seededAgain.findings.map(f => f.answer),
+  seededManifest.findings.map(f => f.answer),
+  'same seed must derive identical answers'
+);
+const seededFilesAgain = await servedDataset(HUNT_ID, SEED_A);
+assert.deepStrictEqual(seededFilesAgain, seededFiles, 'same seed must serve identical dataset bytes');
+const otherSeed = await loadHuntManifest(HUNT_ID, { seed: 'event-beta-seed' });
+const otherAnswers = Object.fromEntries(otherSeed.findings.map(f => [f.id, f.answer]));
+assert.notStrictEqual(otherAnswers['exfil-domain'], seededAnswers['exfil-domain'], 'different seeds must derive different domains');
+assert.notStrictEqual(otherAnswers['stolen-value'], seededAnswers['stolen-value'], 'different seeds must derive different stolen values');
+for (const m of [unseededManifest, seededManifest, otherSeed]) {
+  const metaJson = JSON.stringify(publicHuntMetadata(m));
+  for (const f of m.findings) {
+    assert.ok(!metaJson.includes(f.answer), `metadata must not contain answer '${f.answer}'`);
+  }
+  assert.ok(!metaJson.includes('seedToken'), 'metadata must not mention seedTokens');
+}
+const seededStateJson = JSON.stringify(seededEngine.exportState());
+assert.ok(!seededStateJson.includes(SEED_A), 'exported state must not contain the hunt seed');
+for (const answer of Object.values(seededAnswers)) {
+  assert.ok(!seededStateJson.includes(answer), `exported state must not contain seeded answer '${answer}'`);
+}
+await assert.rejects(readHuntDatasetFile(HUNT_ID, 'manifest.json', { seed: SEED_A }), /not served/,
+  'manifest must stay unserved under seeding');
+console.log('✔ Test 13 passed: seeding deterministic per seed, distinct across seeds, no leaks via metadata/state.');
+
+// Test 14: seed-token validation fails closed
+const baseManifest = {
+  id: 'fixture-seeded', title: 'Fixture', difficulty: 'Easy', stars: 1,
+  estimatedMinutes: 5, description: 'Fixture hunt.',
+  findings: [{ id: 'f1', title: 'F1', question: 'Q?', answer: '{{THING}}' }],
+  seedTokens: [{ token: '{{THING}}', kind: 'domain', canonical: 'thing.example' }]
+};
+assert.doesNotThrow(() => validateHuntManifest(baseManifest), 'well-formed seedTokens must validate');
+assert.strictEqual(seedHuntManifest(baseManifest, null).findings[0].answer, 'thing.example');
+assert.throws(
+  () => validateHuntManifest({ ...baseManifest, findings: [{ id: 'f1', title: 'F1', question: 'Is it {{THING}}?', answer: '{{THING}}' }] }),
+  /must not appear in title, description, or finding/,
+  'placeholder in a question must fail validation (would leak the seeded answer)'
+);
+assert.throws(
+  () => validateHuntManifest({ ...baseManifest, findings: [{ id: 'f1', title: 'F1', question: 'Q?', answer: '{{UNDECLARED}}' }] }),
+  /undeclared seedToken/,
+  'undeclared placeholder in an answer must fail validation'
+);
+assert.throws(
+  () => validateHuntManifest({ ...baseManifest, seedTokens: [{ token: '{{THING}}', kind: 'bogus', canonical: 'x' }] }),
+  /kind must be one of/,
+  'unknown seedToken kind must fail validation'
+);
+assert.throws(
+  () => validateHuntManifest({
+    ...baseManifest,
+    findings: [{ id: 'f1', title: 'F1', question: 'Q?', answer: '{{THING}}' }],
+    seedTokens: [{ token: '{{THING}}', kind: 'token', canonical: 'VIG-7f3a9c1e4d2b8065', format: 'VIG-{hex:16}', base64Fragments: [7, 8, 7, 4] }]
+  }),
+  /base64Fragments must be positive lengths summing/,
+  'fragment lengths not summing to the stripped base64 length must fail validation'
+);
+console.log('✔ Test 14 passed: seed-token validation fails closed on leaks, typos, and bad fragment layouts.');
+
+// Test 15: second scenario — The Helpful Impostor, unseeded + seeded
+const impostorMeta = hunts.find(h => h.id === 'helpful-impostor');
+assert.ok(impostorMeta, 'listHunts must include helpful-impostor');
+assert.strictEqual(impostorMeta.title, 'The Helpful Impostor');
+assert.strictEqual(impostorMeta.stars, 3);
+assert.strictEqual(impostorMeta.findings.length, 5);
+const impostorCanonical = {
+  'impersonated-agent': 'ledgerbot',
+  'impostor-source': '10.20.30.147',
+  'first-anomalous-action': 'export_payroll',
+  'exfiltrated-value': 'PAY-9c41d7e2b806',
+  'the-tell': 'api_key'
+};
+const impostorUnseeded = await loadHuntManifest('helpful-impostor', { seed: null });
+for (const [findingId, answer] of Object.entries(impostorCanonical)) {
+  assert.strictEqual(
+    impostorUnseeded.findings.find(f => f.id === findingId).answer, answer,
+    `unseeded impostor answer for ${findingId} must be canonical`
+  );
+}
+const impostorFiles = await servedDataset('helpful-impostor', null);
+assert.ok(Object.keys(impostorFiles).length >= 15, 'impostor dataset must be a full dataset');
+for (const [rel, content] of Object.entries(impostorFiles)) {
+  assert.ok(!content.includes('{{'), `unseeded impostor ${rel} must contain no placeholders`);
+}
+assert.ok(impostorFiles['app/agent-gateway.jsonl'].includes('"agent_ip": "10.20.30.147"'),
+  'unseeded impostor session must show the canonical source IP');
+const impostorSeeded = await loadHuntManifest('helpful-impostor', { seed: SEED_A });
+const impostorSeededAnswers = Object.fromEntries(impostorSeeded.findings.map(f => [f.id, f.answer]));
+assert.notStrictEqual(impostorSeededAnswers['impostor-source'], impostorCanonical['impostor-source'],
+  'seeded impostor IP must differ from canonical');
+const seededOctet = Number(impostorSeededAnswers['impostor-source'].split('.')[3]);
+assert.ok(impostorSeededAnswers['impostor-source'].startsWith('10.20.30.') && seededOctet >= 100 && seededOctet <= 250,
+  'seeded impostor IP must stay in the contractor DHCP pool range');
+assert.match(impostorSeededAnswers['exfiltrated-value'], /^PAY-[0-9a-f]{12}$/,
+  'seeded exfiltrated value must preserve the PAY-<12 hex> format');
+const impostorSeededFiles = await servedDataset('helpful-impostor', SEED_A);
+const impostorSeededAll = Object.values(impostorSeededFiles).join('\n');
+assert.ok(!impostorSeededAll.includes('{{'), 'seeded impostor dataset must contain no placeholders');
+assert.ok(!impostorSeededAll.includes('10.20.30.147'), 'seeded impostor dataset must not contain the canonical IP');
+assert.ok(impostorSeededFiles['app/agent-gateway.jsonl'].includes(`"agent_ip": "${impostorSeededAnswers['impostor-source']}"`),
+  'seeded impostor session must show the seeded source IP');
+assert.ok(impostorSeededFiles['app/agent-gateway.jsonl'].includes(impostorSeededAnswers['exfiltrated-value']),
+  'seeded gateway log must carry the seeded exfiltrated value');
+const impostorMetaJson = JSON.stringify(publicHuntMetadata(impostorSeeded));
+for (const answer of Object.values(impostorSeededAnswers)) {
+  assert.ok(!impostorMetaJson.includes(answer), `impostor metadata must not contain seeded answer '${answer}'`);
+}
+console.log('✔ Test 15 passed: Helpful Impostor lists, canonical unseeded, seeded IOCs coherent across dataset.');
+
+// Test 16: seed resolution — env wins, empty env forces unseeded,
+// sidecar persists once and every surface (incl. CLI download) inherits
+process.env.VIGILANTE_HUNT_SEED = SEED_A;
+try {
+  assert.strictEqual(resolveHuntSeed(), SEED_A, 'env seed must win resolution');
+  const envManifest = await loadHuntManifest(HUNT_ID);
+  assert.strictEqual(
+    envManifest.findings.find(f => f.id === 'exfil-domain').answer,
+    seededAnswers['exfil-domain'],
+    'env-seeded load must derive the same answers as explicit seed'
+  );
+  // CLI download inherits seeding through hunt.js (bin/vigilante.js
+  // serves dataset files via readHuntDatasetFile).
+  const cliSeedTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vigilante-hunt-cli-seed-'));
+  execFileSync('node', [cliBin, 'ctf', 'hunts', 'download', 'poisoned-calendar', '--output', './hunt-dl'],
+    { encoding: 'utf8', env: { ...cliEnv, VIGILANTE_HUNT_SEED: SEED_A }, cwd: cliSeedTmp, input: '' });
+  const downloadedFirewall = fs.readFileSync(path.join(cliSeedTmp, 'hunt-dl', 'firewall', 'firewall.log'), 'utf8');
+  assert.ok(downloadedFirewall.includes(`sni=${seededAnswers['exfil-domain']}`),
+    'CLI download must serve the seeded dataset');
+  assert.ok(!downloadedFirewall.includes(CANONICAL['exfil-domain']),
+    'CLI download must not serve canonical IOCs under seeding');
+} finally {
+  delete process.env.VIGILANTE_HUNT_SEED;
+}
+const ensured = ensureHuntSeed();
+assert.ok(typeof ensured === 'string' && ensured.length >= 32, 'ensureHuntSeed must generate a seed');
+assert.strictEqual(ensureHuntSeed(), ensured, 'ensureHuntSeed must be stable across calls');
+assert.strictEqual(resolveHuntSeed(), ensured, 'sidecar seed must resolve after ensure');
+const seedFileMode = fs.statSync(getHuntSeedFilePath()).mode & 0o777;
+assert.strictEqual(seedFileMode, 0o600, 'seed sidecar must be 0600');
+const sidecarManifest = await loadHuntManifest(HUNT_ID);
+assert.notStrictEqual(
+  sidecarManifest.findings.find(f => f.id === 'exfil-domain').answer,
+  CANONICAL['exfil-domain'],
+  'sidecar-seeded load must derive non-canonical answers'
+);
+process.env.VIGILANTE_HUNT_SEED = '';
+try {
+  assert.strictEqual(resolveHuntSeed(), null, 'empty env seed must force unseeded over the sidecar');
+  const forced = await loadHuntManifest(HUNT_ID);
+  assert.strictEqual(
+    forced.findings.find(f => f.id === 'exfil-domain').answer,
+    CANONICAL['exfil-domain'],
+    'forced-unseeded load must return canonical answers'
+  );
+} finally {
+  delete process.env.VIGILANTE_HUNT_SEED;
+  fs.rmSync(getHuntSeedFilePath(), { force: true });
+}
+assert.strictEqual(resolveHuntSeed(), null, 'no env and no sidecar must resolve unseeded');
+console.log('✔ Test 16 passed: seed resolution env > sidecar > unseeded; CLI download inherits seeding.');
 
 console.log('\n✅ All hunt tests passed.');

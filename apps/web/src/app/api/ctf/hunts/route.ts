@@ -23,6 +23,11 @@ export const dynamic = 'force-dynamic';
  * dataset/ directory (the manifest lives outside it) and refuses the
  * manifest by name. A request for the manifest, or for any path escaping
  * the dataset directory, is answered 404 like any other missing file.
+ *
+ * Seeded IOCs: dataset contents are substituted with the event's hunt
+ * seed inside hunt.js (same resolution the answer key uses), so served
+ * evidence always matches the answers in force. The seed itself is
+ * never part of any response.
  */
 export async function GET(req: NextRequest) {
   const denied = await authorizeRequest(req, 'ctf:read');

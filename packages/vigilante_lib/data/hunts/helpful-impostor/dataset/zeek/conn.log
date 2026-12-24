@@ -1,0 +1,17 @@
+#separator \x09
+#set_separator	,
+#empty_field	(empty)
+#unset_field	-
+#path	conn
+#open	2026-12-11-00-00-00
+#fields	ts	uid	id.orig_h	id.orig_p	id.resp_h	id.resp_p	proto	service	duration	orig_bytes	resp_bytes	conn_state	local_orig	local_resp	missed_bytes	history	orig_pkts	orig_ip_bytes	resp_pkts	resp_ip_bytes	tunnel_parents
+#types	time	string	addr	port	addr	port	enum	string	interval	count	count	string	bool	bool	count	string	count	count	count	count	set<string>
+1796954405.120	Ca1b2c3d4e5f01	10.20.30.21	41022	10.20.40.10	443	tcp	ssl	131.000	3120	2411	SF	-	-	0	ShADadFf	10	3520	9	2771	-
+1796959809.210	Cb2c3d4e5f6a02	10.20.30.23	39117	10.20.40.50	443	tcp	ssl	703.000	891204736	98213	SF	-	-	0	ShADadFf	10	891205136	9	98573	-
+1796969540.330	Cc3d4e5f6a7b03	10.20.30.22	40255	10.20.40.10	443	tcp	ssl	445.000	4211	3902	SF	-	-	0	ShADadFf	10	4611	9	4262	-
+1796980503.140	Cd4e5f6a7b8c04	10.20.30.21	41098	10.20.40.10	443	tcp	ssl	120.000	2987	2305	SF	-	-	0	ShADadFf	10	3387	9	2665	-
+1796983351.500	Ce5f6a7b8c9d05	10.20.30.48	51330	10.20.40.60	22	tcp	ssh	5400.000	184220	902114	SF	-	-	0	ShADadFf	10	184620	9	902474	-
+1796988014.160	Cf6a7b8c9d0e06	10.20.30.23	39180	10.20.40.50	443	tcp	ssl	6.000	1204	3110	SF	-	-	0	ShADadFf	10	1604	9	3470	-
+1796999828.210	Cg7a8b9c0d1e07	{{IMPOSTOR_IP}}	52241	10.20.40.10	443	tcp	ssl	124.000	5210	6102	SF	-	-	0	ShADadFf	10	5610	9	6462	-
+1796999942.440	Ch8b9c0d1e2f08	{{IMPOSTOR_IP}}	52258	10.20.0.53	53	udp	dns	0.012	88	132	SF	-	-	0	ShADadFf	10	488	9	492	-
+1796999950.320	Ci9c0d1e2f3a09	{{IMPOSTOR_IP}}	52261	{{EXFIL_IP}}	443	tcp	ssl	1.840	49152	612	SF	-	-	0	ShADadFf	10	49552	9	972	-

@@ -1,0 +1,15 @@
+Change ticket CHG-204
+=====================
+Requested by: deploybot (platform automation)
+Approved by: priya
+Window: 2026-12-11 06:00-07:00 UTC
+
+Summary: agent-runtime 5.1.0 -> 5.1.1 patch rollout to the three agent
+hosts (agent-ledger, agent-deploy, agent-backup). Patch release:
+dependency updates only, no behaviour change, no new tools, no new
+network destinations.
+
+Rollback: redeploy 5.1.0 from the internal artifact store.
+
+Completion note (06:19 UTC): rollout finished, health verified on all
+three hosts. No action required.
