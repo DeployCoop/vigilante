@@ -106,22 +106,25 @@ export class WazuhModule extends BaseModule {
       clusterName,
       onLog
     });
+    try {
+      const helmArgs = [
+        'upgrade', '--install', releaseName, chartPath,
+        '--version', WAZUH_CHART_VERSION,
+        '--namespace', targetNamespace,
+        ...valuesArgs,
+        '--set', `ingress.hosts[0].host=${ingressHost}`,
+        '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
+        '--set', `ingress.tls[0].hosts[0]=${ingressHost}`,
+        // R06: the API password is generated at install (no hash coupling,
+        // so it can be random); --set comes after the -f values so it wins
+        // over the empty default in the values files.
+        '--set', `credentials.apiPassword=${await resolveWazuhApiPassword()}`
+      ];
 
-    const helmArgs = [
-      'upgrade', '--install', releaseName, chartPath,
-      '--version', WAZUH_CHART_VERSION,
-      '--namespace', targetNamespace,
-      ...valuesArgs,
-      '--set', `ingress.hosts[0].host=${ingressHost}`,
-      '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`,
-      // R06: the API password is generated at install (no hash coupling,
-      // so it can be random); --set comes after the -f values so it wins
-      // over the empty default in the values files.
-      '--set', `credentials.apiPassword=${await resolveWazuhApiPassword()}`
-    ];
-
-    await execStream('helm', helmArgs, { onLog });
+      await execStream('helm', helmArgs, { onLog });
+    } finally {
+      await valuesArgs.cleanup();
+    }
 
     if (onLog) {
       onLog(`[wazuh] Successfully deployed Wazuh in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);

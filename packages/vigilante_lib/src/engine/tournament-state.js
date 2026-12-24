@@ -4,6 +4,7 @@ import { TournamentEngine, TOURNAMENT_STATES } from './tournament.js';
 import { CHALLENGE_TEMPLATES } from './kctf.js';
 import { buildAiCtfChallengeCatalog } from './redairange.js';
 import { listHunts, loadHuntManifest } from './hunt.js';
+import { listDetectionChallenges, loadDetectionChallenge } from './detection.js';
 import { getVigilanteConfigDir } from './config.js';
 
 /**
@@ -83,6 +84,22 @@ async function seedHunts(engine) {
   }
 }
 
+async function seedDetections(engine) {
+  let metas;
+  try {
+    metas = await listDetectionChallenges();
+  } catch {
+    return;
+  }
+  for (const meta of metas) {
+    try {
+      engine.registerDetectionChallenge(await loadDetectionChallenge(meta.id));
+    } catch {
+      // Skip a detection challenge whose definition cannot load.
+    }
+  }
+}
+
 export async function loadTournamentEngineFromDisk() {
   let raw;
   try {
@@ -107,6 +124,7 @@ export async function loadTournamentEngineFromDisk() {
   });
   seedChallenges(engine);
   await seedHunts(engine);
+  await seedDetections(engine);
 
   if (Object.values(TOURNAMENT_STATES).includes(saved.state)) {
     engine.state = saved.state;

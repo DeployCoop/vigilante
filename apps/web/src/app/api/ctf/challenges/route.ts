@@ -2,6 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { CHALLENGE_TEMPLATES, CHALLENGE_CATEGORIES } from 'vigilante_lib/engine/kctf.js';
 import { AI_CTF_CATEGORY, buildAiCtfChallengeCatalog } from 'vigilante_lib/engine/redairange.js';
 import { requireCtfFlagSecret } from 'vigilante_lib/engine/config.js';
+import {
+  DETECTION_RULE_MAX_BYTES,
+  listDetectionChallenges
+} from 'vigilante_lib/engine/detection.js';
 import { authorizeRequest, checkPermission, resolveAuthzContext } from '@/lib/authz';
 import { getTournamentEngine, persistTournamentState, type ChallengeTemplateView } from '@/lib/ctf-tournament-server';
 import { publicErrorMessage } from '@/lib/envelope';
@@ -69,11 +73,33 @@ export async function GET(req: NextRequest) {
       };
     });
 
+    const detections = (await listDetectionChallenges()).map(detection => {
+      const chalState = engine.challenges.get(detection.challengeId);
+      return {
+        ...detection,
+        currentPoints: chalState?.currentPoints || detection.points,
+        solvesCount: chalState?.solvesCount || 0,
+        firstBlood: chalState?.firstBlood || null,
+        solved: team ? team.solves.includes(detection.challengeId) : false
+      };
+    });
+
     return NextResponse.json({
       success: true,
-      categories: [...CHALLENGE_CATEGORIES, AI_CTF_CATEGORY],
+      categories: [
+        ...CHALLENGE_CATEGORIES,
+        AI_CTF_CATEGORY,
+        {
+          id: 'detection',
+          name: 'Detection Rules',
+          icon: '🛡️',
+          color: 'emerald',
+          description: 'Sigma-subset rules graded against held-out synthetic telemetry'
+        }
+      ],
       challengesCount: enrichedChallenges.length,
       challenges: enrichedChallenges,
+      detections,
       tournament: {
         id: engine.id,
         title: engine.title,
@@ -96,7 +122,7 @@ export async function POST(req: NextRequest) {
   try {
     const authContext = await resolveAuthzContext(req);
     const body = await req.json().catch(() => ({}));
-    const { challengeId, flag, answer } = body;
+    const { challengeId, flag, answer, rule } = body;
     const requestedTeamId = typeof body.teamId === 'string' ? body.teamId.trim() : '';
     const requestedTeamName = typeof body.teamName === 'string' ? body.teamName.trim() : '';
 
@@ -162,7 +188,35 @@ export async function POST(req: NextRequest) {
 
     const challenge = engine.challenges.get(challengeId);
     let result;
-    if (challenge?.kind === 'hunt') {
+    if (challenge?.kind === 'hunt-response') {
+      // Response actions are scored only via server-side verification
+      // (/api/ctf/hunts/response); a flag/answer here must never score one.
+      return NextResponse.json(
+        { success: false, error: 'Hunt response actions are verified server-side, not submitted as flags' },
+        { status: 400 }
+      );
+    } else if (challenge?.kind === 'detection') {
+      // Detection challenges accept Sigma-subset YAML, graded server-side
+      // against held-out events. The response carries aggregate feedback
+      // only; held-out events never leave the engine.
+      if (typeof rule !== 'string' || !rule.trim()) {
+        return NextResponse.json(
+          { success: false, error: 'A Sigma YAML rule is required for detection challenges' },
+          { status: 400 }
+        );
+      }
+      if (Buffer.byteLength(rule, 'utf8') > DETECTION_RULE_MAX_BYTES) {
+        return NextResponse.json(
+          { success: false, error: `Rule exceeds the ${DETECTION_RULE_MAX_BYTES}-byte limit` },
+          { status: 413 }
+        );
+      }
+      result = engine.submitDetectionRule({
+        teamId: team.id,
+        challengeId,
+        rule
+      });
+    } else if (challenge?.kind === 'hunt') {
       // Hunt findings accept answers, not flags. huntId/findingId come
       // from the engine's challenge record, never from the client body —
       // a caller cannot point a flag challenge at hunt verification or

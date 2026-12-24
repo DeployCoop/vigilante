@@ -244,60 +244,62 @@ export class VigilLocalModule extends BaseModule {
       clusterName,
       onLog
     });
-
-    let ldapPrep = { enabled: false, helmValuesFile: null, cleanup: async () => {} };
-    if (!options?.skipLdapSync) {
-      ldapPrep = await prepareVigilSocLdapPreHelm({
-        namespace: targetNamespace,
-        releaseName,
-        ingressHost,
-        tlsSecretName: targetTlsSecret,
-        certPath,
-        clusterName,
-        provider: resolvedProvider,
-        onLog
-      });
-    }
-
-    // 5. Execute Helm install / upgrade from local chart directory
     try {
-      const vigilArgs = [
-        'upgrade', '--install', releaseName, vigilChartPath,
-        '--namespace', targetNamespace,
-      '--kube-context', kubeContext,
-        '--timeout', options?.timeout || '10m',
-        ...vigilValuesArgs,
-        ...(ldapPrep.enabled && ldapPrep.helmValuesFile ? ['-f', ldapPrep.helmValuesFile] : [])
-      ];
-      await execStream('helm', vigilArgs, { onLog, env: kubeEnv });
+      let ldapPrep = { enabled: false, helmValuesFile: null, cleanup: async () => {} };
+      if (!options?.skipLdapSync) {
+        ldapPrep = await prepareVigilSocLdapPreHelm({
+          namespace: targetNamespace,
+          releaseName,
+          ingressHost,
+          tlsSecretName: targetTlsSecret,
+          certPath,
+          clusterName,
+          provider: resolvedProvider,
+          onLog
+        });
+      }
 
-      if (onLog) onLog(`[vigil-local] Successfully deployed Vigil AI SOC (Local) in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
+      // 5. Execute Helm install / upgrade from local chart directory
+      try {
+        const vigilArgs = [
+          'upgrade', '--install', releaseName, vigilChartPath,
+          '--namespace', targetNamespace,
+        '--kube-context', kubeContext,
+          '--timeout', options?.timeout || '10m',
+          ...vigilValuesArgs,
+          ...(ldapPrep.enabled && ldapPrep.helmValuesFile ? ['-f', ldapPrep.helmValuesFile] : [])
+        ];
+        await execStream('helm', vigilArgs, { onLog, env: kubeEnv });
 
-      if (ldapPrep.enabled) {
-        try {
-          await finalizeVigilSocLdapPostHelm({
-            namespace: targetNamespace,
-            releaseName,
-            ingressHost,
-            domain,
-            clusterName,
-            provider: resolvedProvider,
-            ldapCfg: ldapPrep.ldapCfg,
-            podLdapTarget: ldapPrep.podLdapTarget,
-            onLog
-          });
-        } catch (ldapErr) {
-          if (options?.strictLdapSync) {
-            throw ldapErr;
-          }
-          if (onLog) {
-            onLog(`[vigil-local] Warning: Vigil OpenLDAP/SCIM sync failed (${ldapErr.message}); Helm release remains healthy.`);
+        if (onLog) onLog(`[vigil-local] Successfully deployed Vigil AI SOC (Local) in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
+
+        if (ldapPrep.enabled) {
+          try {
+            await finalizeVigilSocLdapPostHelm({
+              namespace: targetNamespace,
+              releaseName,
+              ingressHost,
+              domain,
+              clusterName,
+              provider: resolvedProvider,
+              ldapCfg: ldapPrep.ldapCfg,
+              podLdapTarget: ldapPrep.podLdapTarget,
+              onLog
+            });
+          } catch (ldapErr) {
+            if (options?.strictLdapSync) {
+              throw ldapErr;
+            }
+            if (onLog) {
+              onLog(`[vigil-local] Warning: Vigil OpenLDAP/SCIM sync failed (${ldapErr.message}); Helm release remains healthy.`);
+            }
           }
         }
+      } finally {
+        await ldapPrep.cleanup();
       }
     } finally {
-      await fs.rm(secretsOverrideDir, { recursive: true, force: true });
-      await ldapPrep.cleanup();
+      await vigilValuesArgs.cleanup();
     }
   }
 

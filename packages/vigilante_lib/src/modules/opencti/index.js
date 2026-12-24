@@ -179,45 +179,48 @@ export class OpenCtiModule extends BaseModule {
       clusterName,
       onLog
     });
-
-    // Secrets travel via a 0600 --values file, never --set (RosieVilla
-    // R05): --set values are visible in `ps` and land in the exec log and
-    // error messages. The file is removed in the finally below whether
-    // the install succeeds or fails. YAML double-quoted strings accept
-    // JSON escaping, so JSON.stringify is a safe quoter for any value.
-    const secretsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-opencti-secrets-'));
-    const secretsFile = path.join(secretsDir, 'secrets.yaml');
-    await fs.writeFile(
-      secretsFile,
-      [
-        'secrets:',
-        `  adminPassword: ${JSON.stringify(credentials.adminPassword)}`,
-        `  adminToken: ${JSON.stringify(credentials.adminToken)}`,
-        `  rabbitmqPassword: ${JSON.stringify(credentials.rabbitmqPassword)}`,
-        `  minioPassword: ${JSON.stringify(credentials.minioPassword)}`,
-        `  redisPassword: ${JSON.stringify(credentials.redisPassword)}`
-      ].join('\n') + '\n',
-      { mode: 0o600 }
-    );
-
-    // --version pins the chart (R44): the module version tracks the chart
-    // version (both 0.1.0; test-modules.js Test 10 locks the invariant).
-    const helmArgs = [
-      'upgrade', '--install', '--wait', '--timeout', options?.timeout || '15m',
-      '--version', this.version,
-      releaseName, chartPath,
-      '--namespace', targetNamespace,
-      ...valuesArgs,
-      '--values', secretsFile,
-      '--set', `ingress.hosts[0].host=${ingressHost}`,
-      '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
-    ];
-
     try {
-      await execStream('helm', helmArgs, { onLog, env: getKubeExecutionEnv() });
+      // Secrets travel via a 0600 --values file, never --set (RosieVilla
+      // R05): --set values are visible in `ps` and land in the exec log and
+      // error messages. The file is removed in the finally below whether
+      // the install succeeds or fails. YAML double-quoted strings accept
+      // JSON escaping, so JSON.stringify is a safe quoter for any value.
+      const secretsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-opencti-secrets-'));
+      const secretsFile = path.join(secretsDir, 'secrets.yaml');
+      await fs.writeFile(
+        secretsFile,
+        [
+          'secrets:',
+          `  adminPassword: ${JSON.stringify(credentials.adminPassword)}`,
+          `  adminToken: ${JSON.stringify(credentials.adminToken)}`,
+          `  rabbitmqPassword: ${JSON.stringify(credentials.rabbitmqPassword)}`,
+          `  minioPassword: ${JSON.stringify(credentials.minioPassword)}`,
+          `  redisPassword: ${JSON.stringify(credentials.redisPassword)}`
+        ].join('\n') + '\n',
+        { mode: 0o600 }
+      );
+
+      // --version pins the chart (R44): the module version tracks the chart
+      // version (both 0.1.0; test-modules.js Test 10 locks the invariant).
+      const helmArgs = [
+        'upgrade', '--install', '--wait', '--timeout', options?.timeout || '15m',
+        '--version', this.version,
+        releaseName, chartPath,
+        '--namespace', targetNamespace,
+        ...valuesArgs,
+        '--values', secretsFile,
+        '--set', `ingress.hosts[0].host=${ingressHost}`,
+        '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
+        '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+      ];
+
+      try {
+        await execStream('helm', helmArgs, { onLog, env: getKubeExecutionEnv() });
+      } finally {
+        await fs.rm(secretsDir, { recursive: true, force: true });
+      }
     } finally {
-      await fs.rm(secretsDir, { recursive: true, force: true });
+      await valuesArgs.cleanup();
     }
 
     if (onLog) {

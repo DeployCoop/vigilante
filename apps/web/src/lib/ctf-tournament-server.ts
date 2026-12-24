@@ -5,6 +5,10 @@ import { TournamentEngine, TOURNAMENT_STATES } from 'vigilante_lib/engine/tourna
 import { publicChallengeTemplates } from 'vigilante_lib/engine/kctf.js';
 import { writeTournamentStateFile } from 'vigilante_lib/engine/tournament-state.js';
 import { ensureHuntSeed, listHunts, loadHuntManifest } from 'vigilante_lib/engine/hunt.js';
+import {
+  listDetectionChallenges,
+  loadDetectionChallenge
+} from 'vigilante_lib/engine/detection.js';
 import { buildAiCtfChallengeCatalog } from 'vigilante_lib/engine/redairange.js';
 import { getVigilanteConfigDir, resolveCtfFlagSecret } from 'vigilante_lib/engine/config.js';
 import { errorMessage } from '@/lib/envelope';
@@ -102,6 +106,18 @@ export async function getTournamentEngine(): Promise<TournamentEngine> {
       engine.registerHunt(await loadHuntManifest(meta.id));
     } catch (err) {
       console.warn('[tournament] Could not load hunt', meta.id, errorMessage(err));
+    }
+  }
+
+  // Seed detection-rule challenges. Definitions (including held-out
+  // events) stay server-side in the engine; only public metadata is
+  // served by the challenges route. Registration runs before state
+  // restore so saved solve counts restore by challenge id.
+  for (const meta of await listDetectionChallenges()) {
+    try {
+      engine.registerDetectionChallenge(await loadDetectionChallenge(meta.id));
+    } catch (err) {
+      console.warn('[tournament] Could not load detection challenge', meta.id, errorMessage(err));
     }
   }
 

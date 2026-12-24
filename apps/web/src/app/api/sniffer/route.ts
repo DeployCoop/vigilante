@@ -6,10 +6,6 @@ import {
   generateSyntheticPacketStream,
   exportToPcap
 } from 'vigilante_lib/engine/sniffer.js';
-import path from 'node:path';
-import fs from 'node:fs/promises';
-import crypto from 'node:crypto';
-import { getVigilantePcapDir } from 'vigilante_lib/engine/config.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
 import { readJsonBodyWithLimit, clampCount } from '@/lib/request-body';
@@ -28,61 +24,49 @@ export async function GET(request: Request) {
     const count = clampCount(searchParams.get('count'), 15, 1, 500);
 
     const buffers = generateSyntheticPacketStream(count);
-    const rawPackets = buffers.map((buf: Buffer, idx: number) => {
-      const pkt = dissectFullPacket(buf, idx + 1);
-      const hexDump = formatHexDump(buf);
-      
-      // Clean up Buffers for JSON serialization
+    const dissected = buffers.map((buf: Buffer, idx: number) => ({
+      pkt: dissectFullPacket(buf, idx + 1),
+      hexDump: formatHexDump(buf)
+    }));
+    const filtered = filter
+      ? dissected.filter(({ pkt }) => filterPacket(pkt, filter))
+      : dissected;
+    const packets = filtered.map(({ pkt, hexDump }) => {
+      const eth = pkt.layers.ethernet;
+      const ip = pkt.layers.ip;
+      const transport = pkt.layers.transport;
+      const isTcp = ip?.protocol === 6;
+      const isUdp = ip?.protocol === 17;
       return {
-        id: pkt.id,
-        index: pkt.id,
+        id: pkt.index,
+        index: pkt.index,
         timestamp: pkt.timestamp,
+        timestampSource: pkt.timestampSource,
         src: pkt.src,
         dst: pkt.dst,
         protocol: pkt.protocol,
         length: pkt.length,
-        info: pkt.info,
-        ethernet: {
-          srcMac: pkt.ethernet?.srcMac,
-          dstMac: pkt.ethernet?.dstMac,
-          typeName: pkt.ethernet?.typeName
-        },
-        ip: pkt.ip ? {
-          srcIp: pkt.ip.srcIp,
-          dstIp: pkt.ip.dstIp,
-          protocolName: pkt.ip.protocolName,
-          ttl: pkt.ip.ttl
-        } : null,
-        tcp: pkt.tcp ? {
-          srcPort: pkt.tcp.srcPort,
-          dstPort: pkt.tcp.dstPort,
-          flags: pkt.tcp.flags,
-          seqNumber: pkt.tcp.seqNumber,
-          ackNumber: pkt.tcp.ackNumber
-        } : null,
-        udp: pkt.udp ? {
-          srcPort: pkt.udp.srcPort,
-          dstPort: pkt.udp.dstPort,
-          length: pkt.udp.length
-        } : null,
-        dns: pkt.dns,
-        tls: pkt.tls,
+        info: pkt.summary,
+        malformed: pkt.malformed,
+        synthetic: true,
+        runner: 'none',
+        ethernet: eth ? { srcMac: eth.srcMac, dstMac: eth.dstMac, typeName: eth.typeName } : null,
+        ip: ip ? { srcIp: ip.srcIp, dstIp: ip.dstIp, protocolName: ip.protoName, ttl: ip.ttl, fragmented: ip.fragmented } : null,
+        tcp: isTcp && transport ? { srcPort: transport.srcPort, dstPort: transport.dstPort, flags: transport.flags, seqNumber: transport.seqNum, ackNumber: transport.ackNum } : null,
+        udp: isUdp && transport ? { srcPort: transport.srcPort, dstPort: transport.dstPort, length: transport.length } : null,
+        dns: pkt.protocol === 'DNS' ? pkt.layers.app : null,
+        tls: pkt.protocol === 'TLS' ? pkt.layers.app : null,
         hexDump
       };
     });
 
-    const filtered = filter ? rawPackets.filter((p) => filterPacket(p, filter)) : rawPackets;
-
     return NextResponse.json({
       success: true,
-      packets: filtered,
-      totalCount: rawPackets.length,
-      // This stream is regenerated from generateSyntheticPacketStream
-      // on every poll: mark it honestly (Rule 4) and stamp the
-      // generation, so the page can tell a fresh stream from the one
-      // its selected packet came from instead of matching by
-      // positional id.
+      packets,
+      totalCount: dissected.length,
+      filteredCount: packets.length,
       synthetic: true,
+      runner: 'none',
       generatedAt: new Date().toISOString()
     });
   } catch (err: unknown) {
@@ -109,24 +93,18 @@ export async function POST(request: Request) {
 
     const buffers = generateSyntheticPacketStream(count);
     const packets = buffers.map((buf: Buffer, i: number) => dissectFullPacket(buf, i + 1));
-    // CDE-16: unpredictable name in the private (0700) pcap dir, not a
-    // guessable /tmp path another local user could pre-create/symlink.
-    // Cap note (CDE-17): telemetry:write is kept deliberately — this
-    // exports synthetic packets only (no live interface capture), and
-    // operator holds telemetry:write but not cluster:write.
-    const pcapDir = getVigilantePcapDir();
-    await fs.mkdir(pcapDir, { recursive: true, mode: 0o700 });
-    await fs.chmod(pcapDir, 0o700).catch(() => {});
-    const pcapPath = path.join(pcapDir, `vigilante-capture-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.pcap`);
-    const bytes = await exportToPcap(packets, pcapPath);
-    await fs.chmod(pcapPath, 0o600).catch(() => {});
+    // Random name in the private pcap dir via the engine (wx/0600);
+    // the .pcap container cannot carry synthetic marking, so the
+    // response marking below is the honest label.
+    const exported = await exportToPcap(packets, null, { returnDetails: true });
 
     return NextResponse.json({
       success: true,
       synthetic: true,
-      pcapPath,
-      bytesWritten: bytes,
-      packetCount: packets.length
+      runner: 'none',
+      pcapPath: exported.filePath,
+      bytesWritten: exported.bytesWritten,
+      packetCount: exported.packetCount
     });
   } catch (err: unknown) {
     return NextResponse.json({ success: false, error: publicErrorMessage(err) }, { status: 500 });

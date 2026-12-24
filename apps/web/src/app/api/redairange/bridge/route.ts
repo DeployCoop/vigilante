@@ -126,12 +126,19 @@ export async function POST(req: NextRequest) {
       await persistTournamentState(engine);
     }
 
-    const isMock = mock || degraded;
+    // B-6: a live provision only seeds the stack (seeded-not-running),
+    // so the record is synthetic even when mock/degraded are false.
+    // Key synthetic/degraded off the record, not just the request.
+    const recordSynthetic = record.synthetic === true;
+    const isMock = mock || degraded || record.status === 'simulated';
+    const isDegraded = degraded || record.status === 'seeded-not-running';
     return NextResponse.json({
       success: true,
       mock: isMock,
-      synthetic: isMock,
-      degraded,
+      synthetic: recordSynthetic || isMock,
+      degraded: isDegraded,
+      status: record.status,
+      runner: record.runner ?? 'none',
       // Never expose the flag or flag-bearing compose YAML over the API
       bridge: redactAiCtfRecord(record)
     });
@@ -147,7 +154,8 @@ export async function DELETE(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const bridgeId = searchParams.get('bridgeId');
-    const mock = searchParams.get('mock') === 'true';
+    // B-17: ?mock=true no longer skips live cleanup (engine ignores
+    // caller mock for live-seeded records); do not forward it.
 
     if (!isSafeId(bridgeId)) {
       return NextResponse.json({ success: false, error: 'bridgeId is required' }, { status: 400 });
@@ -160,8 +168,7 @@ export async function DELETE(req: NextRequest) {
     const result = await teardownBridgedAiChallenge({
       bridgeId,
       clusterName,
-      provider,
-      mock
+      provider
     });
 
     return NextResponse.json(result, { status: result.success ? 200 : 404 });

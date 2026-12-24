@@ -131,25 +131,28 @@ export class RedAiRangeModule extends BaseModule {
       clusterName,
       onLog
     });
+    try {
+      const helmArgs = [
+        'upgrade', '--install', '--wait', '--timeout', options?.timeout || '10m',
+        releaseName, chartPath,
+        '--version', REDAIRANGE_CHART_VERSION,
+        '--namespace', targetNamespace,
+        '--kube-context', kubeContext,
+        ...valuesArgs,
+        // FG-17: privileged DinD is opt-in only. Without the explicit
+        // option the sidecar is forced off, overriding chart/values
+        // defaults; with it, the chart's acknowledge gate is satisfied.
+        '--set', `dind.enabled=${options?.enableDind === true}`,
+        '--set', `dind.acknowledgePrivileged=${options?.enableDind === true}`,
+        '--set', `ingress.hosts[0].host=${ingressHost}`,
+        '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
+        '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+      ];
 
-    const helmArgs = [
-      'upgrade', '--install', '--wait', '--timeout', options?.timeout || '10m',
-      releaseName, chartPath,
-      '--version', REDAIRANGE_CHART_VERSION,
-      '--namespace', targetNamespace,
-      '--kube-context', kubeContext,
-      ...valuesArgs,
-      // FG-17: privileged DinD is opt-in only. Without the explicit
-      // option the sidecar is forced off, overriding chart/values
-      // defaults; with it, the chart's acknowledge gate is satisfied.
-      '--set', `dind.enabled=${options?.enableDind === true}`,
-      '--set', `dind.acknowledgePrivileged=${options?.enableDind === true}`,
-      '--set', `ingress.hosts[0].host=${ingressHost}`,
-      '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-      '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
-    ];
-
-    await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+      await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+    } finally {
+      await valuesArgs.cleanup();
+    }
 
     if (onLog) {
       onLog(`[redairange] Successfully deployed RedAiRange in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);

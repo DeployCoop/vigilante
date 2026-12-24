@@ -331,23 +331,17 @@ async function runTests() {
   }
   // Every template consumption of the three passwords must fail loudly
   // when the value is missing.
-  const bloodhoundAppTemplate = await fs.readFile(path.resolve('src/modules/bloodhound/charts/bloodhound/templates/app-deployment.yaml'), 'utf8');
+  // D: credentials moved into templates/secret.yaml (secretKeyRef in
+  // the workloads), so the required-needles live there now.
+  const bloodhoundSecretTemplate = await fs.readFile(path.resolve('src/modules/bloodhound/charts/bloodhound/templates/secret.yaml'), 'utf8');
   for (const needle of [
     'required "postgres.password is required',
     'required "neo4j.password is required',
     'required "admin.password is required'
   ]) {
-    if (!bloodhoundAppTemplate.includes(needle)) {
-      throw new Error(`app-deployment.yaml must require ${needle}`);
+    if (!bloodhoundSecretTemplate.includes(needle)) {
+      throw new Error(`secret.yaml must require ${needle}`);
     }
-  }
-  const bloodhoundNeo4jTemplate = await fs.readFile(path.resolve('src/modules/bloodhound/charts/bloodhound/templates/neo4j-deployment.yaml'), 'utf8');
-  if (!bloodhoundNeo4jTemplate.includes('required "neo4j.password is required')) {
-    throw new Error('neo4j-deployment.yaml must require neo4j.password');
-  }
-  const bloodhoundPostgresTemplate = await fs.readFile(path.resolve('src/modules/bloodhound/charts/bloodhound/templates/postgres-statefulset.yaml'), 'utf8');
-  if (!bloodhoundPostgresTemplate.includes('required "postgres.password is required')) {
-    throw new Error('postgres-statefulset.yaml must require postgres.password');
   }
   // The module must pass the passwords via a generated --values file,
   // never --set (visible in ps / exec logs).

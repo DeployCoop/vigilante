@@ -108,23 +108,26 @@ export class FlamingoModule extends BaseModule {
       clusterName,
       onLog
     });
+    try {
+      const helmArgs = [
+        'upgrade', '--install', releaseName, chartPath,
+        '--version', FLAMINGO_CHART_VERSION,
+        '--namespace', targetNamespace,
+        '--kube-context', kubeContext,
+        ...valuesArgs,
+        // FG-4: ingress is opt-in (options.enableIngress === true).
+        '--set', `ingress.enabled=${options?.enableIngress === true}`,
+        ...(options?.enableIngress === true ? [
+          '--set', `ingress.hosts[0].host=${ingressHost}`,
+          '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
+          '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+        ] : [])
+      ];
 
-    const helmArgs = [
-      'upgrade', '--install', releaseName, chartPath,
-      '--version', FLAMINGO_CHART_VERSION,
-      '--namespace', targetNamespace,
-      '--kube-context', kubeContext,
-      ...valuesArgs,
-      // FG-4: ingress is opt-in (options.enableIngress === true).
-      '--set', `ingress.enabled=${options?.enableIngress === true}`,
-      ...(options?.enableIngress === true ? [
-        '--set', `ingress.hosts[0].host=${ingressHost}`,
-        '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-        '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
-      ] : [])
-    ];
-
-    await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+      await execStream('helm', helmArgs, { onLog, env: kubeEnv });
+    } finally {
+      await valuesArgs.cleanup();
+    }
 
     if (onLog) {
       onLog(`[flamingo] Successfully deployed Flamingo in namespace '${targetNamespace}'!${options?.enableIngress === true ? ` Ingress: https://${ingressHost}` : ' Ingress disabled (opt-in via options.enableIngress).'}`);
