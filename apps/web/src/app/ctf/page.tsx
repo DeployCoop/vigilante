@@ -156,6 +156,17 @@ export default function CTFArenaPage() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitLoading, setSubmitLoading] = useState<boolean>(false);
 
+  // Operator team-registration state (POST /api/ctf/teams, ctf:manage).
+  // The returned token is shown exactly once — it is not stored
+  // anywhere retrievable, so the operator copies it for the team here.
+  const [regName, setRegName] = useState<string>('');
+  const [regEmail, setRegEmail] = useState<string>('');
+  const [regMembers, setRegMembers] = useState<string>('');
+  const [regResult, setRegResult] = useState<{ teamId: string; teamName: string; token: string } | null>(null);
+  const [regError, setRegError] = useState<string | null>(null);
+  const [regLoading, setRegLoading] = useState<boolean>(false);
+  const [regCopied, setRegCopied] = useState<boolean>(false);
+
   // Socratic Mentor modal state
   const [mentorOpen, setMentorOpen] = useState<boolean>(false);
   const [mentorMode, setMentorMode] = useState<'hint' | 'crash'>('hint');
@@ -223,6 +234,52 @@ export default function CTFArenaPage() {
       setSubmitError('Flag submission failed — could not reach the API');
     } finally {
       setSubmitLoading(false);
+    }
+  };
+
+  const handleRegisterTeam = async () => {
+    if (!regName.trim()) return;
+    setRegLoading(true);
+    setRegResult(null);
+    setRegError(null);
+    setRegCopied(false);
+    try {
+      const members = regMembers.split(',').map((m) => m.trim()).filter(Boolean);
+      const res = await fetch('/api/ctf/teams', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: regName.trim(),
+          email: regEmail.trim() || undefined,
+          members
+        })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setRegResult({ teamId: data.team.id, teamName: data.team.name, token: data.token });
+        setRegName('');
+        setRegEmail('');
+        setRegMembers('');
+        fetchScoreboard();
+      } else if (res.status === 401 || res.status === 403) {
+        setRegError('Registration requires operator permission (ctf:manage).');
+      } else {
+        setRegError(data.error || `Team registration failed (${res.status})`);
+      }
+    } catch {
+      setRegError('Team registration failed — could not reach the API');
+    } finally {
+      setRegLoading(false);
+    }
+  };
+
+  const handleCopyToken = async () => {
+    if (!regResult) return;
+    try {
+      await navigator.clipboard.writeText(regResult.token);
+      setRegCopied(true);
+    } catch {
+      setRegCopied(false);
     }
   };
 
@@ -580,6 +637,60 @@ export default function CTFArenaPage() {
           {submitError && (
             <div className="p-3 rounded-xl border border-rose-800 bg-rose-950/40 text-rose-300 font-mono text-xs">
               {submitError}
+            </div>
+          )}
+        </div>
+
+        {/* Operator team registration (POST /api/ctf/teams, ctf:manage).
+            The token in the success panel is shown exactly once. */}
+        <div className="pt-3 border-t border-slate-800/80 space-y-2">
+          <h3 className="text-xs font-bold text-slate-300 font-mono">Register a Team (operator)</h3>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              value={regName}
+              onChange={(e) => setRegName(e.target.value)}
+              placeholder="Team name"
+              maxLength={64}
+              className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 outline-none focus:border-amber-500"
+            />
+            <input
+              value={regEmail}
+              onChange={(e) => setRegEmail(e.target.value)}
+              placeholder="Contact email (optional)"
+              className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 outline-none focus:border-amber-500"
+            />
+            <input
+              value={regMembers}
+              onChange={(e) => setRegMembers(e.target.value)}
+              placeholder="Members, comma-separated (optional)"
+              className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-200 outline-none focus:border-amber-500"
+            />
+            <button
+              onClick={handleRegisterTeam}
+              disabled={regLoading || !regName.trim()}
+              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs font-mono transition-colors disabled:opacity-50"
+            >
+              {regLoading ? 'Registering…' : 'Register Team'}
+            </button>
+          </div>
+          {regResult && (
+            <div className="p-3 rounded-xl border border-emerald-800 bg-emerald-950/40 text-emerald-300 font-mono text-xs space-y-2">
+              <div>Team <span className="font-bold">{regResult.teamName}</span> registered ({regResult.teamId}).</div>
+              <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                <code className="flex-1 break-all bg-slate-950/60 border border-emerald-900 rounded-lg px-3 py-2">{regResult.token}</code>
+                <button
+                  onClick={handleCopyToken}
+                  className="px-3 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs font-mono transition-colors"
+                >
+                  {regCopied ? 'Copied' : 'Copy token'}
+                </button>
+              </div>
+              <div className="text-emerald-400/80">This token is shown once and cannot be retrieved later — hand it to the team now.</div>
+            </div>
+          )}
+          {regError && (
+            <div className="p-3 rounded-xl border border-rose-800 bg-rose-950/40 text-rose-300 font-mono text-xs">
+              {regError}
             </div>
           )}
         </div>

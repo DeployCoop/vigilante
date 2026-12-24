@@ -20,11 +20,36 @@ export const AD_TICK_PHASES = {
 
 // M-histories: injectedFlags/rounds/tickHistory grew without bound for the
 // life of a runner. Histories are capped to the most recent entries.
-// MAX_TICK_HISTORY matches tournament.js (both push to the same
-// adState.tickHistory array).
 export const MAX_AD_ROUNDS = 500;
 export const MAX_INJECTED_FLAGS = 5000;
 export const MAX_TICK_HISTORY = 500;
+
+/**
+ * The Attack-Defense point table — the single source of truth for AD
+ * scoring. This runner is the only AD scorer: tournament.js once had a
+ * second tick (+10 defense/+5 SLA, no attack/penalties) writing the
+ * same adState and team scores; it was removed 2026-12-24 so identical
+ * inputs can only ever award these values, once.
+ *   defensePerTick:   service UP and uncaptured for the tick
+ *   attackPerCapture: rival tick flag captured
+ *   slaPenaltyDown:   service DOWN (deducted from adSlaScore; total
+ *                     score floored at 0)
+ *   slaPenaltyFaulty: service FAULTY (same deduction rules)
+ */
+export const AD_POINTS = Object.freeze({
+  defensePerTick: 100,
+  attackPerCapture: 150,
+  slaPenaltyDown: 50,
+  slaPenaltyFaulty: 25
+});
+
+// Double-count guards keyed by tournament engine, shared across runner
+// instances: two runners constructed on one engine must not tick it
+// concurrently or award the same capture twice. Weak keys so a
+// discarded engine takes its guard state with it; nothing here is
+// persisted (exportState never sees it).
+const enginesTicking = new WeakSet();
+const captureLedgers = new WeakMap();
 
 /**
  * Generate a deterministic tick-scoped flag for an Attack-Defense service
@@ -71,10 +96,10 @@ export class AttackDefenseRunner {
     tournamentEngine,
     tickDurationSeconds = 120,
     slaTimeoutMs = 1500,
-    defensePointsPerTick = 100,
-    attackPointsPerCapture = 150,
-    slaPenaltyDown = 50,
-    slaPenaltyFaulty = 25,
+    defensePointsPerTick = AD_POINTS.defensePerTick,
+    attackPointsPerCapture = AD_POINTS.attackPerCapture,
+    slaPenaltyDown = AD_POINTS.slaPenaltyDown,
+    slaPenaltyFaulty = AD_POINTS.slaPenaltyFaulty,
     flagGraceTicks = 1,
     mockProbes = true
   } = {}) {
@@ -114,8 +139,13 @@ export class AttackDefenseRunner {
     // Injected flags map: key: `${serviceId}:${teamId}:${tick}` -> { flag, injectedAt, captures: [] }
     this.injectedFlags = new Map();
 
-    // Round submission history: set of `${attackerTeamId}:${victimTeamId}:${serviceId}:${tick}`
-    this.processedCaptures = new Set();
+    // Round submission history: set of `${attackerTeamId}:${victimTeamId}:${serviceId}:${tick}`.
+    // Shared per engine (captureLedgers) so a second runner on the same
+    // tournament cannot re-award a capture the first already paid.
+    if (!captureLedgers.has(tournamentEngine)) {
+      captureLedgers.set(tournamentEngine, new Set());
+    }
+    this.processedCaptures = captureLedgers.get(tournamentEngine);
 
     // Tick round records
     this.rounds = [];
@@ -210,15 +240,17 @@ export class AttackDefenseRunner {
    * scores. A call arriving mid-tick is skipped.
    */
   async stepTick() {
-    if (this.tickInFlight) {
+    if (this.tickInFlight || enginesTicking.has(this.tournament)) {
       logger.warn('AD_RUNNER', 'Skipping tick: previous tick still in flight.');
       return null;
     }
     this.tickInFlight = true;
+    enginesTicking.add(this.tournament);
     try {
       return await this.executeTick();
     } finally {
       this.tickInFlight = false;
+      enginesTicking.delete(this.tournament);
     }
   }
 

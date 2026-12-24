@@ -59,7 +59,11 @@ const claim = writer.claimHill({ hillId: 'citadel-01', teamId: teamB.id, proofTo
 assert.strictEqual(claim.success, true, 'Fixture hill claim must succeed');
 const kothTick = writer.runKothTick();
 assert.strictEqual(kothTick.awards[0].kingName, 'BetaTeam', 'KoTH tick must award the live king');
-writer.runAttackDefenseTick({ slaResults: { [`${teamA.id}_vault`]: true } });
+// AD state as the runner would have left it after one tick (the runner
+// is the only AD scorer; this fixture tests the persistence round-trip,
+// not scoring — see test-ad-sla.js for the unified point table).
+writer.adState.currentTick = 1;
+writer.adState.tickHistory.push({ tick: 1, startedAt: new Date().toISOString(), services: {}, captures: [], completedAt: new Date().toISOString() });
 
 await fs.writeFile(getTournamentStateFile(), JSON.stringify(writer.exportState(), null, 2), 'utf8');
 const loaded = await loadTournamentEngineFromDisk();

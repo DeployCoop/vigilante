@@ -1714,6 +1714,127 @@ ARTEX is configured via $ARTEX_URL / $ARTEX_TOKEN (or artex.url / artex.token in
       }
       console.log(`\nEmbedded Cluster Scoreboard: https://ctf.${domain}\n`);
       process.exit(0);
+    } else if (subCommand === 'teams') {
+      // Operator team registration against the persisted tournament
+      // state. The web portal is the primary writer (its engine is
+      // in-memory and authoritative while it runs); this CLI path is
+      // for registering before/without the portal. It merges the new
+      // team into the on-disk state under a lockfile and writes
+      // atomically, so it cannot tear or silently drop solves already
+      // persisted — but a running portal will overwrite the file from
+      // memory on its next scored submission, so register there when
+      // it is up. The token is printed once and never persisted
+      // (exportState strips it, same as the web path).
+      const action = cli.input[2];
+      if (action === 'list') {
+        const engine = await tournamentStateMod.loadTournamentEngineFromDisk();
+        if (!engine) {
+          console.log('\n👥 No tournament data yet — no teams registered.');
+          console.log('Register one: vigilante ctf teams register <name>\n');
+          process.exit(0);
+        }
+        const teams = Array.from(engine.teams.values())
+          .sort((a, b) => (b.score || 0) - (a.score || 0) || a.name.localeCompare(b.name));
+        console.log(`\n👥 Teams (${teams.length})`);
+        console.log('='.repeat(70));
+        if (teams.length === 0) {
+          console.log('No teams have registered yet.');
+        } else {
+          teams.forEach(t => {
+            const members = Array.isArray(t.members) && t.members.length ? ` · members: ${t.members.join(', ')}` : '';
+            console.log(`• ${t.name} (${t.id}) — ${t.score || 0} pts, ${(t.solves || []).length} solves${t.email ? ` · ${t.email}` : ''}${members}`);
+          });
+        }
+        console.log();
+        process.exit(0);
+      }
+      if (action !== 'register') {
+        console.error('Usage: vigilante ctf teams register <name> [--email <email>] [--members <a,b,c>]');
+        console.error('       vigilante ctf teams list');
+        process.exit(1);
+      }
+      const teamName = cli.input.slice(3).join(' ').trim();
+      if (!teamName) {
+        console.error('Usage: vigilante ctf teams register <name> [--email <email>] [--members <a,b,c>]');
+        process.exit(1);
+      }
+      const stateFile = tournamentStateMod.getTournamentStateFile();
+      const lockFile = `${stateFile}.lock`;
+      let lockHandle = null;
+      let registerFailed = false;
+      try {
+        await fsMod.mkdir(pathMod.dirname(stateFile), { recursive: true });
+        // Lockfile (O_EXCL) so concurrent CLI registrations serialize;
+        // a lock older than 10s is treated as abandoned.
+        for (let attempt = 0; attempt < 100 && !lockHandle; attempt++) {
+          try {
+            lockHandle = await fsMod.open(lockFile, 'wx', 0o600);
+            await lockHandle.writeFile(String(process.pid));
+          } catch (err) {
+            if (err.code !== 'EEXIST') throw err;
+            const stat = await fsMod.stat(lockFile).catch(() => null);
+            if (stat && Date.now() - stat.mtimeMs > 10000) {
+              await fsMod.unlink(lockFile).catch(() => {});
+              continue;
+            }
+            await new Promise(r => setTimeout(r, 100));
+          }
+        }
+        if (!lockHandle) {
+          throw new Error('Could not acquire the tournament state lock; another registration may be in progress.');
+        }
+
+        let engine = await tournamentStateMod.loadTournamentEngineFromDisk();
+        const createdFresh = !engine;
+        if (!engine) {
+          engine = new tournamentMod.TournamentEngine({
+            id: 'vigilante-kctf-arena',
+            title: 'Vigilante kCTF Cyber Range Tournament'
+          });
+          engine.state = tournamentMod.TOURNAMENT_STATES.ACTIVE;
+          engine.startTime = Date.now();
+        }
+        const members = typeof cli.flags.members === 'string'
+          ? cli.flags.members.split(',').map(m => m.trim()).filter(Boolean)
+          : [];
+        const team = engine.registerTeam({
+          name: teamName,
+          email: typeof cli.flags.email === 'string' ? cli.flags.email : null,
+          members
+        });
+
+        if (createdFresh) {
+          await tournamentStateMod.writeTournamentStateFile(engine.exportState());
+        } else {
+          // Merge into the freshest on-disk state: everything already
+          // persisted (solves, challenges, ad/koth state) is preserved
+          // byte-for-byte except the teams array gaining this team.
+          const raw = await fsMod.readFile(stateFile, 'utf8');
+          const saved = JSON.parse(raw);
+          if (!saved || !Array.isArray(saved.teams)) {
+            throw new Error('Persisted tournament state is unreadable; refusing to overwrite it');
+          }
+          const { token, ...persistedTeam } = team;
+          saved.teams = saved.teams.filter(t => t && t.id !== team.id);
+          saved.teams.push(persistedTeam);
+          await tournamentStateMod.writeTournamentStateFile(saved);
+        }
+
+        console.log(`\n✔ Team '${team.name}' registered (${team.id})${createdFresh ? ' — created tournament state file' : ''}.`);
+        console.log(`  Token (shown once, not stored — hand it to the team now): ${team.token}`);
+        console.log('  Note: if the web portal is running, register teams there instead —');
+        console.log('  its in-memory engine overwrites this file on the next scored submission.\n');
+      } catch (err) {
+        // No process.exit here: it would bypass the finally lock release.
+        console.error(`✖ Team registration failed: ${err.message}\n`);
+        registerFailed = true;
+      } finally {
+        if (lockHandle) {
+          await lockHandle.close().catch(() => {});
+          await fsMod.unlink(lockFile).catch(() => {});
+        }
+      }
+      process.exit(registerFailed ? 1 : 0);
     } else if (subCommand === 'hunts') {
       // Static telemetry investigations: list hunts, show one hunt's
       // findings, or download its dataset (logs, briefing, hints) for
