@@ -56,6 +56,15 @@ async function runTests() {
       assert(on[0].url.includes('lab.local'), 'URL should include lab.local for zap');
       continue;
     }
+    if (id === 'falco') {
+      // Falco UI ingress is opt-in too: default lists only the internal
+      // sink; the UI URL appears on enableIngress.
+      const off = await mod.getEndpoints({ domain: 'lab.local', namespace: id });
+      assert(!off.some(e => e.url.includes('lab.local')), 'Falco must not list a UI endpoint by default');
+      const on = await mod.getEndpoints({ domain: 'lab.local', namespace: id, options: { enableIngress: true } });
+      assert(on.some(e => e.url.includes('lab.local')), 'Falco UI endpoint should appear on ingress opt-in');
+      continue;
+    }
     const eps = await mod.getEndpoints({ domain: 'lab.local', namespace: id });
     assert(Array.isArray(eps) && eps.length >= 1, `Endpoints should be generated for ${id}`);
     assert(eps[0].url.includes(`lab.local`), `URL should include lab.local for ${id}`);
