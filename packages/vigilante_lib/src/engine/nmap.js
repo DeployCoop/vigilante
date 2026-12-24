@@ -3,9 +3,135 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { getVigilanteNmapsDir, ensureVigilanteConfig, resolvePathInside, assertCliTarget } from './config.js';
 import { autoSignIfConfigured } from './gpg.js';
 import { logger } from '../utils/logger.js';
+
+
+// B-16/B-21/B-23 shared scan-artifact helpers (also used by oobscan.js and
+// nmap-xml.js; config.js resolvePathInside is lexical only).
+export const MAX_LISTED_SCANS = 200;
+export const MAX_SCAN_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_SKIPPED_REPORTED = 200;
+
+/** Clamp a caller-supplied scan timeout to a sane, finite range (B-23). */
+export function clampScanTimeoutMs(timeoutMs, fallback = 600000) {
+  const n = Number(timeoutMs);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(3600000, Math.max(50, Math.round(n)));
+}
+
+function isInsideDir(base, target) {
+  return target === base || target.startsWith(base + path.sep);
+}
+
+/**
+ * Lexical containment plus a realpath re-check, so a symlink planted inside
+ * the scan directory cannot escape it (B-16). Returns the canonical path.
+ */
+export async function resolveContainedRealPath(baseDir, candidate) {
+  const lexical = resolvePathInside(baseDir, candidate);
+  const realBase = await fs.realpath(baseDir).catch(() => path.resolve(baseDir));
+  const realTarget = await fs.realpath(lexical);
+  if (!isInsideDir(realBase, realTarget)) {
+    throw new Error(`Path '${candidate}' escapes its base directory '${baseDir}' via a symlink`);
+  }
+  return realTarget;
+}
+
+/**
+ * Containment for a file that may not exist yet (export destination):
+ * the parent must realpath inside the base and an existing destination
+ * must not itself be a symlink (B-16).
+ */
+export async function resolveContainedCreatePath(baseDir, candidate) {
+  const lexical = resolvePathInside(baseDir, candidate);
+  const existing = await fs.lstat(lexical).catch(() => null);
+  if (existing && existing.isSymbolicLink()) {
+    throw new Error(`Refusing to write through symlink '${candidate}'`);
+  }
+  const realBase = await fs.realpath(baseDir).catch(() => path.resolve(baseDir));
+  const realParent = await fs.realpath(path.dirname(lexical));
+  if (!isInsideDir(realBase, realParent)) {
+    throw new Error(`Path '${candidate}' escapes its base directory '${baseDir}' via a symlink`);
+  }
+  return path.join(realParent, path.basename(lexical));
+}
+
+/**
+ * Stat-first, bounded scan-directory listing (B-21): sorts by mtime from
+ * stat data, caps count (limit/offset) and per-file size, refuses symlink
+ * escapes, and reports everything it skipped instead of silently omitting
+ * it. Callers read/parse only the returned entries.
+ */
+export async function collectSavedScanFiles(dir, extensions, options = {}) {
+  const limit = Math.min(10000, Math.max(1, Math.floor(Number(options.limit)) || MAX_LISTED_SCANS));
+  const offset = Math.max(0, Math.floor(Number(options.offset)) || 0);
+  const maxFileBytes = Math.max(1, Math.floor(Number(options.maxFileBytes)) || MAX_SCAN_FILE_BYTES);
+  const skipped = [];
+  let skippedOverflow = 0;
+  const noteSkipped = (file, error) => {
+    if (skipped.length < MAX_SKIPPED_REPORTED) skipped.push({ file, error });
+    else skippedOverflow++;
+  };
+  let names;
+  try {
+    names = await fs.readdir(dir);
+  } catch (err) {
+    return { entries: [], skipped: [{ file: null, error: err.message }], totalFiles: 0, truncated: false };
+  }
+  const matching = names.filter((f) => extensions.some((ext) => f.endsWith(ext)));
+  const candidates = [];
+  for (const file of matching) {
+    const filePath = path.join(dir, file);
+    try {
+      const lst = await fs.lstat(filePath);
+      if (lst.isSymbolicLink()) {
+        // Contained symlinks (pointing back inside) are read via their
+        // canonical path; escapes are skipped and reported (B-16).
+        const real = await resolveContainedRealPath(dir, filePath).catch(() => null);
+        if (!real) { noteSkipped(file, 'symlink escapes scan directory'); continue; }
+        const stats = await fs.stat(real);
+        if (!stats.isFile()) { noteSkipped(file, 'not a regular file'); continue; }
+        candidates.push({ file, filePath: real, stats });
+      } else if (!lst.isFile()) {
+        noteSkipped(file, 'not a regular file');
+      } else {
+        candidates.push({ file, filePath, stats: lst });
+      }
+    } catch (err) {
+      noteSkipped(file, err.message);
+    }
+  }
+  candidates.sort((a, b) => b.stats.mtime - a.stats.mtime);
+  const entries = [];
+  candidates.forEach((entry, idx) => {
+    if (idx < offset) return;
+    if (entries.length >= limit) { noteSkipped(entry.file, `listing limit ${limit} exceeded (use limit/offset)`); return; }
+    if (entry.stats.size > maxFileBytes) {
+      noteSkipped(entry.file, `file too large to list-parse (${entry.stats.size} bytes > ${maxFileBytes} cap)`);
+      return;
+    }
+    entries.push(entry);
+  });
+  return {
+    entries,
+    skipped,
+    skippedOverflow,
+    totalFiles: matching.length,
+    truncated: skipped.length > 0 || skippedOverflow > 0
+  };
+}
+
+/** Attach listing metadata to the returned array (shape-compatible). */
+export function attachListingMeta(scans, listing) {
+  scans.skipped = listing.skipped;
+  scans.skippedOverflow = listing.skippedOverflow || 0;
+  scans.totalFiles = listing.totalFiles;
+  scans.truncated = listing.truncated;
+  return scans;
+}
 
 export const SCAN_PROFILES = [
   {
@@ -67,7 +193,7 @@ export const SCAN_PROFILES = [
  */
 export async function checkNmapInstalled() {
   try {
-    const { stdout } = await execa('nmap', ['--version']);
+    const { stdout } = await execa('nmap', ['--version'], { timeout: 5000 });
     const match = stdout.match(/Nmap version ([^\s]+)/i);
     const version = match ? match[1] : 'installed';
     return { installed: true, version };
@@ -119,7 +245,10 @@ export function detectNetworkSubnets() {
               label: `Local Subnet (${ifaceName}: ${addr.address})`,
               cidr,
               iface: ifaceName,
-              ip: addr.address
+              ip: addr.address,
+              detected: true,
+              synthetic: false,
+              source: 'interface'
             });
           }
         }
@@ -129,7 +258,9 @@ export function detectNetworkSubnets() {
     logger.warn('NMAP:SUBNETS', `Failed to detect network interfaces: ${err.message}`);
   }
 
-  // Pre-configured cluster and network subnets
+  // Pre-configured cluster and network subnets. These are hardcoded
+  // suggestions, NOT detected on this host (B-56c): label them as such so
+  // a selectable target is never mistaken for a discovered subnet.
   const defaults = [
     { label: 'Cluster Pod CIDR (k3s default)', cidr: '10.42.0.0/16' },
     { label: 'Cluster Service CIDR (k3s default)', cidr: '10.43.0.0/16' },
@@ -139,7 +270,13 @@ export function detectNetworkSubnets() {
 
   for (const item of defaults) {
     if (!subnets.some(s => s.cidr === item.cidr)) {
-      subnets.push(item);
+      subnets.push({
+        ...item,
+        label: `Suggested, not detected: ${item.label}`,
+        detected: false,
+        synthetic: true,
+        source: 'hardcoded-default'
+      });
     }
   }
 
@@ -161,26 +298,30 @@ export function getNmapsDir() {
  * @returns {Object}
  */
 export function parseNmapReportContent(content, filename = '') {
-  const isCidr = content.includes('IP addresses') || filename.includes('_') || filename.includes('%2F');
-  
-  // Parse overall summary line: Nmap done: 256 IP addresses (4 hosts up) scanned in 2.15 seconds
-  const doneMatch = content.match(/Nmap done:\s+(\d+)\s+IP addresses?\s+\((\d+)\s+hosts?\s+up\)\s+scanned in\s+([\d.]+)\s+seconds/i);
-  const totalScanned = doneMatch ? parseInt(doneMatch[1], 10) : 1;
-  const hostsUp = doneMatch ? parseInt(doneMatch[2], 10) : 0;
-  const durationSec = doneMatch ? parseFloat(doneMatch[3]) : 0;
+  const text = typeof content === 'string' ? content : '';
+  // B-14: completeness and totals come only from the scanner's own
+  // "Nmap done:" line. Empty/truncated/garbage input is complete:false
+  // with null totals — never a fabricated "1 scanned, completed" result.
+  const doneMatch = text.match(/Nmap done:\s+(\d+)\s+IP address(?:es)?\s+\((\d+)\s+hosts?\s+up\)\s+scanned in\s+([\d.]+)\s+seconds/i);
+  const complete = Boolean(doneMatch);
+  const totalScanned = doneMatch ? parseInt(doneMatch[1], 10) : null;
+  const hostsUp = doneMatch ? parseInt(doneMatch[2], 10) : null;
+  const durationSec = doneMatch ? parseFloat(doneMatch[3]) : null;
+  // isCidr derives from the target/total, not from "_" in the filename
+  // (single-host filenames contain "_" too, e.g. IPv6 ":" -> "_").
+  const filenameCidr = /[\d.]_\d{1,2}-\d{10,}/.test(filename || '');
+  const contentCidr = /^Starting Nmap[^\n]*\s\S+\/\d{1,3}(?:\s|$)/m.test(text);
+  const isCidr = (totalScanned !== null && totalScanned > 1) || filenameCidr || contentCidr;
 
-  // Split report into host sections
-  const hostSections = content.split(/Nmap scan report for /g).filter(Boolean);
+  const hostSections = text.split(/Nmap scan report for /g).filter(Boolean);
+  const hosts = [];
   const discoveredHosts = [];
   let totalOpenPorts = 0;
 
   for (const section of hostSections) {
     if (!section.trim() || section.startsWith('Starting Nmap')) continue;
-
     const lines = section.split('\n');
     const headerLine = lines[0].trim();
-    
-    // Parse host and IP: e.g. "localhost (127.0.0.1)" or "10.0.1.5"
     let hostName = headerLine;
     let ipAddress = headerLine;
     const ipMatch = headerLine.match(/^([^\s]+)\s+\(([\d.]+)\)/);
@@ -189,17 +330,12 @@ export function parseNmapReportContent(content, filename = '') {
       ipAddress = ipMatch[2];
     } else {
       const bareIpMatch = headerLine.match(/^([\d.]+)/);
-      if (bareIpMatch) {
-        ipAddress = bareIpMatch[1];
-      }
+      if (bareIpMatch) ipAddress = bareIpMatch[1];
     }
-
-    // Check if host is up
     const isUp = section.includes('Host is up');
+    const isDown = /Host seems down|Note: Host seems down/.test(section);
     const latencyMatch = section.match(/Host is up \(([\d.]+s) latency\)/);
     const latency = latencyMatch ? latencyMatch[1] : null;
-
-    // Parse open ports in this section
     const openPorts = [];
     for (const line of lines) {
       const portMatch = line.match(/^(\d+\/\w+)\s+(open)\s+([^\s]+)(?:\s+(.*))?/);
@@ -213,31 +349,35 @@ export function parseNmapReportContent(content, filename = '') {
         totalOpenPorts++;
       }
     }
-
-    if (isUp || openPorts.length > 0) {
-      discoveredHosts.push({
-        host: hostName,
-        ip: ipAddress,
-        isUp,
-        latency,
-        openPortsCount: openPorts.length,
-        openPorts
-      });
-    }
+    // Down/filtered-only hosts stay visible in `hosts` (B-14);
+    // discoveredHosts keeps its up/open-port meaning for compatibility.
+    const hostEntry = {
+      host: hostName,
+      ip: ipAddress,
+      isUp,
+      state: isUp ? 'up' : (isDown ? 'down' : 'unknown'),
+      latency,
+      openPortsCount: openPorts.length,
+      openPorts
+    };
+    hosts.push(hostEntry);
+    if (isUp || openPorts.length > 0) discoveredHosts.push(hostEntry);
   }
 
-  // Extract target from filename or first host
-  const targetMatch = content.match(/Nmap scan report for ([^\n\r]+)/i);
+  const targetMatch = text.match(/Nmap scan report for ([^\n\r]+)/i);
   const target = targetMatch ? targetMatch[1].trim() : extractTargetFromFilename(filename);
 
-  // Formulate human summary
   let summary = '';
-  if (totalScanned > 1 || isCidr || discoveredHosts.length > 1) {
-    summary = `${discoveredHosts.length || hostsUp} live hosts found across network (${totalOpenPorts} open ports total)`;
+  if (!complete) {
+    summary = hosts.length === 0
+      ? "Incomplete scan output (no 'Nmap done:' line) — no hosts parsed; the scan may not have finished"
+      : `Incomplete scan output (no 'Nmap done:' line) — ${discoveredHosts.length} host(s) observed so far, totals unknown`;
+  } else if (isCidr) {
+    summary = `${hostsUp} live hosts found across network (${totalOpenPorts} open ports total)`;
   } else if (discoveredHosts.length === 1 && discoveredHosts[0].openPortsCount > 0) {
     const ports = discoveredHosts[0].openPorts.map(p => `${p.port} (${p.service})`);
     summary = `${ports.length} open ports: ${ports.slice(0, 4).join(', ')}${ports.length > 4 ? '...' : ''}`;
-  } else if (content.includes('0 hosts up')) {
+  } else if (hostsUp === 0) {
     summary = 'Network / Host down (0 hosts up)';
   } else {
     summary = 'Scan completed (no open ports detected)';
@@ -245,11 +385,17 @@ export function parseNmapReportContent(content, filename = '') {
 
   return {
     target,
-    isCidr: totalScanned > 1 || isCidr,
+    isCidr,
+    complete,
+    // Scanner counts are authoritative; null when the scan never
+    // reported them. Observed counts are separate fields (B-14).
     totalScanned,
-    hostsUp: discoveredHosts.length || hostsUp,
+    hostsUp,
+    discoveredHostsCount: discoveredHosts.length,
+    hostsParsedCount: hosts.length,
     durationSec,
     totalOpenPorts,
+    hosts,
     discoveredHosts,
     summary
   };
@@ -259,61 +405,50 @@ export function parseNmapReportContent(content, filename = '') {
  * List all historical saved nmap scan files in $XDG_CONFIG_HOME/vigilante/nmaps/
  * @returns {Promise<Array<Object>>}
  */
-export async function listSavedNmapScans() {
+export async function listSavedNmapScans(options = {}) {
   await ensureVigilanteConfig();
   const nmapsDir = getVigilanteNmapsDir();
+  const listing = await collectSavedScanFiles(nmapsDir, ['.nmap', '.txt'], options);
   const scans = [];
-
-  try {
-    const files = await fs.readdir(nmapsDir);
-    const nmapFiles = files.filter(f => f.endsWith('.nmap') || f.endsWith('.txt'));
-
-    for (const file of nmapFiles) {
-      const filePath = path.join(nmapsDir, file);
-      try {
-        const stats = await fs.stat(filePath);
-        const content = await fs.readFile(filePath, 'utf8');
-
-        const baseName = file.replace(/\.(nmap|txt)$/, '');
-        const xmlPath = path.join(nmapsDir, `${baseName}.xml`);
-        const hasXml = fsSync.existsSync(xmlPath);
-
-        const parsed = parseNmapReportContent(content, file);
-
-        scans.push({
-          id: baseName,
-          filename: file,
-          filePath,
-          xmlPath: hasXml ? xmlPath : null,
-          target: parsed.target,
-          isCidr: parsed.isCidr,
-          summary: parsed.summary,
-          hostsUp: parsed.hostsUp,
-          totalScanned: parsed.totalScanned,
-          totalOpenPorts: parsed.totalOpenPorts,
-          discoveredHosts: parsed.discoveredHosts,
-          openPortsCount: parsed.totalOpenPorts,
-          sizeBytes: stats.size,
-          mtime: stats.mtime,
-          createdAt: stats.birthtime || stats.mtime
-        });
-      } catch (err) {
-        logger.warn('NMAP:LIST', `Failed to parse scan file ${file}: ${err.message}`);
-      }
+  const skipped = [...listing.skipped];
+  for (const { file, filePath, stats } of listing.entries) {
+    try {
+      const content = await fs.readFile(filePath, 'utf8');
+      const baseName = file.replace(/\.(nmap|txt)$/, '');
+      const xmlPath = path.join(nmapsDir, `${baseName}.xml`);
+      const hasXml = fsSync.existsSync(xmlPath);
+      const parsed = parseNmapReportContent(content, file);
+      scans.push({
+        id: baseName,
+        filename: file,
+        filePath,
+        xmlPath: hasXml ? xmlPath : null,
+        target: parsed.target,
+        isCidr: parsed.isCidr,
+        complete: parsed.complete,
+        summary: parsed.summary,
+        hostsUp: parsed.hostsUp,
+        totalScanned: parsed.totalScanned,
+        totalOpenPorts: parsed.totalOpenPorts,
+        discoveredHosts: parsed.discoveredHosts,
+        openPortsCount: parsed.totalOpenPorts,
+        sizeBytes: stats.size,
+        mtime: stats.mtime,
+        createdAt: stats.birthtime || stats.mtime
+      });
+    } catch (err) {
+      skipped.push({ file, error: err.message });
+      logger.warn('NMAP:LIST', `Failed to parse scan file ${file}: ${err.message}`);
     }
-  } catch (err) {
-    logger.warn('NMAP:LIST', `Failed to read nmaps directory: ${err.message}`);
   }
-
-  // Sort newest first
-  return scans.sort((a, b) => b.mtime - a.mtime);
+  return attachListingMeta(scans, { ...listing, skipped, truncated: listing.truncated || skipped.length > listing.skipped.length });
 }
 
 /**
  * Helper to extract target from standard filename
  */
 function extractTargetFromFilename(filename) {
-  const clean = filename.replace(/^nmap-/, '').replace(/-\d+\.(nmap|txt)$/, '');
+  const clean = filename.replace(/^nmap-/, '').replace(/-\d+(?:-[0-9a-f]+)?\.(nmap|txt)$/, '');
   return clean ? clean.replace(/_/g, '/') : 'unknown-target';
 }
 
@@ -493,100 +628,91 @@ export async function runNmapScan({
   onLog = null,
   timeoutMs = DEFAULT_SCAN_TIMEOUT_MS
 } = {}) {
+  // B-12: unknown profile fails closed instead of silently running sweep.
+  const profileDef = SCAN_PROFILES.find(p => p.id === profile);
+  if (!profileDef) {
+    throw new Error(`Unknown nmap scan profile '${profile}'. Valid profiles: ${SCAN_PROFILES.map(p => p.id).join(', ')}`);
+  }
+  const profileArgs = profile === 'custom'
+    ? validateCustomArgs(customArgs, NMAP_CUSTOM_ARGS_SPEC)
+    : profileDef.args;
   await ensureVigilanteConfig();
   const nmapsDir = getVigilanteNmapsDir();
   const check = await checkNmapInstalled();
   if (!check.installed) {
     throw new Error(check.error);
   }
-
-  // The target is the final positional argument: a leading-dash value
-  // would be parsed as nmap options (e.g. -iL file reads, -oN overwrite).
   const cleanTarget = assertCliTarget((target || '127.0.0.1').trim(), 'nmap target');
-  // Safe filename replacing / and : with _
   const safeTargetName = cleanTarget.replace(/[/:]/g, '_').replace(/[^a-zA-Z0-9._-]/g, '');
-  const timestamp = Date.now();
-  const baseName = `nmap-${safeTargetName}-${timestamp}`;
+  // B-23: random suffix so same-millisecond scans cannot collide, and the
+  // scanner writes to .partial paths renamed only on success — a failed
+  // or timed-out scan never leaves a listable artifact behind.
+  const baseName = `nmap-${safeTargetName}-${Date.now()}-${randomBytes(4).toString('hex')}`;
   const nmapFilePath = path.join(nmapsDir, `${baseName}.nmap`);
   const xmlFilePath = path.join(nmapsDir, `${baseName}.xml`);
+  const tmpNmapPath = `${nmapFilePath}.partial`;
+  const tmpXmlPath = `${xmlFilePath}.partial`;
 
-  const profileDef = SCAN_PROFILES.find(p => p.id === profile) || SCAN_PROFILES[0];
-  // R17: custom args are normalized + allowlisted here, not spread verbatim
-  // into argv. Throws before any subprocess is spawned.
-  const profileArgs = profile === 'custom'
-    ? validateCustomArgs(customArgs, NMAP_CUSTOM_ARGS_SPEC)
-    : profileDef.args;
-
-  const nmapArgs = [
-    ...profileArgs,
-    '-oN',
-    nmapFilePath,
-    '-oX',
-    xmlFilePath,
-    cleanTarget
-  ];
-
+  const nmapArgs = [...profileArgs, '-oN', tmpNmapPath, '-oX', tmpXmlPath, cleanTarget];
   logger.info('NMAP:START', `Running scan: nmap ${nmapArgs.join(' ')}`);
   if (onLog) {
     onLog(`🎯 Starting Nmap [${profileDef.name}] against: ${cleanTarget}`);
     onLog(`⚙️  Command: nmap ${nmapArgs.join(' ')}`);
     onLog(`💾 Destination: ${nmapFilePath}`);
   }
-
   const startTime = Date.now();
-  // R52: retained output is capped (see MAX_SCAN_OUTPUT_CHARS); live
-  // onLog streaming is unaffected, only the accumulated record is bounded.
   const outputAcc = createOutputAccumulator();
-  let fullOutput = '';
-
   try {
-    const subprocess = execa('nmap', nmapArgs, { timeout: timeoutMs });
-
+    const subprocess = execa('nmap', nmapArgs, { timeout: clampScanTimeoutMs(timeoutMs, DEFAULT_SCAN_TIMEOUT_MS) });
     if (subprocess.stdout) {
       subprocess.stdout.on('data', (chunk) => {
         const text = chunk.toString();
         outputAcc.append(text);
-        if (onLog) {
-          const lines = text.split('\n').filter(Boolean);
-          for (const line of lines) {
-            onLog(line);
-          }
-        }
+        if (onLog) for (const line of text.split('\n').filter(Boolean)) onLog(line);
       });
     }
-
     if (subprocess.stderr) {
-      subprocess.stderr.on('data', (chunk) => {
-        const text = chunk.toString();
-        logger.warn('NMAP:STDERR', text);
-      });
+      subprocess.stderr.on('data', (chunk) => logger.warn('NMAP:STDERR', chunk.toString()));
     }
-
     await subprocess;
+    // B-12/B-23: exit 0 without the output files is a failure, not a
+    // stdout-fallback success.
+    for (const tmp of [tmpNmapPath, tmpXmlPath]) {
+      try { await fs.access(tmp); } catch {
+        throw new Error(`nmap exited successfully but did not produce output file ${path.basename(tmp)}`);
+      }
+    }
+    await fs.rename(tmpNmapPath, nmapFilePath);
+    await fs.rename(tmpXmlPath, xmlFilePath);
     const durationMs = Date.now() - startTime;
-
     if (onLog) {
       onLog(`✔ Nmap scan finished in ${(durationMs / 1000).toFixed(2)}s!`);
       onLog(`📁 Saved results to: ${nmapFilePath}`);
     }
-
     logger.info('NMAP:SUCCESS', `Scan completed for ${cleanTarget} in ${durationMs}ms`);
-
-    // Auto-sign scan reports if GPG is configured
+    // B-23: signing outcome is reported, not warn-only.
+    let signed = false;
+    let signError = null;
     try {
-      await autoSignIfConfigured(nmapFilePath);
-      await autoSignIfConfigured(xmlFilePath);
+      const a = await autoSignIfConfigured(nmapFilePath);
+      const b = await autoSignIfConfigured(xmlFilePath);
+      signed = Boolean(a?.isSigned && b?.isSigned);
+      signError = a?.error || b?.error || null;
     } catch (err) {
+      signError = err.message;
       logger.warn('NMAP:GPG', `Failed to auto-sign scan outputs: ${err.message}`);
     }
-
-    fullOutput = outputAcc.value();
-    const parsed = parseNmapReportContent(fullOutput, `${baseName}.nmap`);
-
+    const fullOutput = outputAcc.value();
+    const fileContent = await fs.readFile(nmapFilePath, 'utf8').catch(() => fullOutput);
+    const parsed = parseNmapReportContent(fileContent, `${baseName}.nmap`);
     return {
       id: baseName,
       target: cleanTarget,
       isCidr: parsed.isCidr,
+      complete: parsed.complete,
+      partial: false,
+      signed,
+      signError,
       profile: profileDef.id,
       profileName: profileDef.name,
       nmapFilePath,
@@ -597,6 +723,8 @@ export async function runNmapScan({
       parsed
     };
   } catch (err) {
+    // Partial artifacts keep the .partial suffix: retained for forensics,
+    // excluded from listings (which match .nmap/.txt/.xml only).
     logger.error('NMAP:ERROR', `Scan failed: ${err.message}`, err);
     throw new Error(`Nmap scan failed: ${err.message}`);
   }
@@ -638,6 +766,10 @@ export async function deleteSavedScan(filePath) {
  * @returns {Promise<string>}
  */
 export async function readSavedScan(filePath) {
-  const targetPath = resolvePathInside(getVigilanteNmapsDir(), filePath);
+  const targetPath = await resolveContainedRealPath(getVigilanteNmapsDir(), filePath);
+  const stats = await fs.stat(targetPath);
+  if (stats.size > MAX_SCAN_FILE_BYTES) {
+    throw new Error(`Scan file too large to read (${stats.size} bytes > ${MAX_SCAN_FILE_BYTES} cap)`);
+  }
   return await fs.readFile(targetPath, 'utf8');
 }

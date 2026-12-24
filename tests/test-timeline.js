@@ -110,7 +110,10 @@ async function runTests() {
   // First detection: evt-2 (timestamp: 1700000002000, 2s into attack)
   assert.strictEqual(dwell.timeToDetectMs, 2000);
   assert.strictEqual(dwell.timeToDetectString, '2s');
-  assert.strictEqual(dwell.timeToRemediateMs, 33000);
+  // No containment event exists, so containment/remediation are null —
+  // the last event time is not containment (sweep4 B-63).
+  assert.strictEqual(dwell.containmentTime, null);
+  assert.strictEqual(dwell.timeToRemediateMs, null);
   console.log(`✔ Test 3 passed: calculateDwellTime resolved dwell time: ${dwell.dwellTimeString}, MTTD: ${dwell.timeToDetectString}.`);
 
   // Test 4: ASCII Timeline Rendering
@@ -124,6 +127,112 @@ async function runTests() {
   const elem = React.createElement(TimelineView, { initialEvents: mockEvents });
   assert.ok(elem, 'TimelineView element must be instantiated successfully');
   console.log('✔ Test 5 passed: TimelineView component constructed cleanly with React.createElement.');
+
+  // --- Sweep4 B-48: null timestamps stay null, epoch 0 preserved ---
+  const tsDag = buildCausalTimeline([
+    { id: 'epoch', timestamp: 0, type: 'FILE_WRITE', title: 'epoch write', entity: 'h1', file: 'x.sh', severity: 'LOW' },
+    { id: 'later', timestamp: 1000, type: 'PROCESS_EXEC', title: 'exec', entity: 'h1', command: './x.sh', severity: 'HIGH' },
+    { id: 'notime', type: 'PROCESS_EXEC', title: 'no time', entity: 'h1', command: 'id', severity: 'LOW' }
+  ]);
+  assert.strictEqual(tsDag.nodes[0].id, 'epoch', 'epoch 0 sorts first, not re-dated to now');
+  assert.strictEqual(tsDag.nodes[0].timestamp, 0);
+  assert.strictEqual(tsDag.nodes[0].isoTime, '1970-01-01T00:00:00.000Z');
+  const noTimeNode = tsDag.nodes.find(n => n.id === 'notime');
+  assert.strictEqual(noTimeNode.timestamp, null);
+  assert.strictEqual(noTimeNode.isoTime, null);
+  assert.strictEqual(tsDag.stats.unknownTimestampEvents, 1);
+  assert.ok(tsDag.edges.every(e => e.heuristic === true), 'every edge labelled heuristic');
+  assert.strictEqual(tsDag.heuristic, true);
+  const fileEdge = tsDag.edges.find(e => e.type === CAUSAL_RELATIONS.FILE_WRITTEN_THEN_EXEC);
+  assert.ok(fileEdge && fileEdge.from === 'epoch' && fileEdge.to === 'later');
+  console.log('✔ Test 6 passed: null timestamps stay null, epoch 0 preserved, edges heuristic-labelled.');
+
+  // --- Sweep4 B-48: lineage needs same entity + window; word-boundary path ---
+  const crossHost = buildCausalTimeline([
+    { id: 'p', timestamp: 1700000000000, type: 'PROCESS_EXEC', title: 'parent', entity: 'host-a', pid: 100, command: '/bin/sh', severity: 'LOW' },
+    { id: 'c', timestamp: 1700000000000 + 11 * 24 * 3600 * 1000, type: 'PROCESS_EXEC', title: 'child', entity: 'host-b', pid: 101, ppid: 100, command: '/bin/sh', severity: 'LOW' }
+  ]);
+  assert.ok(!crossHost.edges.some(e => e.type === CAUSAL_RELATIONS.SPAWNED_BY),
+    'cross-host, 11-days-apart pid match is not lineage');
+  const substring = buildCausalTimeline([
+    { id: 'w', timestamp: 1700000000000, type: 'FILE_WRITE', title: 'write a', entity: 'h1', file: 'a', severity: 'LOW' },
+    { id: 'e', timestamp: 1700000001000, type: 'PROCESS_EXEC', title: 'cat data', entity: 'h1', command: 'cat data', severity: 'LOW' }
+  ]);
+  assert.ok(!substring.edges.some(e => e.type === CAUSAL_RELATIONS.FILE_WRITTEN_THEN_EXEC),
+    "file 'a' must not substring-match 'cat data'");
+  console.log('✔ Test 7 passed: lineage requires same entity/window; file-exec is whole-token.');
+
+  // --- Sweep4 B-49: cap + per-event validation, no crash ---
+  const malformed = buildCausalTimeline([
+    null,
+    42,
+    'nope',
+    { id: 'bad-ts', timestamp: 'not-a-date', type: 123, severity: 999, entity: 'h1' },
+    { id: 'ok', timestamp: 1700000000000, type: 'PROCESS_EXEC', title: 'ok', entity: 'h1', severity: 'weird-sev' }
+  ]);
+  assert.strictEqual(malformed.stats.skippedEvents, 3);
+  assert.strictEqual(malformed.stats.invalidTimestamps, 1);
+  assert.strictEqual(malformed.nodes.length, 2);
+  assert.strictEqual(malformed.nodes.find(n => n.id === 'bad-ts').timestamp, null);
+  assert.strictEqual(malformed.nodes.find(n => n.id === 'bad-ts').severity, 'UNKNOWN',
+    'numeric/unknown severity labelled UNKNOWN');
+  assert.strictEqual(malformed.nodes.find(n => n.id === 'ok').severity, 'UNKNOWN');
+  assert.throws(() => buildCausalTimeline({ events: [] }), TypeError);
+
+  const many = Array.from({ length: 6000 }, (_, i) => ({
+    id: `m-${i}`, timestamp: 1700000000000 + i * 1000, type: 'X', title: 'x', entity: 'h1', severity: 'LOW'
+  }));
+  const cappedDag = buildCausalTimeline(many);
+  assert.strictEqual(cappedDag.nodes.length, 5000);
+  assert.strictEqual(cappedDag.stats.truncated, true);
+  assert.strictEqual(cappedDag.stats.truncatedCount, 1000);
+  assert.strictEqual(cappedDag.stats.inputEvents, 6000);
+  console.log('✔ Test 8 passed: events capped at 5000 with truncation reported; malformed events skipped with count.');
+
+  // --- Sweep4 B-63/B-64: dwell containment, cyclic root, dup ids, sanitize ---
+  const containedDag = buildCausalTimeline([
+    { id: 'a', timestamp: 1700000000000, type: 'NETWORK_INGRESS', title: 'in', entity: 'h1', severity: 'LOW' },
+    { id: 'b', timestamp: 1700000010000, type: 'PROCESS_EXEC', title: 'exec', entity: 'h1', severity: 'CRITICAL' },
+    { id: 'c', timestamp: 1700000040000, type: 'CONTAINMENT', title: 'Workload isolated', entity: 'h1', severity: 'HIGH' }
+  ]);
+  const containedDwell = calculateDwellTime(containedDag);
+  assert.strictEqual(containedDwell.containmentTime, new Date(1700000040000).toISOString());
+  assert.strictEqual(containedDwell.timeToRemediateMs, 30000);
+  const noTimeDwell = calculateDwellTime(buildCausalTimeline([{ id: 'x', type: 'X', entity: 'h1' }]));
+  assert.strictEqual(noTimeDwell.dwellTimeMs, null);
+  assert.strictEqual(noTimeDwell.containmentTime, null);
+
+  const cyclicDag = {
+    nodes: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'a' }],
+    adjacency: new Map([['a', [{ from: 'a', to: 'b' }]], ['b', [{ from: 'b', to: 'a' }]]]),
+    inDegrees: new Map([['a', 1], ['b', 1]])
+  };
+  const cyclicRoot = identifyRootCause(cyclicDag);
+  assert.strictEqual(cyclicRoot.rootCauseNode, null, 'cyclic graph has no honest root');
+  assert.strictEqual(cyclicRoot.confidence, 0);
+  assert.strictEqual(cyclicRoot.cyclic, true);
+  assert.strictEqual(cyclicRoot.heuristic, true);
+
+  const dupDag = buildCausalTimeline([
+    { id: 'dup', timestamp: 1700000000000, type: 'X', title: 'first', entity: 'h1', severity: 'LOW' },
+    { id: 'dup', timestamp: 1700000001000, type: 'X', title: 'second', entity: 'h1', severity: 'LOW' },
+    { id: 'solo', timestamp: 1700000002000, type: 'X', title: 'solo', entity: 'h1', severity: 'LOW' }
+  ]);
+  assert.strictEqual(dupDag.nodes.length, 2);
+  assert.strictEqual(dupDag.stats.duplicateIdsDropped, 1);
+  assert.deepStrictEqual(dupDag.stats.duplicateIds, ['dup']);
+
+  const evilDag = buildCausalTimeline([
+    { id: 'evil', timestamp: 1700000000000, type: 'PROCESS_EXEC', title: 'pwn\u001b[31mRED\u0007', entity: 'h1\u001b]8;;http://x\u0007', command: 'id\u001b[2J', severity: 'bogus' }
+  ]);
+  const evilAscii = renderAsciiTimeline(evilDag);
+  assert.ok(!evilAscii.includes('\u001b'), 'rendered timeline must not carry ESC');
+  assert.ok(!evilAscii.includes('\u0007'), 'rendered timeline must not carry BEL');
+  assert.ok(evilAscii.includes('[UNKNOWN]'), 'unknown severity labelled in render');
+  const unknownTimeAscii = renderAsciiTimeline(buildCausalTimeline([{ id: 'nt', type: 'X', title: 'no time', entity: 'h1' }]));
+  assert.ok(unknownTimeAscii.includes('unknown time'));
+  console.log('✔ Test 9 passed: containment honest, cyclic root null, duplicate drops reported, render sanitized.');
 
   console.log('🎉 All Automated Root-Cause DAG Synthesis & Attack Timeline tests passed successfully!');
 }

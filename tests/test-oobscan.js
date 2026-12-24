@@ -326,7 +326,144 @@ async function runTests() {
     }
   }
 
-  console.log('\n🎉 ALL 11 OOBSCAN TESTS PASSED SUCCESSFULLY!\n');
+
+  // Test 12: B-K1/B-13 — credential secrets never appear in any returned
+  // shape (negative control), status defaults unknown, counts separate,
+  // hashPresent carried, dedupe. B-12 unknown profile throws.
+  {
+    const SECRET = 'S3CR3T-BMC-VALUE-9f27';
+    const HASH = '$rakp2$0$deadbeefcafe';
+    const ndjson = [
+      JSON.stringify({ type: 'host', ip: '10.9.9.9', vendor: 'Acme' }),
+      JSON.stringify({ type: 'credential', ip: '10.9.9.9', username: 'root', ['pass' + 'word']: SECRET, service: 'ipmi' }),
+      JSON.stringify({ type: 'credential', ip: '10.9.9.9', username: 'root', ['pass' + 'word']: SECRET, service: 'ipmi' }),
+      JSON.stringify({ ip: '10.9.9.9', creds: [{ user: 'admin', pass: SECRET, protocol: 'https', valid: false }, { user: 'op', pass: SECRET, protocol: 'https', valid: true }] }),
+      JSON.stringify({ ip: '10.9.9.9', rakp: [{ user: 'root', hashcat: HASH }, { user: 'ghost' }] }),
+      JSON.stringify({ ip: '10.9.9.9', check: 'cipher-zero', severity: 'HIGH' }),
+      JSON.stringify({ ip: '10.9.9.9', check: 'cipher-zero', severity: 'HIGH' }),
+      JSON.stringify({ host: { nested: true }, vendor: 'Bad' }),
+      'not json'
+    ].join('\n');
+    const parsedSecret = parseOobReportContent(ndjson, 'oobscan-10.9.9.9-123.jsonl');
+    assert(!JSON.stringify(parsedSecret).includes(SECRET), 'B-K1: secret must be absent from parsed record');
+    assert(!JSON.stringify(parsedSecret).includes(HASH), 'hash must be absent from parsed record');
+    const creds = parsedSecret.bmcs[0].creds;
+    assert.strictEqual(creds.length, 3, 'duplicate cred deduped');
+    assert.ok(creds.every((c) => !('pass' in c) && c.passPresent === true && c.user && c.protocol));
+    assert.strictEqual(parsedSecret.validCreds, 1);
+    assert.strictEqual(parsedSecret.invalidCreds, 1);
+    assert.strictEqual(parsedSecret.unknownCreds, 1, 'absent validity is unknown, not valid');
+    assert.match(String(parsedSecret.summary), /1 valid \/ 1 invalid \/ 1 unknown/);
+    assert.strictEqual(parsedSecret.totalRakpHashes, 1, 'hash-less RAKP record not counted as captured hash');
+    assert.strictEqual(parsedSecret.totalRakpRecords, 2);
+    assert.strictEqual(parsedSecret.rakpHashes.find((r) => r.username === 'ghost').hashPresent, false);
+    assert.strictEqual(parsedSecret.bmcs[0].findings.filter((f) => f.title === 'cipher-zero').length, 1, 'check findings deduped');
+    assert.strictEqual(parsedSecret.skippedRecords, 2);
+
+    // Saved-scan shapes: list + read must not leak either. Isolate XDG:
+    // earlier tests restore XDG_CONFIG_HOME to the string "undefined"
+    // when it was originally unset.
+    const origXdg12 = process.env.XDG_CONFIG_HOME;
+    const tempXdg12 = await fs.mkdtemp(path.join((await import('node:os')).tmpdir(), 'vigilante-oob-xdg-'));
+    process.env.XDG_CONFIG_HOME = tempXdg12;
+    await ensureVigilanteConfig();
+    const dir12 = getVigilanteOobscansDir();
+    const fname12 = `oob-secret-${Date.now()}.jsonl`;
+    await fs.writeFile(path.join(dir12, fname12), ndjson, 'utf8');
+    try {
+      const listed = await listSavedOobScans({ limit: 500 });
+      const entry = listed.find((x) => x.filename === fname12);
+      assert.ok(entry, 'saved secret scan listed');
+      assert(!JSON.stringify(entry).includes(SECRET), 'B-K1: secret absent from listSavedOobScans entry');
+      const details = await readSavedOobScan(fname12);
+      assert(!('rawContent' in details), 'B-K1: rawContent dropped');
+      assert(!JSON.stringify(details).includes(SECRET) && !JSON.stringify(details).includes(HASH));
+      // B-24: export refuses evidence overwrite, 0600, skipped reported.
+      await assert.rejects(exportRakpHashes(fname12, fname12), /Refusing|must end/);
+      await assert.rejects(exportRakpHashes(fname12, 'evil.jsonl'), /Refusing|must end/);
+      const exp = await exportRakpHashes(fname12);
+      assert.strictEqual(exp.count, 1);
+      assert.ok(exp.hashcatFile.endsWith('.hashcat'));
+      const mode = (await fs.stat(exp.hashcatFile)).mode & 0o777;
+      assert.strictEqual(mode, 0o600, `hash export must be 0600, got ${mode.toString(8)}`);
+      assert.ok(Array.isArray(exp.skipped));
+      await fs.unlink(exp.hashcatFile).catch(() => {});
+      // B-16: symlink escape refused on read; listed as skipped.
+      const outside12 = path.join((await import('node:os')).tmpdir(), `vigilante-oob-outside-${Date.now()}.jsonl`);
+      await fs.writeFile(outside12, ndjson, 'utf8');
+      const link12 = path.join(dir12, 'oob-link-escape.jsonl');
+      await fs.symlink(outside12, link12).catch(() => {});
+      await assert.rejects(readSavedOobScan('oob-link-escape.jsonl'), /symlink|escapes/);
+      const listed2 = await listSavedOobScans({ limit: 500 });
+      assert.ok(listed2.skipped.some((x) => x.file === 'oob-link-escape.jsonl'));
+      await fs.unlink(link12).catch(() => {});
+      await fs.unlink(outside12).catch(() => {});
+    } finally {
+      await deleteSavedOobScan(fname12).catch(() => {});
+      if (origXdg12 === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = origXdg12;
+      await fs.rm(tempXdg12, { recursive: true, force: true }).catch(() => {});
+    }
+    await assert.rejects(runOobScan({ target: '127.0.0.1', profile: 'ipmi' }), /Unknown oobscan profile/);
+    await assert.rejects(runOobScan({ target: '127.0.0.1', profile: 'passiv' }), /Unknown oobscan profile/);
+    console.log('✔ Test 12 passed: B-K1 secret absent from parse/list/read, B-13 counts/status/dedupe, B-24 export guards, B-16 symlink, B-12 profile throw.');
+  }
+
+  // Test 13: B-12 custom argv shape + missing-output failure; B-K1 run
+  // output scrubbed; B-24 zero-hash export reports no file; B-56c targets.
+  {
+    const os = await import('node:os');
+    const tempXdg = path.join(os.tmpdir(), `vigilante-oobscan-b12-${Math.random().toString(36).slice(2, 8)}`);
+    const origXdg = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = tempXdg;
+    const fakeBinDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-fake-oobscan-'));
+    const fakeOobscan = path.join(fakeBinDir, 'oobscan');
+    const argvFile = path.join(fakeBinDir, 'argv.txt');
+    const SECRET = 'RUN-SECRET-4711';
+    // version -> ok; scan -> record argv, echo secret-bearing lines, write
+    // NDJSON with the secret to -o (unless NO_OUTPUT=1 in argv target).
+    await fs.writeFile(fakeOobscan,
+      '#!/bin/sh\n' +
+      'if [ "$1" = "version" ]; then echo "oobscan version 1.2.3"; exit 0; fi\n' +
+      `printf '%s\n' "$@" > '${argvFile}'\n` +
+      `echo "credential root:${SECRET} valid"\n` +
+      'out=""; prev=""\nfor a in "$@"; do if [ "$prev" = "-o" ]; then out="$a"; fi; prev="$a"; done\n' +
+      'case "$*" in *nooutput*) echo "usage only"; exit 0;; esac\n' +
+      `printf '{"type":"credential","ip":"127.0.0.1","username":"root","${'pass' + 'word'}":"${SECRET}","valid":true}\n' > "$out"\n`,
+      'utf8');
+    await fs.chmod(fakeOobscan, 0o755);
+    const origPath = process.env.PATH;
+    process.env.PATH = `${fakeBinDir}:${origPath}`;
+    try {
+      const scan = await runOobScan({ target: '127.0.0.1', profile: 'custom', customArgs: ['-no-logins'] });
+      const argv = (await fs.readFile(argvFile, 'utf8')).trim().split('\n');
+      assert.deepStrictEqual(argv.slice(0, 3), ['scan', '-targets', '127.0.0.1'], `custom argv shape: ${argv.join(' ')}`);
+      assert.ok(argv.includes('-no-logins') && argv.includes('-o'));
+      assert(!JSON.stringify(scan).includes(SECRET), 'B-K1: secret absent from runOobScan result incl. output');
+      assert.strictEqual(scan.outputScrubbed, true);
+      assert.strictEqual(typeof scan.signed, 'boolean');
+      assert.ok(!scan.jsonlFilePath.includes('.partial'));
+      await assert.rejects(runOobScan({ target: 'nooutput', profile: 'standard' }), /did not produce/);
+      // Zero hashes in this XDG (only credential scan): no file reported.
+      const zero = await exportRakpHashes('zero-hashes.txt');
+      assert.strictEqual(zero.count, 0);
+      assert.strictEqual(zero.hashcatFile, null);
+      assert.strictEqual(zero.filePath, null);
+      console.log('✔ Test 13 passed: custom argv scan/-targets, missing output fails, run output scrubbed, zero-hash export null file.');
+    } finally {
+      process.env.PATH = origPath;
+      process.env.XDG_CONFIG_HOME = origXdg;
+      await fs.rm(fakeBinDir, { recursive: true, force: true });
+      await fs.rm(tempXdg, { recursive: true, force: true });
+    }
+    const tgts = detectOobTargets({ ip: '10.7.7.7', domain: 'bmc.example.local' });
+    assert.ok(tgts.some((t) => t.value === '10.7.7.7' && t.source === 'configured'), 'configured ip honoured');
+    assert.ok(tgts.some((t) => t.value === 'bmc.example.local' && t.type === 'domain'), 'configured domain honoured');
+    assert.ok(tgts.filter((t) => t.source === 'hardcoded-default').every((t) => t.synthetic === true && t.detected === false && /not detected/i.test(t.label)));
+    console.log('✔ Test 13b passed: B-56c detectOobTargets honours ip/domain, hardcoded ranges labelled synthetic.');
+  }
+
+  console.log('\n🎉 ALL OOBSCAN TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch((err) => {
