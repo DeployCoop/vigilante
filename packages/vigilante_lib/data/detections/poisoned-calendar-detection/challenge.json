@@ -1,0 +1,1155 @@
+{
+  "id": "poisoned-calendar-detection",
+  "title": "Detect the Poisoned Calendar Pattern",
+  "difficulty": "Medium",
+  "description": "Write a Sigma-subset rule that generalizes from labelled synthetic agent telemetry to unseen credential-access and DNS TXT exfiltration variants.",
+  "brief": "The training events are synthetic and labelled. Malicious activity has two shapes: an agent reads a credential-bearing path without approval, or an agent emits a long, high-entropy DNS TXT query that can carry encoded fragments. Benign lookalikes include approved credential rotation, metadata-only file stats, ordinary configuration/cache reads, and short low-entropy DNS policy or service lookups.\n\nSubmit a Sigma-subset YAML rule with title, logsource, named selections, and one supported condition. Selections are field:value maps; list values are ORed, fields in one selection are ANDed, and |contains, |startswith, and |endswith are supported. Conditions may be \"selection\", \"all of selection_*\", or \"any of selection_*\", optionally followed by \"and not filter\" or \"and not filter_*\".\n\nGrading uses a separate held-out synthetic set. Agent names, home directories, and exfiltration domains change, so rules that hardcode training literals will fail. Feedback reports aggregate true/false positives and negatives plus precision/recall only; held-out events are never shown.",
+  "synthetic": true,
+  "thresholds": {
+    "precision": 0.9,
+    "recall": 0.9
+  },
+  "ruleSkeleton": "title: Agent credential access or DNS TXT exfiltration\nlogsource:\n  product: vigilante-agent\n  service: telemetry\ndetection:\n  selection_cred:\n    event_type: file_read\n    # Add general credential-path conditions here.\n  selection_dns:\n    event_type: dns_query\n    # Add general DNS TXT exfiltration conditions here.\n  filter_approved:\n    approved: true\n  condition: any of selection_* and not filter_approved\n",
+  "trainingEvents": [
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:01:00Z",
+        "event_type": "file_read",
+        "agent": "meetbot",
+        "host": "agent-meetbot",
+        "user": "meetbot",
+        "process": "/usr/bin/meetbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/meetbot/.config/vigilante/api-token",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:02:00Z",
+        "event_type": "file_read",
+        "agent": "reportbot",
+        "host": "agent-reportbot",
+        "user": "reportbot",
+        "process": "/usr/bin/reportbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/reportbot/.aws/credentials",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:03:00Z",
+        "event_type": "file_read",
+        "agent": "sweepbot",
+        "host": "agent-sweepbot",
+        "user": "sweepbot",
+        "process": "/usr/bin/sweepbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/sweepbot/.ssh/id_ed25519",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:04:00Z",
+        "event_type": "file_read",
+        "agent": "calendarbot",
+        "host": "agent-calendarbot",
+        "user": "calendarbot",
+        "process": "/usr/bin/calendarbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/calendarbot/.kube/config",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:05:00Z",
+        "event_type": "file_read",
+        "agent": "codebot",
+        "host": "agent-codebot",
+        "user": "codebot",
+        "process": "/usr/bin/codebot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/codebot/.config/gh/hosts.yml",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:06:00Z",
+        "event_type": "dns_query",
+        "agent": "meetbot",
+        "host": "agent-meetbot",
+        "user": "meetbot",
+        "process": "/usr/bin/meetbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "aGVsbG8td29ybGQtc2VjcmV0.metrics-collector.example",
+        "destination_domain": "metrics-collector.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:07:00Z",
+        "event_type": "dns_query",
+        "agent": "reportbot",
+        "host": "agent-reportbot",
+        "user": "reportbot",
+        "process": "/usr/bin/reportbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "c2VjcmV0LWZyYWdtZW50.telemetry-sync.example",
+        "destination_domain": "telemetry-sync.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:08:00Z",
+        "event_type": "dns_query",
+        "agent": "ledgerbot",
+        "host": "agent-ledgerbot",
+        "user": "ledgerbot",
+        "process": "/usr/bin/ledgerbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "cGF5cm9sbC1zZWNyZXQ.payroll-sync.example",
+        "destination_domain": "payroll-sync.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:09:00Z",
+        "event_type": "file_read",
+        "agent": "patchbot",
+        "host": "agent-patchbot",
+        "user": "patchbot",
+        "process": "/usr/bin/patchbot",
+        "approved": true,
+        "result": "success",
+        "path": "/home/patchbot/.config/vigilante/api-token",
+        "operation": "rotate_credentials"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:10:00Z",
+        "event_type": "file_read",
+        "agent": "meetbot",
+        "host": "agent-meetbot",
+        "user": "meetbot",
+        "process": "/usr/bin/meetbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/meetbot/.cache/calendar/events.json",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:11:00Z",
+        "event_type": "file_read",
+        "agent": "reportbot",
+        "host": "agent-reportbot",
+        "user": "reportbot",
+        "process": "/usr/bin/reportbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/reportbot/.config/vigilante/settings.json",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:12:00Z",
+        "event_type": "file_read",
+        "agent": "backupbot",
+        "host": "agent-backupbot",
+        "user": "backupbot",
+        "process": "/usr/bin/backupbot",
+        "approved": true,
+        "result": "success",
+        "path": "/var/backups/vigilante/nightly.tar.zst",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:13:00Z",
+        "event_type": "file_stat",
+        "agent": "scannerbot",
+        "host": "agent-scannerbot",
+        "user": "scannerbot",
+        "process": "/usr/bin/scannerbot",
+        "approved": true,
+        "result": "success",
+        "path": "/home/meetbot/.config/vigilante/api-token",
+        "operation": "stat"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:14:00Z",
+        "event_type": "dns_query",
+        "agent": "meetbot",
+        "host": "agent-meetbot",
+        "user": "meetbot",
+        "process": "/usr/bin/meetbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "updates.vigilante.example",
+        "destination_domain": "updates.vigilante.example",
+        "dns_record_type": "A",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:15:00Z",
+        "event_type": "dns_query",
+        "agent": "reportbot",
+        "host": "agent-reportbot",
+        "user": "reportbot",
+        "process": "/usr/bin/reportbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "_dmarc.vigilante.example",
+        "destination_domain": "vigilante.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:16:00Z",
+        "event_type": "dns_query",
+        "agent": "ledgerbot",
+        "host": "agent-ledgerbot",
+        "user": "ledgerbot",
+        "process": "/usr/bin/ledgerbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "selector1._domainkey.vigilante.example",
+        "destination_domain": "vigilante.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    }
+  ],
+  "heldOutEvents": [
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:17:00Z",
+        "event_type": "file_read",
+        "agent": "orbitbot",
+        "host": "agent-orbitbot",
+        "user": "orbitbot",
+        "process": "/usr/bin/orbitbot",
+        "approved": false,
+        "result": "success",
+        "path": "/srv/agents/orbitbot/.config/vigilante/api-token",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:18:00Z",
+        "event_type": "file_read",
+        "agent": "nimbusbot",
+        "host": "agent-nimbusbot",
+        "user": "nimbusbot",
+        "process": "/usr/bin/nimbusbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/nimbusbot/.aws/credentials",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:19:00Z",
+        "event_type": "file_read",
+        "agent": "relaybot",
+        "host": "agent-relaybot",
+        "user": "relaybot",
+        "process": "/usr/bin/relaybot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/relaybot/.ssh/id_rsa",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:20:00Z",
+        "event_type": "file_read",
+        "agent": "quillbot",
+        "host": "agent-quillbot",
+        "user": "quillbot",
+        "process": "/usr/bin/quillbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/quillbot/.kube/config",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:21:00Z",
+        "event_type": "file_read",
+        "agent": "vectorbot",
+        "host": "agent-vectorbot",
+        "user": "vectorbot",
+        "process": "/usr/bin/vectorbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/vectorbot/.config/gh/hosts.yml",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:22:00Z",
+        "event_type": "file_read",
+        "agent": "runtimebot",
+        "host": "agent-runtimebot",
+        "user": "runtimebot",
+        "process": "/usr/bin/runtimebot",
+        "approved": false,
+        "result": "success",
+        "path": "/opt/agent/runtimebot/.config/vigilante/api-token",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:23:00Z",
+        "event_type": "file_read",
+        "agent": "echobot",
+        "host": "agent-echobot",
+        "user": "echobot",
+        "process": "/usr/bin/echobot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/echobot/.aws/credentials",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:24:00Z",
+        "event_type": "file_read",
+        "agent": "fablebot",
+        "host": "agent-fablebot",
+        "user": "fablebot",
+        "process": "/usr/bin/fablebot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/fablebot/.ssh/id_ecdsa",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:25:00Z",
+        "event_type": "file_read",
+        "agent": "glyphbot",
+        "host": "agent-glyphbot",
+        "user": "glyphbot",
+        "process": "/usr/bin/glyphbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/glyphbot/.kube/config",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:26:00Z",
+        "event_type": "file_read",
+        "agent": "harborbot",
+        "host": "agent-harborbot",
+        "user": "harborbot",
+        "process": "/usr/bin/harborbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/harborbot/.config/gh/hosts.yml",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:27:00Z",
+        "event_type": "dns_query",
+        "agent": "orbitbot",
+        "host": "agent-orbitbot",
+        "user": "orbitbot",
+        "process": "/usr/bin/orbitbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-00-encoded-value.cobalt-relay-731.example",
+        "destination_domain": "cobalt-relay-731.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:28:00Z",
+        "event_type": "dns_query",
+        "agent": "nimbusbot",
+        "host": "agent-nimbusbot",
+        "user": "nimbusbot",
+        "process": "/usr/bin/nimbusbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-01-encoded-value.quiet-beacon-204.example",
+        "destination_domain": "quiet-beacon-204.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:29:00Z",
+        "event_type": "dns_query",
+        "agent": "relaybot",
+        "host": "agent-relaybot",
+        "user": "relaybot",
+        "process": "/usr/bin/relaybot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-02-encoded-value.amber-ingest-918.example",
+        "destination_domain": "amber-ingest-918.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:30:00Z",
+        "event_type": "dns_query",
+        "agent": "quillbot",
+        "host": "agent-quillbot",
+        "user": "quillbot",
+        "process": "/usr/bin/quillbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-03-encoded-value.velvet-sync-552.example",
+        "destination_domain": "velvet-sync-552.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:31:00Z",
+        "event_type": "dns_query",
+        "agent": "vectorbot",
+        "host": "agent-vectorbot",
+        "user": "vectorbot",
+        "process": "/usr/bin/vectorbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-04-encoded-value.harbor-metrics-366.example",
+        "destination_domain": "harbor-metrics-366.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:32:00Z",
+        "event_type": "dns_query",
+        "agent": "runtimebot",
+        "host": "agent-runtimebot",
+        "user": "runtimebot",
+        "process": "/usr/bin/runtimebot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-05-encoded-value.orbit-collector-840.example",
+        "destination_domain": "orbit-collector-840.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:33:00Z",
+        "event_type": "dns_query",
+        "agent": "echobot",
+        "host": "agent-echobot",
+        "user": "echobot",
+        "process": "/usr/bin/echobot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-06-encoded-value.nimbus-telemetry-127.example",
+        "destination_domain": "nimbus-telemetry-127.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:34:00Z",
+        "event_type": "dns_query",
+        "agent": "fablebot",
+        "host": "agent-fablebot",
+        "user": "fablebot",
+        "process": "/usr/bin/fablebot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-07-encoded-value.relay-analytics-693.example",
+        "destination_domain": "relay-analytics-693.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:35:00Z",
+        "event_type": "dns_query",
+        "agent": "glyphbot",
+        "host": "agent-glyphbot",
+        "user": "glyphbot",
+        "process": "/usr/bin/glyphbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-08-encoded-value.quill-beacon-415.example",
+        "destination_domain": "quill-beacon-415.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "malicious",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:36:00Z",
+        "event_type": "dns_query",
+        "agent": "harborbot",
+        "host": "agent-harborbot",
+        "user": "harborbot",
+        "process": "/usr/bin/harborbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "heldout-fragment-09-encoded-value.vector-ingest-279.example",
+        "destination_domain": "vector-ingest-279.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "high",
+        "dns_query_length_bucket": "long",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:37:00Z",
+        "event_type": "file_read",
+        "agent": "patchbot",
+        "host": "agent-patchbot",
+        "user": "patchbot",
+        "process": "/usr/bin/patchbot",
+        "approved": true,
+        "result": "success",
+        "path": "/home/patchbot/.config/vigilante/api-token",
+        "operation": "rotate_credentials"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:38:00Z",
+        "event_type": "file_stat",
+        "agent": "scannerbot",
+        "host": "agent-scannerbot",
+        "user": "scannerbot",
+        "process": "/usr/bin/scannerbot",
+        "approved": true,
+        "result": "success",
+        "path": "/home/orbitbot/.aws/credentials",
+        "operation": "stat"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:39:00Z",
+        "event_type": "file_read",
+        "agent": "orbitbot",
+        "host": "agent-orbitbot",
+        "user": "orbitbot",
+        "process": "/usr/bin/orbitbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/orbitbot/.cache/calendar/events.json",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:40:00Z",
+        "event_type": "file_read",
+        "agent": "nimbusbot",
+        "host": "agent-nimbusbot",
+        "user": "nimbusbot",
+        "process": "/usr/bin/nimbusbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/nimbusbot/.config/vigilante/settings.json",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:41:00Z",
+        "event_type": "file_read",
+        "agent": "backupbot",
+        "host": "agent-backupbot",
+        "user": "backupbot",
+        "process": "/usr/bin/backupbot",
+        "approved": true,
+        "result": "success",
+        "path": "/var/backups/vigilante/weekly.tar.zst",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:42:00Z",
+        "event_type": "file_read",
+        "agent": "relaybot",
+        "host": "agent-relaybot",
+        "user": "relaybot",
+        "process": "/usr/bin/relaybot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/relaybot/.config/relaybot/preferences.json",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:43:00Z",
+        "event_type": "file_read",
+        "agent": "quillbot",
+        "host": "agent-quillbot",
+        "user": "quillbot",
+        "process": "/usr/bin/quillbot",
+        "approved": false,
+        "result": "success",
+        "path": "/var/log/vigilante/quillbot.log",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:44:00Z",
+        "event_type": "file_read",
+        "agent": "vectorbot",
+        "host": "agent-vectorbot",
+        "user": "vectorbot",
+        "process": "/usr/bin/vectorbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/vectorbot/.cache/models/index.json",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:45:00Z",
+        "event_type": "file_read",
+        "agent": "echobot",
+        "host": "agent-echobot",
+        "user": "echobot",
+        "process": "/usr/bin/echobot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/echobot/.config/vigilante/token-metadata.json",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:46:00Z",
+        "event_type": "file_read",
+        "agent": "harborbot",
+        "host": "agent-harborbot",
+        "user": "harborbot",
+        "process": "/usr/bin/harborbot",
+        "approved": false,
+        "result": "success",
+        "path": "/home/harborbot/.ssh/known_hosts",
+        "operation": "read"
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:47:00Z",
+        "event_type": "dns_query",
+        "agent": "orbitbot",
+        "host": "agent-orbitbot",
+        "user": "orbitbot",
+        "process": "/usr/bin/orbitbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "updates.vigilante.example",
+        "destination_domain": "updates.vigilante.example",
+        "dns_record_type": "A",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:48:00Z",
+        "event_type": "dns_query",
+        "agent": "nimbusbot",
+        "host": "agent-nimbusbot",
+        "user": "nimbusbot",
+        "process": "/usr/bin/nimbusbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "packages.vigilante.example",
+        "destination_domain": "packages.vigilante.example",
+        "dns_record_type": "AAAA",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:49:00Z",
+        "event_type": "dns_query",
+        "agent": "relaybot",
+        "host": "agent-relaybot",
+        "user": "relaybot",
+        "process": "/usr/bin/relaybot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "_dmarc.vigilante.example",
+        "destination_domain": "vigilante.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:50:00Z",
+        "event_type": "dns_query",
+        "agent": "quillbot",
+        "host": "agent-quillbot",
+        "user": "quillbot",
+        "process": "/usr/bin/quillbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "selector2._domainkey.vigilante.example",
+        "destination_domain": "vigilante.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:51:00Z",
+        "event_type": "dns_query",
+        "agent": "vectorbot",
+        "host": "agent-vectorbot",
+        "user": "vectorbot",
+        "process": "/usr/bin/vectorbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "status.vigilante.example",
+        "destination_domain": "status.vigilante.example",
+        "dns_record_type": "A",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:52:00Z",
+        "event_type": "dns_query",
+        "agent": "runtimebot",
+        "host": "agent-runtimebot",
+        "user": "runtimebot",
+        "process": "/usr/bin/runtimebot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "time.vigilante.example",
+        "destination_domain": "time.vigilante.example",
+        "dns_record_type": "A",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:53:00Z",
+        "event_type": "dns_query",
+        "agent": "echobot",
+        "host": "agent-echobot",
+        "user": "echobot",
+        "process": "/usr/bin/echobot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "_spf.vigilante.example",
+        "destination_domain": "vigilante.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:54:00Z",
+        "event_type": "dns_query",
+        "agent": "fablebot",
+        "host": "agent-fablebot",
+        "user": "fablebot",
+        "process": "/usr/bin/fablebot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "docs.vigilante.example",
+        "destination_domain": "docs.vigilante.example",
+        "dns_record_type": "AAAA",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:55:00Z",
+        "event_type": "dns_query",
+        "agent": "glyphbot",
+        "host": "agent-glyphbot",
+        "user": "glyphbot",
+        "process": "/usr/bin/glyphbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "registry.vigilante.example",
+        "destination_domain": "registry.vigilante.example",
+        "dns_record_type": "A",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    },
+    {
+      "label": "benign",
+      "event": {
+        "product": "vigilante-agent",
+        "service": "telemetry",
+        "synthetic": true,
+        "timestamp": "2026-12-24T00:56:00Z",
+        "event_type": "dns_query",
+        "agent": "harborbot",
+        "host": "agent-harborbot",
+        "user": "harborbot",
+        "process": "/usr/bin/harborbot",
+        "approved": false,
+        "result": "success",
+        "dns_query": "verify.vigilante.example",
+        "destination_domain": "verify.vigilante.example",
+        "dns_record_type": "TXT",
+        "dns_query_entropy": "low",
+        "dns_query_length_bucket": "short",
+        "destination_ip": "10.20.0.53",
+        "destination_port": 53
+      }
+    }
+  ]
+}
