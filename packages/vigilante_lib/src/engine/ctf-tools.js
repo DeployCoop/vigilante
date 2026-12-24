@@ -338,15 +338,16 @@ export const X86_64_ROP_GADGETS = [
   { mnemonic: 'call rsp', bytes: Buffer.from([0xff, 0xd4]), description: 'Call stack payload' }
 ];
 
+export const MAX_ROP_GADGETS = 10000;
+
 /**
  * Scans an ELF executable buffer for x86_64 Return-Oriented Programming (ROP) gadgets
  * @param {Object} [options]
- * @param {Buffer} options.binaryBuffer - ELF binary bytes to scan
+ * @param {Buffer} [options.binaryBuffer] - ELF binary bytes to scan
  * @param {string[] | null} [options.targetGadgets=null] - Gadget mnemonics to
  *   search for; null searches all known x86_64 gadgets
+ * @param {number} [options.maxGadgets] - Result cap
  */
-export const MAX_ROP_GADGETS = 10000;
-
 export function findRopGadgets({
   binaryBuffer,
   targetGadgets = null,
@@ -595,6 +596,14 @@ function parseBoundedBigInt(value, label) {
   }
 }
 
+/**
+ * @param {Object} [options]
+ * @param {bigint|string|number} [options.n] - RSA modulus
+ * @param {bigint|string|number} [options.e] - Public exponent
+ * @param {string} [options.method] - all | trial_division | fermat | wiener
+ * @param {number|null} [options.maxFermatSteps]
+ * @param {number|null} [options.maxTrialDivisions]
+ */
 export function rsaWeakPrimes({
   n,
   e = 65537n,
