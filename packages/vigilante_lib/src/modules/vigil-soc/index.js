@@ -85,6 +85,37 @@ export async function resolveVigilSocSecret(name, provided = null) {
   return resolveVigilPostgresPassword(getVigilSecretFile(name));
 }
 
+// The vendored chart declares three conditional subchart dependencies
+// (bitnami postgresql/redis, otelCollector — all disabled by default in
+// values) but ships no charts/ directory, and Helm refuses to render or
+// install a chart whose declared dependencies are missing even when every
+// condition is false ("found in Chart.yaml, but missing in charts/
+// directory"). So the install path copies the chart to a temp dir and runs
+// `helm dependency build` there: the source tree is never mutated, no
+// subchart tarballs are committed, and a fetch failure (offline operator,
+// dead chart repo) aborts the install with the helm error instead of
+// being swallowed. Caller must invoke cleanup() when done.
+export async function prepareVigilChartForInstall({ onLog = null, env = undefined } = {}) {
+  const sourceChartPath = path.join(__dirname, 'charts', 'vigil');
+  const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-vigil-chart-'));
+  const chartPath = path.join(stagingDir, 'vigil');
+  try {
+    await fs.cp(sourceChartPath, chartPath, { recursive: true });
+    if (onLog) onLog('[vigil-soc] Fetching chart dependencies (helm dependency build) into a staging copy...');
+    await execStream('helm', ['dependency', 'build', chartPath], { onLog, env });
+  } catch (err) {
+    await fs.rm(stagingDir, { recursive: true, force: true });
+    throw new Error(
+      `vigil-soc: helm dependency build failed for the vendored vigil chart ` +
+      `(subcharts are not vendored; install needs network access to the chart repositories): ${err.message}`
+    );
+  }
+  return {
+    chartPath,
+    cleanup: async () => { await fs.rm(stagingDir, { recursive: true, force: true }); }
+  };
+}
+
 export class VigilSOCModule extends BaseModule {
   constructor() {
     super({
@@ -147,7 +178,6 @@ export class VigilSOCModule extends BaseModule {
 
     // 3. Install Vigil AI-Native SOC Platform (Backend, Daemon, LLM Worker, Agent Worker, Postgres, Redis)
     if (onLog) onLog(`[vigil-soc] Deploying Vigil AI SOC '${releaseName}' (Ingress: https://${ingressHost})...`);
-    const vigilChartPath = path.join(__dirname, 'charts', 'vigil');
     const vigilDefaultValues = path.join(__dirname, 'values', 'vigil.yaml');
     const vigilValuesArgs = await resolveChartValuesArgs({
       moduleId: this.id,
@@ -184,6 +214,15 @@ export class VigilSOCModule extends BaseModule {
     const postgresPassword = await resolveVigilSocPostgresPassword();
     const jwtSecretKey = await resolveVigilSocSecret('jwt-secret-key', options?.jwtSecretKey || null);
     const agentInternalToken = await resolveVigilSocSecret('agent-internal-token', options?.agentInternalToken || null);
+    // The chart requires vigilAppPassword (vigil_app role) and refuses any
+    // two of owner/app/agent passwords being equal; generate + persist both
+    // role passwords like the owner password instead of leaving the install
+    // to fail the chart's required check.
+    const vigilAppPassword = await resolveVigilSocSecret('vigil-app-password', options?.vigilAppPassword || null);
+    const vigilAgentPassword = await resolveVigilSocSecret('vigil-agent-password', options?.vigilAgentPassword || null);
+    if (vigilAppPassword === postgresPassword || vigilAgentPassword === postgresPassword || vigilAgentPassword === vigilAppPassword) {
+      throw new Error('vigil-soc: generated Postgres role passwords must all differ; remove the colliding file under the vigilante config dir (vigil-soc/*password*) and retry');
+    }
     const passwordsOverrideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vigilante-vigil-soc-passwords-'));
     const passwordsOverridePath = path.join(passwordsOverrideDir, 'passwords.yaml');
     await fs.writeFile(passwordsOverridePath, [
@@ -191,6 +230,8 @@ export class VigilSOCModule extends BaseModule {
       '# Postgres password — do not commit, do not print. Removed after install.',
       'secrets:',
       `  postgresPassword: ${JSON.stringify(postgresPassword)}`,
+      `  vigilAppPassword: ${JSON.stringify(vigilAppPassword)}`,
+      `  vigilAgentPassword: ${JSON.stringify(vigilAgentPassword)}`,
       `  jwtSecretKey: ${JSON.stringify(jwtSecretKey)}`,
       `  agentInternalToken: ${JSON.stringify(agentInternalToken)}`,
       'config:',
@@ -200,9 +241,13 @@ export class VigilSOCModule extends BaseModule {
     ].join('\n'), { mode: 0o600 });
 
     let ldapResult = { enabled: Boolean(ldapPrep.enabled), ok: !ldapPrep.enabled };
+    let chartPrep = null;
     try {
+      // Stage a dependency-built copy of the chart (see
+      // prepareVigilChartForInstall); helm refuses the vendored tree as-is.
+      chartPrep = await prepareVigilChartForInstall({ onLog, env: kubeEnv });
       const vigilArgs = [
-        'upgrade', '--install', releaseName, vigilChartPath,
+        'upgrade', '--install', releaseName, chartPrep.chartPath,
         '--version', VIGIL_CHART_VERSION,
         '--namespace', targetNamespace,
         '--kube-context', kubeContext,
@@ -249,6 +294,7 @@ export class VigilSOCModule extends BaseModule {
       }
       return { ok, partial: !ok, namespace: targetNamespace, releaseName, ingressHost, ldap: ldapResult };
     } finally {
+      if (chartPrep) await chartPrep.cleanup();
       await fs.rm(passwordsOverrideDir, { recursive: true, force: true });
       await ldapPrep.cleanup();
     }
