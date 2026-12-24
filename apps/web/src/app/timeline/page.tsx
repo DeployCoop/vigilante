@@ -23,6 +23,9 @@ interface TimelineNode {
 interface TimelineData {
   nodes: TimelineNode[];
   edges: unknown[];
+  // Route is honest-empty until a telemetry source is wired.
+  dataSource?: string;
+  synthetic?: boolean;
   // Real shapes from the timeline engine: identifyRootCause returns
   // {rootCauseNode, initialVector, confidence}; calculateDwellTime
   // returns {dwellTimeString, ...}. There is no `title`/`entity` on
@@ -142,7 +145,7 @@ export default function TimelinePage() {
             {nodes.length} Nodes / {edges.length} Edges
           </div>
           <div className="text-[11px] text-slate-500 pt-0.5">
-            Zero Disjoint Clusters
+            {nodes.length === 0 ? 'No events ingested' : 'Causal links between ingested events'}
           </div>
         </div>
       </div>
@@ -153,7 +156,7 @@ export default function TimelinePage() {
         <div className="lg:col-span-2 space-y-3">
           <div className="p-3 bg-slate-900/80 border border-slate-800 rounded-t-xl text-slate-400 font-bold uppercase flex items-center justify-between text-[11px]">
             <span>Causal Event Sequence (Chronological)</span>
-            <span>Heterogeneous Telemetry (Falco + Zeek + Wazuh)</span>
+            <span>{data?.dataSource === 'none' ? 'No telemetry source wired — nothing ingested' : 'Heterogeneous Telemetry (Falco + Zeek + Wazuh)'}</span>
           </div>
 
           <div className="space-y-2">

@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { errorMessage } from '@/lib/envelope';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 import {
   Server,
   RefreshCw,
@@ -34,6 +35,7 @@ export default function PodsPage() {
   const [selectedNamespace, setSelectedNamespace] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [clusterName, setClusterName] = useState<string>('vigilante-dev');
   const [activeModal, setActiveModal] = useState<{
     pod: PodItem;
@@ -45,16 +47,19 @@ export default function PodsPage() {
 
   const fetchPods = useCallback((ns: string) => {
     fetch(`/api/pods?namespace=${ns}`)
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.success) {
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setLoadError(describeLoadFailure(res.status, data, 'Pods request failed'));
+        } else {
+          setLoadError(null);
           setPods(data.pods || []);
           if (data.namespaces) setNamespaces(['all', ...data.namespaces]);
           if (data.clusterName) setClusterName(data.clusterName);
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Pods request failed'); setLoading(false); });
   }, []);
 
   useEffect(() => {
@@ -121,6 +126,8 @@ export default function PodsPage() {
 
   return (
     <div className="space-y-6">
+      {loadError && <LoadErrorBanner label="Pods" message={loadError} />}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-3">

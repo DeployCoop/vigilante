@@ -9,6 +9,7 @@ import {
   Search,
   Terminal,
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface Playbook {
   id: string;
@@ -26,15 +27,19 @@ export default function ThreatSimPage() {
   const [targetNamespace, setTargetNamespace] = useState<string>('opensearch');
   const [filterText, setFilterText] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [executing, setExecuting] = useState<boolean>(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const fetchPlaybooks = useCallback(() => {
     fetch('/api/threatsim')
-      .then((res) => res.json())
-      .then((d) => {
-        if (d.success) {
+      .then(async (res) => {
+        const d = await res.json().catch(() => null);
+        if (!res.ok || !d?.success) {
+          setLoadError(describeLoadFailure(res.status, d, 'Playbooks request failed'));
+        } else {
+          setLoadError(null);
           setPlaybooks(d.playbooks || []);
           if (d.playbooks?.length > 0) {
             setSelectedPlaybook((prev) => prev ?? d.playbooks[0]);
@@ -42,7 +47,7 @@ export default function ThreatSimPage() {
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Playbooks request failed'); setLoading(false); });
   }, []);
 
   useEffect(() => {
@@ -89,6 +94,8 @@ export default function ThreatSimPage() {
 
   return (
     <div className="space-y-6">
+      {loadError && <LoadErrorBanner label="Threat-sim playbooks" message={loadError} />}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-3">

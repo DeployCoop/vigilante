@@ -8,6 +8,7 @@ import {
   Trophy,
   Target,
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface Scenario {
   id: string;
@@ -47,17 +48,24 @@ export default function PurpleTeamPage() {
   const [simulating, setSimulating] = useState<boolean>(false);
   const [lastSimulation, setLastSimulation] = useState<Simulation | null>(null);
   const [scorecard, setScorecard] = useState<Scorecard | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // Route marks the run synthetic / detectionSource 'simulated-script':
+  // grade, verdict, and MTTD are script outputs, not measurements.
+  const [simulatedScript, setSimulatedScript] = useState<boolean>(false);
 
   const fetchScenarios = () => {
     fetch('/api/purpleteam')
-      .then((res) => res.json())
-      .then((d) => {
-        if (d.success) {
+      .then(async (res) => {
+        const d = await res.json().catch(() => null);
+        if (!res.ok || !d?.success) {
+          setLoadError(describeLoadFailure(res.status, d, 'Scenarios request failed'));
+        } else {
+          setLoadError(null);
           setScenarios(d.scenarios || []);
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Scenarios request failed'); setLoading(false); });
   };
 
   useEffect(() => {
@@ -76,6 +84,7 @@ export default function PurpleTeamPage() {
       if (data.success) {
         setLastSimulation(data.simulation);
         setScorecard(data.scorecard);
+        setSimulatedScript(data.synthetic === true || data.detectionSource === 'simulated-script');
       }
     } catch (err) {
       console.error(err);
@@ -93,6 +102,8 @@ export default function PurpleTeamPage() {
 
   return (
     <div className="space-y-6">
+      {loadError && <LoadErrorBanner label="Purple-team scenarios" message={loadError} />}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-3">
@@ -188,6 +199,11 @@ export default function PurpleTeamPage() {
                     </div>
                     <div>
                       <h3 className="text-base font-bold text-white">Defense Verdict & ATT&CK Scorecard</h3>
+                      {simulatedScript && (
+                        <p className="text-amber-300 text-[11px] font-mono">
+                          Scripted outcome — grade, verdict, and dwell time are simulation outputs, not measured detection.
+                        </p>
+                      )}
                       <p className="text-slate-400 text-xs">
                         Adversary: {lastSimulation?.scenarioName || 'Wargame'}
                       </p>
@@ -211,7 +227,7 @@ export default function PurpleTeamPage() {
                     </div>
                   </div>
                   <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 text-center">
-                    <div className="text-[10px] text-slate-500 uppercase">Mean Time To Detect</div>
+                    <div className="text-[10px] text-slate-500 uppercase">Mean Time To Detect{simulatedScript ? ' (scripted)' : ''}</div>
                     <div className="text-lg font-bold text-cyan-400 pt-0.5">{scorecard.mttdSec}s</div>
                   </div>
                   <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 text-center">
@@ -270,7 +286,7 @@ export default function PurpleTeamPage() {
               <Swords className="w-8 h-8 text-slate-600" />
               <p>No Purple Team simulation executed yet.</p>
               <p className="text-[11px] text-slate-600">
-                Select an APT adversary scenario on the left and click &quot;Start Autonomous Purple Wargame&quot; to measure detection dwell time.
+                Select an APT adversary scenario on the left and click &quot;Start Autonomous Purple Wargame&quot; to run the scripted simulation.
               </p>
             </div>
           )}

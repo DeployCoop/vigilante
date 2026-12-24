@@ -44,8 +44,11 @@ export async function GET(req: Request) {
     return NextResponse.json({
       success: false,
       error: publicErrorMessage(err),
-      clusterName: 'vigilante-dev',
-      domain: 'vigilante.local',
+      // No fabricated cluster identity on error: consumers that read
+      // fields without checking `success` must see nulls, not a
+      // cluster that may not be the configured one.
+      clusterName: null,
+      domain: null,
       modules: []
     }, { status: 500 });
   }

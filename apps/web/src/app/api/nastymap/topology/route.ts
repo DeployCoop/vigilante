@@ -68,7 +68,12 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      // Scan/topology data is real; GeoIP enrichment is synthetic
+      // (null coords for unknown/private, runner 'none') -- say so
+      // instead of a blanket synthetic:false.
       synthetic: false,
+      geoSynthetic: true,
+      runner: 'none',
       dataSource: 'saved-scan',
       scanTarget: targetScan.target,
       scanArgs: targetScan.args,

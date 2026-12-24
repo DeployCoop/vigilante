@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { errorMessage } from '@/lib/envelope';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 import {
   Layers,
   CheckCircle2,
@@ -31,20 +32,24 @@ export default function ModulesPage() {
   const [modules, setModules] = useState<ModuleItem[]>([]);
   const [selectedNamespace, setSelectedNamespace] = useState<string>('default');
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [actionLogs, setActionLogs] = useState<string[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const fetchModules = useCallback((ns: string) => {
     fetch(`/api/modules?namespace=${encodeURIComponent(ns)}`)
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.success) {
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setLoadError(describeLoadFailure(res.status, data, 'Modules request failed'));
+        } else {
+          setLoadError(null);
           setModules(data.modules || []);
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Modules request failed'); setLoading(false); });
   }, []);
 
   useEffect(() => {
@@ -132,6 +137,8 @@ export default function ModulesPage() {
           </button>
         </div>
       </div>
+
+      {loadError && <LoadErrorBanner label="Modules" message={loadError} />}
 
       {statusMessage && (
         <div className="p-3 rounded-lg bg-cyan-950/60 border border-cyan-800 text-cyan-300">

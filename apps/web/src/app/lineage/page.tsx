@@ -19,6 +19,11 @@ interface LineageData {
   anomalies: LineageAnomaly[];
   tree?: { totalProcesses?: number };
   ascii?: string;
+  // Route is honest-empty until a lineage source is wired:
+  // dataSource 'none' means nothing was inspected, so the empty
+  // anomalies list must not render as "ancestry clean".
+  dataSource?: string;
+  synthetic?: boolean;
 }
 
 export default function LineagePage() {
@@ -55,6 +60,8 @@ export default function LineagePage() {
   const anomalies = data?.anomalies || [];
   const tree = data?.tree;
   const ascii = data?.ascii;
+  const noSource = data?.dataSource === 'none';
+  const inspectedClean = !noSource && !error && anomalies.length === 0 && (tree?.totalProcesses ?? 0) > 0;
 
   return (
     <div className="space-y-6">
@@ -99,23 +106,33 @@ export default function LineagePage() {
         className={`p-4 rounded-xl border font-mono text-xs space-y-2 ${
           anomalies.length > 0
             ? 'bg-rose-950/30 border-rose-800/80 text-rose-300'
-            : 'bg-emerald-950/20 border-emerald-800/60 text-emerald-300'
+            : inspectedClean
+              ? 'bg-emerald-950/20 border-emerald-800/60 text-emerald-300'
+              : 'bg-slate-900/60 border-slate-700 text-slate-300'
         }`}
       >
         <div className="flex items-center justify-between font-bold text-sm">
           <div className="flex items-center gap-2">
             {anomalies.length > 0 ? (
               <AlertTriangle className="w-4 h-4 text-rose-400" />
-            ) : (
+            ) : inspectedClean ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-amber-400" />
             )}
             <span>
               {anomalies.length > 0
                 ? `Active Process Lineage Anomalies (${anomalies.length})`
-                : 'Process Ancestry Clean: No LOLBin or Shell Breakouts Detected'}
+                : inspectedClean
+                  ? 'Process Ancestry Clean: No LOLBin or Shell Breakouts Detected'
+                  : noSource
+                    ? 'No lineage source wired — process ancestry was not inspected'
+                    : 'No lineage data loaded — ancestry not assessed'}
             </span>
           </div>
-          <span className="text-[11px] font-normal opacity-80">eBPF Syscall Ingestion</span>
+          <span className="text-[11px] font-normal opacity-80">
+            {noSource ? 'dataSource: none' : 'eBPF Syscall Ingestion'}
+          </span>
         </div>
 
         {anomalies.length > 0 && (

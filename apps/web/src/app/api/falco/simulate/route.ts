@@ -20,6 +20,10 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      // Rule 4: simulated event + scripted SOAR verdict, marked like
+      // every other simulation route (purpleteam/threatsim/deception).
+      synthetic: true,
+      simulated: true,
       event,
       soarAction
     });

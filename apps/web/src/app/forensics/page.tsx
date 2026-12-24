@@ -7,6 +7,7 @@ import {
   FileCode,
   Package,
 } from 'lucide-react';
+import { LoadErrorBanner, describeLoadFailure } from '@/components/honest-state';
 
 interface CarvedFile {
   fileName: string;
@@ -19,19 +20,23 @@ export default function ForensicsPage() {
   const [files, setFiles] = useState<CarvedFile[]>([]);
   const [ladder, setLadder] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'files' | 'ladder'>('files');
 
   const fetchForensics = () => {
     fetch('/api/forensics')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.success) {
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success) {
+          setLoadError(describeLoadFailure(res.status, data, 'Forensics request failed'));
+        } else {
+          setLoadError(null);
           setFiles(data.files || []);
           setLadder(data.ladder || '');
         }
         setLoading(false);
       })
-      .catch(() => setLoading(false));
+      .catch(() => { setLoadError('Forensics request failed'); setLoading(false); });
   };
 
   useEffect(() => {
@@ -40,6 +45,8 @@ export default function ForensicsPage() {
 
   return (
     <div className="space-y-6">
+      {loadError && <LoadErrorBanner label="Forensics" message={loadError} />}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-3">
