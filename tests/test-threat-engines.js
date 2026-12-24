@@ -45,8 +45,17 @@ async function runTests() {
   }
   console.log('✔ Test 2 passed: Verified Helm charts and template files for all 5 modules.');
 
-  // Test 3: Endpoints generation
+  // Test 3: Endpoints generation. ZAP ingress is opt-in (D-2): no
+  // endpoint is listed by default; the URL appears only on opt-in.
   for (const { mod, id } of modules) {
+    if (id === 'zap') {
+      const off = await mod.getEndpoints({ domain: 'lab.local', namespace: id });
+      assert.deepStrictEqual(off, [], 'ZAP must not list an ingress endpoint by default');
+      const on = await mod.getEndpoints({ domain: 'lab.local', namespace: id, options: { enableIngress: true } });
+      assert(Array.isArray(on) && on.length >= 1, 'Endpoints should be generated for zap on ingress opt-in');
+      assert(on[0].url.includes('lab.local'), 'URL should include lab.local for zap');
+      continue;
+    }
     const eps = await mod.getEndpoints({ domain: 'lab.local', namespace: id });
     assert(Array.isArray(eps) && eps.length >= 1, `Endpoints should be generated for ${id}`);
     assert(eps[0].url.includes(`lab.local`), `URL should include lab.local for ${id}`);

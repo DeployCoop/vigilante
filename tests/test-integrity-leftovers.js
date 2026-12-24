@@ -85,6 +85,8 @@ console.log('✔ Test 2 passed: Profile argv shapes are unified around buildArgs
   const stub = `#!/bin/sh
 if [ "$1" = "version" ]; then echo "oobscan version 9.9.9"; exit 0; fi
 printf '%s\n' "$@" > ${argvFile}
+prev=""
+for a in "$@"; do if [ "$prev" = "-o" ]; then : > "$a"; fi; prev="$a"; done
 exit 0
 `;
   const stubPath = path.join(binDir, 'oobscan');
