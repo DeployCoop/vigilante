@@ -13,23 +13,39 @@ import { logger } from '../utils/logger.js';
 export function auditWorkloadIdentity(workloads = []) {
   const findings = [];
 
+  // Name-based heuristic only: the actual attached policies/role
+  // assignments are NOT inspected. Severity comes from known managed
+  // policy names or whole delimited tokens (admin/root/owner/editor),
+  // never raw substrings — 'notadmin-readonly' is not an admin.
+  const AWS_CRITICAL_POLICIES = ['AdministratorAccess', 'PowerUserAccess', 'IAMFullAccess', 'AWSAccountManagementFullAccess'];
+  const AWS_MEDIUM_POLICIES = ['AmazonS3FullAccess', 'AmazonDynamoDBFullAccess', 'AmazonSQSFullAccess', 'AmazonEC2FullAccess', 'AmazonRDSFullAccess'];
+  const tokensOf = (s) => String(s).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const HEURISTIC_NOTE = 'Heuristic name match only; attached policies were not inspected.';
+
   for (const wl of workloads) {
     const meta = wl.metadata || {};
     const annotations = meta.annotations || {};
     const name = meta.name || 'unknown-workload';
-    const namespace = meta.namespace || 'default';
+    const namespace = meta.namespace || 'unknown';
 
     // 1. AWS IRSA Detection & Audit
     const awsRoleArn = annotations['eks.amazonaws.com/role-arn'];
     if (awsRoleArn) {
-      const lowerArn = awsRoleArn.toLowerCase();
+      const roleName = String(awsRoleArn).split('/').pop() || '';
+      const tokens = tokensOf(roleName);
       let severity = 'LOW';
       let message = `Workload bound to AWS IAM Role: ${awsRoleArn}`;
 
-      if (lowerArn.includes('admin') || lowerArn.includes('root') || lowerArn.includes('poweruser')) {
+      if (
+        AWS_CRITICAL_POLICIES.some(p => roleName.includes(p)) ||
+        tokens.some(t => ['admin', 'administrator', 'root', 'poweruser'].includes(t))
+      ) {
         severity = 'CRITICAL';
-        message = `High-privilege AWS IAM Role detected: ${awsRoleArn}`;
-      } else if (lowerArn.includes('s3') || lowerArn.includes('dynamo') || lowerArn.includes('sqs')) {
+        message = `High-privilege AWS IAM Role name detected: ${awsRoleArn}`;
+      } else if (
+        AWS_MEDIUM_POLICIES.some(p => roleName.includes(p)) ||
+        tokens.some(t => ['s3', 'dynamodb', 'dynamo', 'sqs'].includes(t))
+      ) {
         severity = 'MEDIUM';
       }
 
@@ -40,7 +56,9 @@ export function auditWorkloadIdentity(workloads = []) {
         namespace,
         identityArn: awsRoleArn,
         severity,
-        message,
+        heuristic: true,
+        assessment: 'heuristic-name-match',
+        message: `${message} (${HEURISTIC_NOTE})`,
         remediation: 'Scope IAM policies to minimum required actions. Avoid AdministratorAccess.'
       });
     }
@@ -48,13 +66,17 @@ export function auditWorkloadIdentity(workloads = []) {
     // 2. GCP Workload Identity Detection & Audit
     const gcpSa = annotations['iam.gke.io/gcp-service-account'];
     if (gcpSa) {
-      const lowerSa = gcpSa.toLowerCase();
+      const localPart = String(gcpSa).split('@')[0];
+      const tokens = tokensOf(localPart);
       let severity = 'LOW';
       let message = `Workload bound to GCP Service Account: ${gcpSa}`;
 
-      if (lowerSa.includes('admin') || lowerSa.includes('owner') || lowerSa.includes('editor')) {
+      if (
+        /(^|\/)roles\/(owner|editor|iam\.securityAdmin)\b/.test(String(gcpSa)) ||
+        tokens.some(t => ['admin', 'administrator', 'owner', 'editor', 'root'].includes(t))
+      ) {
         severity = 'CRITICAL';
-        message = `High-privilege GCP Service Account detected: ${gcpSa}`;
+        message = `High-privilege GCP Service Account name detected: ${gcpSa}`;
       }
 
       findings.push({
@@ -64,12 +86,16 @@ export function auditWorkloadIdentity(workloads = []) {
         namespace,
         identityArn: gcpSa,
         severity,
-        message,
+        heuristic: true,
+        assessment: 'heuristic-name-match',
+        message: `${message} (${HEURISTIC_NOTE})`,
         remediation: 'Use fine-grained IAM roles rather than Owner or Editor primitives.'
       });
     }
 
-    // 3. Azure Workload Identity Detection & Audit
+    // 3. Azure Workload Identity Detection. A client-id alone carries no
+    // privilege information, so severity is explicitly UNKNOWN rather
+    // than a fabricated LOW.
     const azureClientId = annotations['azure.workload.identity/client-id'];
     if (azureClientId) {
       findings.push({
@@ -78,8 +104,10 @@ export function auditWorkloadIdentity(workloads = []) {
         resourceName: name,
         namespace,
         identityArn: azureClientId,
-        severity: 'LOW',
-        message: `Workload bound to Azure Entra Client ID: ${azureClientId}`,
+        severity: 'UNKNOWN',
+        heuristic: false,
+        assessment: 'not-assessed',
+        message: `Workload bound to Azure Entra Client ID: ${azureClientId} (privilege not assessed: role assignments are not visible from the client-id)`,
         remediation: 'Ensure App Registration has least-privilege Graph and ARM permissions.'
       });
     }
@@ -125,15 +153,37 @@ const KMS_KEY_FIELDS = [
  * @param {*} enc The encryption / sse value from a bucket config
  * @returns {boolean}
  */
+const DISABLED_SSE_VALUES = new Set(['none', 'disabled', 'off', 'false', 'no']);
+
+/**
+ * Does this value explicitly assert encryption is OFF? An explicit
+ * negative (sseAlgorithm 'none'/'disabled', enabled:false) wins over
+ * any positive signal in the same config — contradictory configs fail
+ * closed instead of counting as encrypted.
+ */
+export function encryptionExplicitlyDisabled(enc) {
+  if (enc === false) return true;
+  if (typeof enc === 'string') return DISABLED_SSE_VALUES.has(enc.trim().toLowerCase());
+  if (enc !== null && typeof enc === 'object') {
+    if (enc.enabled === false) return true;
+    const algo = typeof enc.sseAlgorithm === 'string' ? enc.sseAlgorithm.trim().toLowerCase() : '';
+    if (algo && DISABLED_SSE_VALUES.has(algo)) return true;
+  }
+  return false;
+}
+
 export function encryptionSignalPresent(enc) {
+  if (encryptionExplicitlyDisabled(enc)) return false;
   if (enc === true) return true;
   if (typeof enc === 'string') {
     return KNOWN_SSE_ALGORITHMS.has(enc.trim().toLowerCase());
   }
   if (enc !== null && typeof enc === 'object') {
-    if (enc.enabled === true) return true;
     const algo = typeof enc.sseAlgorithm === 'string' ? enc.sseAlgorithm.trim().toLowerCase() : '';
-    if (algo && KNOWN_SSE_ALGORITHMS.has(algo)) return true;
+    // A present-but-unrecognized algorithm is not encryption, even if
+    // enabled:true or a key reference rides along (fail closed).
+    if (algo) return KNOWN_SSE_ALGORITHMS.has(algo);
+    if (enc.enabled === true) return true;
     for (const key of KMS_KEY_FIELDS) {
       if (typeof enc[key] === 'string' && enc[key].length > 0) return true;
     }
@@ -155,15 +205,30 @@ export function auditCloudStorageExposure(storageConfigs = []) {
   // a grant object (GCS {entity: 'allUsers'}, AWS {grantee URI:
   // '.../groups/global/AllUsers'}). Scanning only bare strings missed
   // every real object-shaped grant.
+  // Iterative, depth/node-capped, cycle-safe scan: caller-supplied
+  // grant JSON must not stack-overflow the tool. A grant too deep or
+  // too large to fully inspect fails closed (treated as public).
+  const MAX_GRANT_DEPTH = 32;
+  const MAX_GRANT_NODES = 10000;
   const grantIsPublic = (grant) => {
-    const strings = [];
-    const collect = (v) => {
-      if (typeof v === 'string') strings.push(v);
-      else if (Array.isArray(v)) v.forEach(collect);
-      else if (v && typeof v === 'object') Object.values(v).forEach(collect);
-    };
-    collect(grant);
-    return strings.some(v => v === 'allUsers' || v === 'allAuthenticatedUsers' || v.includes('global/AllUsers') || v.includes('global/AuthenticatedUsers'));
+    const seen = new Set();
+    const stack = [{ value: grant, depth: 0 }];
+    let nodes = 0;
+    while (stack.length > 0) {
+      const { value, depth } = stack.pop();
+      if (++nodes > MAX_GRANT_NODES || depth > MAX_GRANT_DEPTH) return true;
+      if (typeof value === 'string') {
+        if (value === 'allUsers' || value === 'allAuthenticatedUsers' || value.includes('global/AllUsers') || value.includes('global/AuthenticatedUsers')) {
+          return true;
+        }
+      } else if (value && typeof value === 'object') {
+        if (seen.has(value)) continue;
+        seen.add(value);
+        const children = Array.isArray(value) ? value : Object.values(value);
+        for (const child of children) stack.push({ value: child, depth: depth + 1 });
+      }
+    }
+    return false;
   };
 
   for (const b of storageConfigs) {
@@ -191,9 +256,12 @@ export function auditCloudStorageExposure(storageConfigs = []) {
     // unknown config — {} , 'none', 'disabled', or any unrecognized
     // string — is NOT encryption: treating it as encrypted cleared
     // buckets that have no encryption at all (fail-open in reverse).
-    const isEncrypted = b.encryptionEnabled === true
+    const explicitlyDisabled = encryptionExplicitlyDisabled(b.encryption)
+      || encryptionExplicitlyDisabled(b.sse)
+      || b.encryptionEnabled === false;
+    const isEncrypted = !explicitlyDisabled && (b.encryptionEnabled === true
       || encryptionSignalPresent(b.encryption)
-      || encryptionSignalPresent(b.sse);
+      || encryptionSignalPresent(b.sse));
     if (!isEncrypted) {
       findings.push({
         provider,
@@ -205,8 +273,27 @@ export function auditCloudStorageExposure(storageConfigs = []) {
       });
     }
 
-    // Check 3: Versioning Disabled
-    if (b.versioning === false || b.versioningEnabled === false) {
+    // Check 3: Versioning. Only an explicit enabled signal passes;
+    // absent/unknown state is its own finding (fail closed, consistent
+    // with the encryption stance) instead of silently passing.
+    const versioningState = (() => {
+      const raw = b.versioning ?? b.versioningEnabled;
+      if (raw === true) return 'enabled';
+      if (raw === false) return 'disabled';
+      if (typeof raw === 'string') {
+        const v = raw.trim().toLowerCase();
+        if (v === 'enabled' || v === 'true') return 'enabled';
+        if (v === 'suspended' || v === 'disabled' || v === 'false') return 'disabled';
+        return 'unknown';
+      }
+      if (raw && typeof raw === 'object') {
+        const status = String(raw.status || raw.state || '').trim().toLowerCase();
+        if (status === 'enabled') return 'enabled';
+        if (status === 'suspended' || status === 'disabled') return 'disabled';
+      }
+      return 'unknown';
+    })();
+    if (versioningState === 'disabled') {
       findings.push({
         provider,
         type: 'STORAGE_NO_VERSIONING',
@@ -214,6 +301,15 @@ export function auditCloudStorageExposure(storageConfigs = []) {
         severity: 'MEDIUM',
         message: `Storage bucket '${bucketName}' does not have object versioning enabled`,
         remediation: 'Enable versioning and object locks to protect against ransomware.'
+      });
+    } else if (versioningState === 'unknown') {
+      findings.push({
+        provider,
+        type: 'STORAGE_VERSIONING_UNKNOWN',
+        resourceName: bucketName,
+        severity: 'MEDIUM',
+        message: `Storage bucket '${bucketName}' versioning state is unknown/not reported; treated as not enabled until verified`,
+        remediation: 'Report the bucket versioning state and enable versioning and object locks to protect against ransomware.'
       });
     }
   }

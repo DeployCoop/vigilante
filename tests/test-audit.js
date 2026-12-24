@@ -1,4 +1,7 @@
 import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { auditFileContent, generateSarifReport, runPipelineAudit } from '../src/engine/audit.js';
 
 async function runTests() {
@@ -77,7 +80,54 @@ CMD ["node", "server.js"]
   assert(typeof auditResult.summary.HIGH === 'number');
   console.log(`✔ Test 4 passed: runPipelineAudit scanned ${auditResult.filesScanned} files. Gate Failed: ${auditResult.failed}.`);
 
-  console.log('🎉 ALL 4 SHIFT-LEFT AUDIT TESTS PASSED SUCCESSFULLY!\n');
+  // Test 5 (A-15): comments do not flag; spacing variants do; heuristic labeled
+  const commented = auditFileContent('pod.yaml', '# privileged: true\nspec:\n  containers:\n    - name: c\n      resources:\n        limits: {cpu: "1"}\n        requests: {cpu: "0.5"}\n');
+  assert.ok(!commented.some(f => f.ruleId === 'VIGIL-K8S-001'), 'commented privileged must not flag');
+  const noSpace = auditFileContent('pod.yaml', 'spec:\n  securityContext:\n    privileged:true\n');
+  const priv = noSpace.find(f => f.ruleId === 'VIGIL-K8S-001');
+  assert.ok(priv, 'privileged:true (no space) must flag');
+  assert.strictEqual(priv.heuristic, true);
+  assert.strictEqual(priv.line, 3);
+  const flow = auditFileContent('pod.yaml', 'securityContext: {privileged: true}\n');
+  assert.ok(flow.some(f => f.ruleId === 'VIGIL-K8S-001'), 'flow-style privileged must flag');
+  console.log('✔ Test 5 passed: comment stripping + spacing/flow variants + heuristic label.');
+
+  // Test 6 (A-15): last USER wins in Dockerfile
+  const overridden = auditFileContent('Dockerfile', 'FROM node:20\nUSER root\nRUN echo hi\nUSER 10001\n');
+  assert.ok(!overridden.some(f => f.ruleId === 'VIGIL-DOCKER-001'), 'later non-root USER overrides root');
+  const commentedUser = auditFileContent('Dockerfile', 'FROM node:20\n# USER 10001\n');
+  assert.ok(commentedUser.some(f => f.ruleId === 'VIGIL-DOCKER-001'), 'commented USER does not count');
+  console.log('✔ Test 6 passed: Dockerfile last-USER-wins.');
+
+  // Test 7 (A-22): unknown failOn throws
+  await assert.rejects(() => runPipelineAudit('.', { failOn: 'CRITCAL' }), /Unknown failOn/);
+  console.log('✔ Test 7 passed: unknown failOn throws instead of silently gating on HIGH.');
+
+  // Test 8 (A-15): symlink escape blocked, size cap fails closed
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vigilante-audit-a15-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'vigilante-audit-outside-'));
+  try {
+    fs.writeFileSync(path.join(root, 'ok.yaml'), 'kind: Pod\nresources:\n  limits: {}\n  requests: {}\n');
+    fs.writeFileSync(path.join(outside, 'evil.yaml'), 'securityContext:\n  privileged: true\n');
+    fs.symlinkSync(path.join(outside, 'evil.yaml'), path.join(root, 'escape.yaml'));
+    fs.symlinkSync(outside, path.join(root, 'escape-dir'));
+    const contained = await runPipelineAudit(root, { failOn: 'CRITICAL' });
+    assert.strictEqual(contained.filesScanned, 1, `only in-target file scanned, got ${contained.filesScanned}`);
+    assert.ok(contained.entriesSkippedOutsideTarget >= 1, 'symlink escapes counted');
+    assert.ok(!contained.findings.some(f => f.ruleId === 'VIGIL-K8S-001'), 'outside privileged manifest not scanned');
+
+    fs.writeFileSync(path.join(root, 'big.yaml'), 'x'.repeat(5000));
+    const capped = await runPipelineAudit(root, { failOn: 'CRITICAL', maxFileSizeBytes: 1024 });
+    assert.strictEqual(capped.filesSkippedTooLarge, 1);
+    assert.strictEqual(capped.complete, false);
+    assert.strictEqual(capped.passed, false, 'incomplete scan must not pass the gate');
+    console.log('✔ Test 8 passed: symlink escape contained; oversized file caps fail closed.');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+
+  console.log('🎉 ALL 8 SHIFT-LEFT AUDIT TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

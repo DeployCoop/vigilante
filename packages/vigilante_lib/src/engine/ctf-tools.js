@@ -90,6 +90,26 @@ export async function checksec(binaryPathOrBuffer) {
 
   const is64 = buf[4] === 2;
   const isLittleEndian = buf[5] === 1;
+
+  // A 64-bit ELF header is 64 bytes; the phentsize/phnum fields live at
+  // offsets 54/56, past the 52-byte minimum checked above. A truncated
+  // header must not throw out of the parser.
+  const headerSize = is64 ? 64 : 52;
+  if (buf.length < headerSize) {
+    return {
+      isElf: true,
+      malformed: true,
+      arch: is64 ? 'x86_64' : 'x86',
+      bits: is64 ? 64 : 32,
+      endian: isLittleEndian ? 'little' : 'big',
+      relro: 'Unknown (truncated header)',
+      canary: false,
+      nx: false,
+      pie: false,
+      summary: 'Malformed ELF: truncated header'
+    };
+  }
+
   const e_type = isLittleEndian ? buf.readUInt16LE(16) : buf.readUInt16BE(16);
 
   // Read Program Headers
@@ -103,9 +123,16 @@ export async function checksec(binaryPathOrBuffer) {
   let hasGnuStack = false;
   let isStackExecutable = false;
 
+  // Crafted headers can declare a phentsize smaller than the fields we
+  // read (p_type is 4 bytes; p_flags sits at +4 on 64-bit, +24 on
+  // 32-bit). Every read is bounds-checked against the buffer itself,
+  // not just offset+phentsize, so a tiny phentsize cannot make
+  // readUInt32 throw or read into the next entry.
+  const minPhentsize = is64 ? 8 : 28;
   for (let i = 0; i < phnum; i++) {
+    if (phentsize < 4) break;
     const offset = phoff + i * phentsize;
-    if (offset + phentsize > buf.length) break;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset + 4 > buf.length) break;
 
     const p_type = isLittleEndian ? buf.readUInt32LE(offset) : buf.readUInt32BE(offset);
 
@@ -117,9 +144,11 @@ export async function checksec(binaryPathOrBuffer) {
     if (p_type === 0x6474e551) {
       hasGnuStack = true;
       const flagsOffset = is64 ? offset + 4 : offset + 24;
-      const p_flags = isLittleEndian ? buf.readUInt32LE(flagsOffset) : buf.readUInt32BE(flagsOffset);
-      // PF_X = 1
-      isStackExecutable = (p_flags & 1) !== 0;
+      if (phentsize >= minPhentsize && flagsOffset + 4 <= buf.length) {
+        const p_flags = isLittleEndian ? buf.readUInt32LE(flagsOffset) : buf.readUInt32BE(flagsOffset);
+        // PF_X = 1
+        isStackExecutable = (p_flags & 1) !== 0;
+      }
     }
   }
 
@@ -316,25 +345,41 @@ export const X86_64_ROP_GADGETS = [
  * @param {string[] | null} [options.targetGadgets=null] - Gadget mnemonics to
  *   search for; null searches all known x86_64 gadgets
  */
+export const MAX_ROP_GADGETS = 10000;
+
 export function findRopGadgets({
   binaryBuffer,
-  targetGadgets = null
+  targetGadgets = null,
+  maxGadgets = MAX_ROP_GADGETS
 } = {}) {
   if (!binaryBuffer || !Buffer.isBuffer(binaryBuffer)) {
     throw new Error('Valid binary Buffer is required for ROP gadget scanning');
   }
 
+  const limit = Number.isInteger(Number(maxGadgets)) && Number(maxGadgets) > 0
+    ? Math.min(Number(maxGadgets), MAX_ROP_GADGETS)
+    : MAX_ROP_GADGETS;
+
   const targets = targetGadgets
     ? X86_64_ROP_GADGETS.filter(g => targetGadgets.includes(g.mnemonic))
     : X86_64_ROP_GADGETS;
 
+  // Cap per pattern so a binary full of `ret` bytes cannot produce an
+  // unbounded result set (or starve every other gadget type out of it).
+  const perPatternCap = targets.length > 0 ? Math.ceil(limit / targets.length) : limit;
   const foundGadgets = [];
+  let truncated = false;
 
   for (const gadget of targets) {
     const pattern = gadget.bytes;
     let offset = 0;
+    let foundForPattern = 0;
 
     while ((offset = binaryBuffer.indexOf(pattern, offset)) !== -1) {
+      if (foundForPattern >= perPatternCap) {
+        truncated = true;
+        break;
+      }
       foundGadgets.push({
         mnemonic: gadget.mnemonic,
         description: gadget.description,
@@ -342,16 +387,24 @@ export function findRopGadgets({
         offsetHex: '0x' + offset.toString(16),
         opcodeHex: pattern.toString('hex')
       });
+      foundForPattern++;
       offset += pattern.length;
     }
   }
 
   // Sort by offset
   foundGadgets.sort((a, b) => a.offset - b.offset);
+  const gadgets = foundGadgets.slice(0, limit);
+  if (gadgets.length < foundGadgets.length) truncated = true;
 
   return {
-    totalFound: foundGadgets.length,
-    gadgets: foundGadgets
+    // When truncated, totalFound is the returned count (a lower bound on
+    // matches in the binary), not a claim about the full match count.
+    totalFound: gadgets.length,
+    returnedCount: gadgets.length,
+    truncated,
+    limit,
+    gadgets
   };
 }
 
@@ -463,7 +516,11 @@ export function bigIntSqrt(value) {
   if (value === 0n) return 0n;
   if (value <= 3n) return 1n;
 
-  let x0 = value / 2n;
+  // Start Newton from 2^ceil(bits/2) (just above the root) instead of
+  // value/2, which needs O(bits) iterations on RSA-sized inputs and
+  // made each Fermat step needlessly expensive.
+  const bits = value.toString(2).length;
+  let x0 = 1n << BigInt(Math.ceil(bits / 2));
   let x1 = (x0 + value / x0) / 2n;
   while (x1 < x0) {
     x0 = x1;
@@ -504,17 +561,81 @@ export function modInverseBigInt(a, m) {
  * @param {bigint|string|number} [options.e=65537] - Public exponent
  * @param {string} [options.method='all'] - 'all', 'trial_division', 'fermat', or 'wiener'
  */
+// Synchronous factoring runs on the caller's event loop (MCP/web), so
+// input size and step budgets are bounded. 1300 decimal digits covers
+// moduli up to ~4096 bits; anything larger is rejected before parsing
+// rather than blocking the process on multi-thousand-digit arithmetic.
+export const MAX_RSA_DIGITS = 1300;
+
+function parseBoundedBigInt(value, label) {
+  if (typeof value === 'bigint') {
+    if (value.toString().replace('-', '').length > MAX_RSA_DIGITS) {
+      return { error: `${label} exceeds ${MAX_RSA_DIGITS}-digit limit` };
+    }
+    return { value };
+  }
+  const raw = String(value ?? '').trim();
+  // Reject on raw length before BigInt() ever sees the string.
+  if (raw.length > MAX_RSA_DIGITS + 2) {
+    return { error: `${label} exceeds ${MAX_RSA_DIGITS}-digit limit` };
+  }
+  if (!/^[+-]?(\d+|0[xX][0-9a-fA-F]+)$/.test(raw)) {
+    return { error: `${label} is not a valid integer` };
+  }
+  const digitCount = raw.replace(/^[+-]/, '').replace(/^0[xX]/, '').length;
+  const isHex = /^[+-]?0[xX]/.test(raw);
+  // 1024 hex digits == 4096 bits, matching the decimal cap's intent.
+  if (digitCount > (isHex ? 1024 : MAX_RSA_DIGITS)) {
+    return { error: `${label} exceeds ${MAX_RSA_DIGITS}-digit limit` };
+  }
+  try {
+    return { value: BigInt(raw) };
+  } catch {
+    return { error: `${label} is not a valid integer` };
+  }
+}
+
 export function rsaWeakPrimes({
   n,
   e = 65537n,
-  method = 'all'
+  method = 'all',
+  maxFermatSteps = null,
+  maxTrialDivisions = null
 } = {}) {
-  const bigN = typeof n === 'bigint' ? n : BigInt(String(n));
-  const bigE = typeof e === 'bigint' ? e : BigInt(String(e));
+  if (!['all', 'trial_division', 'fermat', 'wiener'].includes(method)) {
+    return { factorized: false, rejected: true, reason: `Unknown method '${method}'` };
+  }
+  const parsedN = parseBoundedBigInt(n, 'Modulus n');
+  if (parsedN.error) {
+    return { factorized: false, rejected: true, reason: parsedN.error };
+  }
+  const parsedE = parseBoundedBigInt(e, 'Exponent e');
+  if (parsedE.error) {
+    return { factorized: false, rejected: true, reason: parsedE.error };
+  }
+  const bigN = parsedN.value;
+  const bigE = parsedE.value;
 
   if (bigN <= 3n) {
     return { factorized: false, reason: 'Modulus too small' };
   }
+  if (bigE < 2n) {
+    return { factorized: false, rejected: true, reason: 'Exponent e must be at least 2' };
+  }
+
+  // Step budgets shrink as operands grow: each Fermat step is a BigInt
+  // sqrt whose cost scales with modulus size, so a flat 100k steps is
+  // a multi-second (or worse) event-loop block at 4096 bits. Caller
+  // overrides are clamped to the same ceilings.
+  const digits = bigN.toString().length;
+  const fermatCeiling = digits <= 200 ? 100000 : digits <= 400 ? 20000 : digits <= 700 ? 5000 : 1000;
+  const fermatSteps = Number.isInteger(Number(maxFermatSteps)) && Number(maxFermatSteps) > 0
+    ? Math.min(Number(maxFermatSteps), fermatCeiling)
+    : fermatCeiling;
+  const trialCeiling = 100000;
+  const trialLimit = Number.isInteger(Number(maxTrialDivisions)) && Number(maxTrialDivisions) > 0
+    ? Math.min(Number(maxTrialDivisions), trialCeiling)
+    : trialCeiling;
 
   // --------------------------------------------------------------------------
   // Method 1: Small Prime Trial Division (< 100,000)
@@ -535,7 +656,7 @@ export function rsaWeakPrimes({
       };
     }
 
-    for (let div = 3n; div <= 100000n; div += 2n) {
+    for (let div = 3n; div <= BigInt(trialLimit); div += 2n) {
       if (bigN % div === 0n) {
         const p = div;
         const q = bigN / div;
@@ -560,7 +681,7 @@ export function rsaWeakPrimes({
     let a = bigIntSqrt(bigN);
     if (a * a < bigN) a += 1n;
 
-    for (let step = 0; step < 100000; step++) {
+    for (let step = 0; step < fermatSteps; step++) {
       const b2 = a * a - bigN;
       const b = bigIntSqrt(b2);
       if (b * b === b2) {
@@ -650,6 +771,8 @@ export function rsaWeakPrimes({
 
   return {
     factorized: false,
-    message: 'Composite modulus resisted trial division, Fermat factorization, and Wiener small-d attack'
+    fermatSteps,
+    trialLimit,
+    message: 'Composite modulus resisted trial division, Fermat factorization, and Wiener small-d attack within bounded step budgets'
   };
 }

@@ -179,4 +179,60 @@ try {
   await client.close();
 }
 
+// Test 8 (A-10/A-25): honest defaults, template-only rendering, exfil mapping
+{
+  const bare = generateNistIncidentRecord({});
+  assert.strictEqual(bare.target.host, 'unknown');
+  assert.strictEqual(bare.detectedAt, null);
+  assert.strictEqual(bare.chainOfCustody.responderGpgKey, null);
+  assert.strictEqual(bare.classification.mitreAttackTactic, null);
+  assert.ok(bare.documentType.includes('template'));
+
+  const withArtifacts = generateNistIncidentRecord({
+    host: '10.0.0.9',
+    artifacts: [{ filename: 'ping.json' }, { name: 'dns_records.json', sha256: 'abc123', gpgSignature: 'sig' }],
+    containmentActions: ['Isolated host VLAN']
+  });
+  assert.strictEqual(withArtifacts.chainOfCustody.artifacts[0].sha256, null, 'no pending-hash fabrication');
+  assert.strictEqual(withArtifacts.chainOfCustody.artifacts[1].filename, 'dns_records.json');
+  assert.strictEqual(withArtifacts.chainOfCustody.artifacts[1].gpgVerified, false);
+
+  const md = generateNistPostMortemMarkdown(withArtifacts);
+  assert.ok(md.includes('Template-generated report'));
+  assert.ok(md.includes('ping.json') && md.includes('SHA-256 not recorded'));
+  assert.ok(md.includes('verification not recorded'));
+  assert.ok(!md.includes('GPG Verified Detached Signature'), 'no fabricated GPG verification');
+  assert.ok(!md.includes('arp_neighbors.json'), 'only artifacts present are rendered');
+  assert.ok(md.includes('Isolated host VLAN'), 'recorded action rendered');
+  assert.ok(!md.includes('NetworkPolicy'), 'no fabricated containment action');
+  assert.ok(!md.includes('Revoked compromised TLS'), 'no fabricated eradication action');
+
+  const exfil = classifyAttackVector({ message: 'DNS tunneling exfiltration to attacker domain' });
+  assert.strictEqual(exfil.id, 'OTHER', 'exfil has no NIST Table 3-1 vector; not Improper Usage');
+  assert.ok(exfil.classificationNote.includes('no dedicated vector'));
+  const dnsSpoof = classifyAttackVector({ message: 'DNS spoofing via rogue resolver' });
+  assert.strictEqual(dnsSpoof.id, 'IMPERSONATION');
+  console.log('✔ Test 8 passed: NIST defaults honest, post-mortem renders only recorded artifacts/actions, exfil maps to OTHER with note.');
+}
+
+// Test 9 (A-25): a broken symlink entry does not abort the whole listing
+{
+  const { getVigilanteEvidenceDir } = await import('../src/engine/config.js');
+  const tmp = path.join(os.tmpdir(), `vigilante-nist-list-${Date.now().toString(36)}`);
+  process.env.XDG_CONFIG_HOME = tmp;
+  try {
+    const evidenceDir = getVigilanteEvidenceDir();
+    const hostDir = path.join(evidenceDir, 'net-a', 'host-1');
+    await fs.mkdir(hostDir, { recursive: true });
+    await fs.writeFile(path.join(hostDir, 'nist_incident_record.json'), JSON.stringify({ incidentId: 'INC-TEST-1' }));
+    await fs.symlink(path.join(evidenceDir, 'does-not-exist'), path.join(evidenceDir, 'broken-link'));
+    const listed = await listNistIncidents();
+    assert.strictEqual(listed.length, 1, `broken symlink must not drop other incidents, got ${listed.length}`);
+    assert.strictEqual(listed[0].incidentId, 'INC-TEST-1');
+    console.log('✔ Test 9 passed: listNistIncidents isolates per-entry failures.');
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 console.log('🎉 All NIST SP 800-61 Rev. 2 Framework & Incident Handling tests passed successfully!\n');

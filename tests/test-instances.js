@@ -134,6 +134,77 @@ async function runTests() {
     }
     console.log('✔ Test 8 passed: deleteInstance serialized with writers; no resurrection.');
 
+    // Test 9 (A-19): torn/missing instance.json is reported honestly —
+    // unknown fields are null, never fabricated ip/domain/ports/provider.
+    await ensureInstanceDirs('torn-instance');
+    await fs.writeFile(path.join(getInstanceDir('torn-instance'), 'instance.json'), '{"clusterName":"torn-inst', 'utf8');
+    await ensureInstanceDirs('bare-instance');
+    await fs.rm(path.join(getInstanceDir('bare-instance'), 'instance.json'), { force: true });
+    const honestList = await listInstances();
+    const torn = honestList.find(i => i.instanceName === 'torn-instance');
+    if (!torn) throw new Error('listInstances dropped the torn instance entirely');
+    if (torn.metadataStatus !== 'corrupt' || torn.synthetic !== true || torn.recordComplete !== false) {
+      throw new Error(`Torn record not marked honestly: ${JSON.stringify(torn)}`);
+    }
+    for (const field of ['clusterName', 'provider', 'domain', 'ip', 'httpPort', 'httpsPort', 'modules']) {
+      if (torn[field] !== null) {
+        throw new Error(`Torn record fabricated ${field}: ${JSON.stringify(torn[field])}`);
+      }
+    }
+    if (torn.clusterStatus !== 'unknown') {
+      throw new Error(`Torn record clusterStatus must be unknown, got ${torn.clusterStatus}`);
+    }
+    const bare = honestList.find(i => i.instanceName === 'bare-instance');
+    if (!bare || bare.metadataStatus !== 'missing' || bare.ip !== null || bare.domain !== null) {
+      throw new Error(`Missing-metadata record not marked honestly: ${JSON.stringify(bare)}`);
+    }
+    const intact = honestList.find(i => i.instanceName === 'soc-prod');
+    if (!intact || intact.metadataStatus !== 'ok' || intact.synthetic !== false || intact.httpPort !== 8082) {
+      throw new Error(`Intact record regressed: ${JSON.stringify(intact)}`);
+    }
+    console.log('✔ Test 9 passed: torn/missing instance metadata reported as unknown, not fabricated (A-19).');
+
+    // Test 10 (A-19): when cluster deletion fails, deleteInstance keeps
+    // the instance directory (record/certs needed to retry) and reports
+    // failure; only an explicit force removes local state.
+    await saveInstanceMetadata('doomed-1', { clusterName: 'doomed-1', provider: 'k3d' });
+    const fakeBin = path.join(tempXdg, 'fake-bin');
+    await fs.mkdir(fakeBin, { recursive: true });
+    // Fake k3d: cluster exists in list, delete fails.
+    await fs.writeFile(path.join(fakeBin, 'k3d'), [
+      '#!/bin/sh',
+      'if [ "$1" = "cluster" ] && [ "$2" = "list" ]; then echo \'[{"name":"doomed-1","serversRunning":1,"serversCount":1,"agentsCount":0}]\'; exit 0; fi',
+      'if [ "$1" = "cluster" ] && [ "$2" = "delete" ]; then echo "delete failed" >&2; exit 1; fi',
+      'exit 1',
+      ''
+    ].join('\n'), 'utf8');
+    await fs.chmod(path.join(fakeBin, 'k3d'), 0o755);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}:${prevPath}`;
+    try {
+      const kept = await deleteInstance('doomed-1', { deleteCluster: true });
+      if (kept.success !== false) throw new Error(`Failed cluster deletion must not report success: ${JSON.stringify(kept)}`);
+      if (kept.clusterStatus !== 'error') throw new Error(`Expected clusterStatus error, got ${kept.clusterStatus}`);
+      if (kept.removedInstanceDir !== false || kept.keptInstanceDir !== true || kept.retryable !== true) {
+        throw new Error(`Instance dir must be kept for retry: ${JSON.stringify(kept)}`);
+      }
+      const stillThere = await fs.access(path.join(getInstanceDir('doomed-1'), 'instance.json')).then(() => true).catch(() => false);
+      if (!stillThere) throw new Error('deleteInstance removed the instance record after failed cluster deletion');
+
+      const forced = await deleteInstance('doomed-1', { deleteCluster: true, force: true });
+      if (forced.removedInstanceDir !== true || forced.forced !== true) {
+        throw new Error(`force:true must remove local state: ${JSON.stringify(forced)}`);
+      }
+      if (forced.success !== false) {
+        throw new Error('Forced removal after failed cluster deletion must still report success:false honestly');
+      }
+      const gone = await fs.access(getInstanceDir('doomed-1')).then(() => true).catch(() => false);
+      if (gone) throw new Error('force:true did not remove the instance directory');
+    } finally {
+      process.env.PATH = prevPath;
+    }
+    console.log('✔ Test 10 passed: failed cluster deletion keeps instance dir for retry; force overrides honestly (A-19).');
+
     console.log('🎉 All Multi-Instance & Instance Isolation tests passed successfully!');
   } finally {
     try {

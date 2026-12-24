@@ -235,25 +235,40 @@ export async function listInstances() {
       const certsDir = path.join(instancePath, 'certs');
       const valuesDir = path.join(instancePath, 'values');
 
-      // Check metadata
+      // Check metadata. A-19: a missing/torn instance.json must not be
+      // papered over with fabricated defaults (ip 127.0.0.1, invented
+      // domain/ports/provider) presented as real instance data. Unknown
+      // fields are null and the record is marked honestly.
       let meta = null;
+      let metadataStatus = 'ok';
+      let metadataError = null;
       try {
         const raw = await fs.readFile(path.join(instancePath, 'instance.json'), 'utf8');
         meta = JSON.parse(raw);
-      } catch {
-        meta = { instanceName, clusterName: instanceName, provider: 'k3s' };
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+          metadataStatus = 'corrupt';
+          metadataError = 'instance.json did not contain a metadata object';
+          meta = null;
+        }
+      } catch (err) {
+        metadataStatus = err.code === 'ENOENT' ? 'missing' : 'corrupt';
+        metadataError = err.message;
+        meta = null;
       }
 
-      const clusterName = meta.clusterName || instanceName;
-      const provider = meta.provider || 'k3s';
+      const clusterName = meta?.clusterName || null;
+      const provider = meta?.provider || null;
       // M3: the old match also accepted ANY k3s live entry for ANY k3s
       // instance (`provider === 'k3s' && c.provider === 'k3s'`), so the
       // host's single synthetic k3s entry made every k3s instance report
       // the same cluster status. Match by name only, like k3d: an
       // instance whose clusterName is not a live cluster reports
       // 'not_created', even when the host k3s service is running under a
-      // different name.
-      const matchingCluster = liveClusters.find(c => c.name === clusterName);
+      // different name. With no readable metadata the cluster name is
+      // unknown, so the status is 'unknown', not a guessed 'not_created'.
+      const matchingCluster = clusterName
+        ? liveClusters.find(c => c.name === clusterName)
+        : null;
 
       // Check certs
       let hasCerts = false;
@@ -264,10 +279,10 @@ export async function listInstances() {
         hasCerts = false;
       }
 
-      let k3dStatus = 'not_created';
-      let serversRunning = 0;
-      let serversCount = 0;
-      let agentsCount = 0;
+      let k3dStatus = clusterName ? 'not_created' : 'unknown';
+      let serversRunning = clusterName ? 0 : null;
+      let serversCount = clusterName ? 0 : null;
+      let agentsCount = clusterName ? 0 : null;
 
       if (matchingCluster) {
         serversRunning = matchingCluster.serversRunning || 0;
@@ -289,13 +304,20 @@ export async function listInstances() {
         serversRunning,
         serversCount,
         agentsCount,
-        domain: meta.domain || `${instanceName}.local`,
-        ip: meta.ip || '127.0.0.1',
-        httpPort: meta.httpPort || 80,
-        httpsPort: meta.httpsPort || 443,
-        modules: meta.modules || [],
-        createdAt: meta.createdAt || null,
-        updatedAt: meta.updatedAt || null
+        domain: meta?.domain ?? null,
+        ip: meta?.ip ?? null,
+        httpPort: meta?.httpPort ?? null,
+        httpsPort: meta?.httpsPort ?? null,
+        modules: meta?.modules ?? null,
+        createdAt: meta?.createdAt || null,
+        updatedAt: meta?.updatedAt || null,
+        // Honesty markers: 'ok' | 'missing' | 'corrupt'. synthetic=true
+        // means this record's metadata fields are unknown placeholders
+        // (nulls), not measured/configured values.
+        metadataStatus,
+        metadataError,
+        synthetic: metadataStatus !== 'ok',
+        recordComplete: metadataStatus === 'ok'
       });
     }
   } catch (err) {
@@ -306,15 +328,29 @@ export async function listInstances() {
 }
 
 /**
- * Delete a Vigilante instance and its associated files and cluster (k3d or k3s)
+ * Delete a Vigilante instance and its associated files and cluster (k3d or k3s).
+ *
+ * A-19: the instance directory (record, certs, values needed to retry) is
+ * removed only when the cluster outcome allows it: cluster deleted, cluster
+ * already absent ('not_found'), cluster deletion explicitly skipped
+ * (deleteCluster:false), or the caller explicitly forces it
+ * (force:true). When cluster deletion failed ('error') or did not happen
+ * ('not_deleted', or any unexpected status), the directory is KEPT, the
+ * result is success:false with removedInstanceDir:false /
+ * keptInstanceDir:true / retryable:true, and the failure is surfaced in
+ * `error` — previously the dir was rm'd regardless, destroying the record
+ * needed to retry teardown of a still-live cluster.
+ *
  * @param {string} instanceName
  * @param {Object} [options]
  * @param {boolean} [options.deleteCluster=true]
+ * @param {boolean} [options.force=false] - Remove the instance dir even if cluster deletion failed/did not happen
  * @param {Function} [options.onLog]
- * @returns {Promise<{ success: boolean, instanceName: string, deletedCluster: boolean, clusterStatus: string, removedInstanceDir: boolean, error?: string }>}
+ * @returns {Promise<{ success: boolean, instanceName: string, deletedCluster: boolean, clusterStatus: string, removedInstanceDir: boolean, keptInstanceDir: boolean, retryable: boolean, forced: boolean, error?: string }>}
  */
 export async function deleteInstance(instanceName = 'vigilante-dev', {
   deleteCluster = true,
+  force = false,
   onLog = null
 } = {}) {
   // M-instances: deletion previously bypassed the write lock, so a
@@ -322,10 +358,10 @@ export async function deleteInstance(instanceName = 'vigilante-dev', {
   // a delete could remove the dir while a save was mid-write). Serialize
   // with the other writers for this instance.
   const safeName = sanitizePathComponent(instanceName || 'vigilante-dev');
-  return withInstanceWriteLock(safeName, () => deleteInstanceUnlocked(safeName, { deleteCluster, onLog }));
+  return withInstanceWriteLock(safeName, () => deleteInstanceUnlocked(safeName, { deleteCluster, force, onLog }));
 }
 
-async function deleteInstanceUnlocked(safeName, { deleteCluster = true, onLog = null } = {}) {
+async function deleteInstanceUnlocked(safeName, { deleteCluster = true, force = false, onLog = null } = {}) {
   const instancePath = getInstanceDir(safeName);
   // Defense in depth: never recursively delete the instances root itself or
   // anything outside it, regardless of how instancePath was derived.
@@ -351,14 +387,38 @@ async function deleteInstanceUnlocked(safeName, { deleteCluster = true, onLog = 
     }
   }
 
-  try {
-    if (onLog) onLog(`Removing instance directory at ${instancePath}...`);
-    await fs.rm(instancePath, { recursive: true, force: true });
-    removedInstanceDir = true;
-    logger.info('INSTANCES:DELETE', `Deleted instance files at ${instancePath}`);
-  } catch (err) {
-    errors.push(`instance directory removal failed: ${err.message}`);
-    logger.warn('INSTANCES:DELETE_DIR', `Could not remove instance directory: ${err.message}`);
+  // Gate directory removal on the cluster outcome (A-19).
+  const clusterOutcomeAllowsRemoval =
+    !deleteCluster || clusterStatus === 'deleted' || clusterStatus === 'not_found';
+  const forced = Boolean(force) && !clusterOutcomeAllowsRemoval;
+  let keptInstanceDir = false;
+
+  if (!clusterOutcomeAllowsRemoval && !force) {
+    keptInstanceDir = true;
+    if (clusterStatus === 'not_deleted') {
+      errors.push(`cluster '${safeName}' was not deleted (status: not_deleted); instance directory kept for retry (pass force:true to remove local state anyway)`);
+    } else if (clusterStatus !== 'error') {
+      errors.push(`cluster deletion did not complete (status: ${clusterStatus}); instance directory kept for retry (pass force:true to remove local state anyway)`);
+    } else {
+      errors.push('instance directory kept for retry (pass force:true to remove local state anyway)');
+    }
+    if (onLog) onLog(`Keeping instance directory at ${instancePath}: cluster deletion did not complete (status: ${clusterStatus}).`);
+    logger.warn('INSTANCES:DELETE_KEPT', `Kept instance directory ${instancePath} after cluster status '${clusterStatus}'`);
+  } else {
+    if (forced) {
+      errors.push(`cluster '${safeName}' was not deleted (status: ${clusterStatus}); instance directory force-removed at caller request`);
+      if (onLog) onLog(`Force-removing instance directory at ${instancePath} despite cluster status '${clusterStatus}'...`);
+    }
+    try {
+      if (onLog) onLog(`Removing instance directory at ${instancePath}...`);
+      await fs.rm(instancePath, { recursive: true, force: true });
+      removedInstanceDir = true;
+      logger.info('INSTANCES:DELETE', `Deleted instance files at ${instancePath}`);
+    } catch (err) {
+      keptInstanceDir = true;
+      errors.push(`instance directory removal failed: ${err.message}`);
+      logger.warn('INSTANCES:DELETE_DIR', `Could not remove instance directory: ${err.message}`);
+    }
   }
 
   const result = {
@@ -366,7 +426,10 @@ async function deleteInstanceUnlocked(safeName, { deleteCluster = true, onLog = 
     instanceName: safeName,
     deletedCluster,
     clusterStatus,
-    removedInstanceDir
+    removedInstanceDir,
+    keptInstanceDir,
+    retryable: keptInstanceDir,
+    forced
   };
   if (errors.length > 0) result.error = errors.join('; ');
   return result;

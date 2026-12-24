@@ -3,7 +3,35 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { logger } from '../utils/logger.js';
 import { signFile } from './gpg.js';
-import { loadConfig, getVigilanteConfigDir } from './config.js';
+import {
+  loadConfig,
+  getVigilanteConfigDir,
+  sanitizePathComponent,
+  resolvePathInside,
+  writePrivateFile
+} from './config.js';
+
+// A JSON string literal is also a valid Python string literal for the
+// values scaffolded here, and it neutralizes quotes/newlines/backslashes
+// that would otherwise break out of the generated solve.py/exploit.py.
+function pyString(value) {
+  return JSON.stringify(String(value ?? ''));
+}
+
+// Collapse a value to a single inert line for Python comments and
+// Markdown headings, where a newline would start a new statement/section.
+function singleLine(value) {
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+}
+
+function validPort(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid challenge port '${value}': expected an integer in 1-65535`);
+  }
+  return port;
+}
 
 /**
  * Initializes and scaffolds a structured local CTF participant workspace
@@ -27,17 +55,23 @@ export async function initCtfWorkspace({
   // Create writeups directory
   await fs.mkdir(path.join(absTargetDir, 'writeups'), { recursive: true });
 
-  // Save workspace configuration
+  // Save workspace configuration. The team token is deliberately NOT
+  // persisted: nothing reads it back (no resume path consumes
+  // .vigilante-ctf.json), so storing it would only leave a live
+  // credential in the workspace. Callers re-supply it per session
+  // (CLI: $VIGILANTE_CTF_TEAM_TOKEN / stdin). The config file is still
+  // written 0600 as defense in depth.
+  void teamToken;
   const configData = {
     tournamentTitle,
     tournamentUrl,
     teamName,
-    teamToken,
+    teamTokenStored: false,
     initializedAt: new Date().toISOString(),
     challengesCount: challenges.length
   };
 
-  await fs.writeFile(
+  await writePrivateFile(
     path.join(absTargetDir, '.vigilante-ctf.json'),
     JSON.stringify(configData, null, 2),
     'utf8'
@@ -46,16 +80,24 @@ export async function initCtfWorkspace({
   // Scaffold challenge directories
   const scaffolded = [];
   for (const chal of challenges) {
-    const cat = (chal.category || 'misc').toLowerCase();
-    const chalDir = path.join(absTargetDir, cat, chal.id || chal.name);
+    const cat = sanitizePathComponent(String(chal.category || 'misc').toLowerCase());
+    const safeId = sanitizePathComponent(chal.id || chal.name);
+    const chalDir = resolvePathInside(absTargetDir, cat, safeId);
     await fs.mkdir(chalDir, { recursive: true });
 
+    const safeName = singleLine(chal.name || chal.id || safeId);
+    const connection = chal.connectionString
+      ? singleLine(chal.connectionString).replace(/`/g, "'")
+      : (cat === 'web'
+        ? `http://ctf.vigilante.local:${validPort(chal.port, 8080)}`
+        : `nc ctf.vigilante.local ${validPort(chal.port, 31337)}`);
+
     // Generate challenge README.md
-    const readmeContent = `# ${chal.name || chal.id}
-**Category**: ${(chal.category || 'misc').toUpperCase()}
-**Difficulty**: ${chal.difficulty || 'Normal'}
-**Points**: ${chal.currentPoints || 500} pts
-**Connection**: \`${chal.connectionString || (chal.category === 'web' ? `http://ctf.vigilante.local:${chal.port || 8080}` : `nc ctf.vigilante.local ${chal.port || 31337}`)}\`
+    const readmeContent = `# ${safeName}
+**Category**: ${singleLine(chal.category || 'misc').toUpperCase()}
+**Difficulty**: ${singleLine(chal.difficulty || 'Normal')}
+**Points**: ${Number.isFinite(Number(chal.currentPoints)) && chal.currentPoints ? Number(chal.currentPoints) : 500} pts
+**Connection**: \`${connection}\`
 
 ---
 
@@ -70,7 +112,7 @@ ${(chal.hints && chal.hints.length > 0) ? chal.hints.map(h => `- ${h}`).join('\n
 ## 🚩 Flag Submission
 To submit your flag using Vigilante CLI:
 \`\`\`bash
-$ vigilante ctf submit ${chal.id} VIGILANTE{...}
+$ vigilante ctf submit ${safeId} VIGILANTE{...}
 \`\`\`
 `;
     await fs.writeFile(path.join(chalDir, 'README.md'), readmeContent, 'utf8');
@@ -78,20 +120,20 @@ $ vigilante ctf submit ${chal.id} VIGILANTE{...}
     // Generate boilerplate starter solve scripts
     if (cat === 'pwn') {
       const pwnTemplate = `#!/usr/bin/env python3
-# Pwntools Exploit Template for ${chal.name}
+# Pwntools Exploit Template for ${safeName}
 from pwn import *
 
 context.arch = 'amd64'
 context.terminal = ['tmux', 'splitw', '-h']
 
-HOST = "${tournamentUrl.replace(/https?:\/\//, '')}"
-PORT = ${chal.port || 31337}
+HOST = ${pyString(String(tournamentUrl).replace(/https?:\/\//, ''))}
+PORT = ${validPort(chal.port, 31337)}
 
 def start():
     if args.REMOTE:
         return remote(HOST, PORT)
     else:
-        return process("./${chal.id}.elf")
+        return process(${pyString(`./${safeId}.elf`)})
 
 io = start()
 # TODO: Inject buffer overflow or format string payload
@@ -103,10 +145,10 @@ io.interactive()
       await fs.writeFile(path.join(chalDir, 'solve.py'), pwnTemplate, 'utf8');
     } else if (cat === 'web') {
       const webTemplate = `#!/usr/bin/env python3
-# Web Exploitation Script for ${chal.name}
+# Web Exploitation Script for ${safeName}
 import requests
 
-TARGET = "${tournamentUrl}:${chal.port || 8080}"
+TARGET = ${pyString(`${tournamentUrl}:${validPort(chal.port, 8080)}`)}
 session = requests.Session()
 
 # Step 1: Probe target endpoint
@@ -119,11 +161,11 @@ print(f"[*] Headers: {res.headers}")
       await fs.writeFile(path.join(chalDir, 'exploit.py'), webTemplate, 'utf8');
     } else if (cat === 'crypto') {
       const cryptoTemplate = `#!/usr/bin/env python3
-# Cryptographic Solver for ${chal.name}
+# Cryptographic Solver for ${safeName}
 import socket
 
-HOST = "${tournamentUrl.replace(/https?:\/\//, '')}"
-PORT = ${chal.port || 20001}
+HOST = ${pyString(String(tournamentUrl).replace(/https?:\/\//, ''))}
+PORT = ${validPort(chal.port, 20001)}
 
 # Connect to oracle service
 s = socket.socket()
@@ -143,7 +185,8 @@ print(banner.decode())
   return {
     workspacePath: absTargetDir,
     scaffoldedCount: scaffolded.length,
-    categories
+    categories,
+    teamTokenPersisted: false
   };
 }
 
@@ -179,8 +222,7 @@ export async function submitLocalFlag({
   return {
     success: false,
     validated: false,
-    message: `No tournament engine attached: flag for '${challengeId}' was NOT validated`,
-    flag: cleanFlag
+    message: `No tournament engine attached: flag for '${challengeId}' was NOT validated`
   };
 }
 
@@ -201,14 +243,14 @@ export async function generateSignedWriteup({
   const absOutputDir = path.resolve(outputDir);
   await fs.mkdir(absOutputDir, { recursive: true });
 
-  const safeChal = challengeId.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  const safeChal = String(challengeId).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
   const filename = `writeup-${safeChal}.md`;
-  const filePath = path.join(absOutputDir, filename);
+  const filePath = resolvePathInside(absOutputDir, filename);
 
-  const writeupMarkdown = `# 🚩 CTF Solution Writeup: ${challengeName}
-**Challenge ID**: \`${challengeId}\`
-**Category**: ${category.toUpperCase()}
-**Author**: ${author} (${teamName})
+  const writeupMarkdown = `# 🚩 CTF Solution Writeup: ${singleLine(challengeName)}
+**Challenge ID**: \`${singleLine(challengeId).replace(/`/g, "'")}\`
+**Category**: ${singleLine(category).toUpperCase()}
+**Author**: ${singleLine(author)} (${singleLine(teamName)})
 **Timestamp**: ${new Date().toISOString()}
 **Captured Flag**: \`${flag}\`
 
@@ -229,7 +271,8 @@ ${exploitScript || '# Working exploit script'}
 *Generated and cryptographically sealed via Vigilante CTF Operator.*
 `;
 
-  await fs.writeFile(filePath, writeupMarkdown, 'utf8');
+  // Flag-bearing: owner-only regardless of umask.
+  await writePrivateFile(filePath, writeupMarkdown, 'utf8');
 
   // Attempt GPG signature
   let signaturePath = null;
@@ -276,36 +319,64 @@ export async function recordSolveSession({
   const absDir = path.resolve(outputDir);
   await fs.mkdir(absDir, { recursive: true });
 
-  const safeChal = challengeId.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  const safeChal = String(challengeId).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
   const filename = `session-${safeChal}-${Date.now()}.cast`;
-  const filePath = path.join(absDir, filename);
+  const filePath = resolvePathInside(absDir, filename);
+
+  // Honesty (A-26): this function reconstructs a cast from caller-supplied
+  // text; it does not record a live terminal. Event offsets/duration are
+  // therefore synthetic layout, and with no real output the whole cast is
+  // synthetic. Both facts are marked in the header/title instead of
+  // inventing a successful solve.
+  const hasRealOutput = typeof output === 'string' && output.length > 0;
+  const synthetic = !hasRealOutput;
+  const safeDurationMs = Number.isFinite(Number(durationMs)) && Number(durationMs) >= 0
+    ? Number(durationMs)
+    : 1200;
 
   const header = JSON.stringify({
     version: 2,
     width: 120,
     height: 35,
     timestamp: Math.floor(Date.now() / 1000),
-    title: `Vigilante CTF Solve Replay: ${challengeId}`,
+    title: synthetic
+      ? `[SYNTHETIC - no recorded output] Vigilante CTF Solve Replay: ${singleLine(challengeId)}`
+      : `Vigilante CTF Solve Replay: ${singleLine(challengeId)}`,
+    synthetic,
+    runner: synthetic ? 'none' : 'reconstructed-from-supplied-output',
+    timestampsSynthetic: true,
     env: { SHELL: '/bin/bash', TERM: 'xterm-256color' }
   });
 
   const lines = [header];
-  lines.push(JSON.stringify([0.1, 'o', `$ ${command}\r\n`]));
+  lines.push(JSON.stringify([0.1, 'o', `$ ${singleLine(command)}\r\n`]));
   if (inputData) {
     lines.push(JSON.stringify([0.3, 'i', `${inputData}\r\n`]));
   }
-  const cleanOutput = (output || 'Solve completed successfully.\r\n').replace(/\r?\n/g, '\r\n');
+  const cleanOutput = hasRealOutput
+    ? output.replace(/\r?\n/g, '\r\n')
+    : '[synthetic placeholder: no session output was recorded]\r\n';
   lines.push(JSON.stringify([0.6, 'o', cleanOutput]));
-  lines.push(JSON.stringify([durationMs / 1000, 'o', '\r\n[+] Exploit finished. Session terminated.\r\n']));
+  if (hasRealOutput) {
+    lines.push(JSON.stringify([
+      Math.max(safeDurationMs / 1000, 0.6),
+      'o',
+      '\r\n[reconstructed cast: event timestamps are synthetic]\r\n'
+    ]));
+  }
 
   const castContent = lines.join('\n') + '\n';
-  await fs.writeFile(filePath, castContent, 'utf8');
+  // Casts routinely contain the captured flag: owner-only.
+  await writePrivateFile(filePath, castContent, 'utf8');
 
   logger.info('CTF_CLIENT:RECORDER', `Recorded solve replay session to ${filePath}`);
   return {
     filePath,
     filename,
-    durationMs,
+    durationMs: safeDurationMs,
+    synthetic,
+    runner: synthetic ? 'none' : 'reconstructed-from-supplied-output',
+    timestampsSynthetic: true,
     content: castContent
   };
 }
@@ -348,12 +419,13 @@ export async function sealSolveEvidence({
   const receiptId = 'rcpt_' + crypto.randomBytes(6).toString('hex');
   const timestamp = new Date().toISOString();
 
-  // 2. Build immutable evidence payload
+  // 2. Build immutable evidence payload. Only the flag hash is sealed:
+  // the raw flag must never enter the append-only ledger or the on-disk
+  // manifest, where it could never be scrubbed from the chain.
   const evidencePayload = {
     receiptId,
     teamId,
     challengeId,
-    flag: flag.trim(),
     flagHash,
     solveScriptHash,
     writeupHash,
@@ -387,8 +459,8 @@ export async function sealSolveEvidence({
     logger.warn('CTF_CLIENT:LEDGER', `Ledger append warning: ${err.message}`);
   }
 
-  // 4. Save sealed manifest
-  const manifestFile = path.join(absDir, `${receiptId}-seal.json`);
+  // 4. Save sealed manifest (0600: solve-evidence record)
+  const manifestFile = resolvePathInside(absDir, `${receiptId}-seal.json`);
   const fullSealRecord = {
     ...evidencePayload,
     ledgerAnchored: Boolean(ledgerEntry),
@@ -398,7 +470,7 @@ export async function sealSolveEvidence({
     merkleRoot
   };
 
-  await fs.writeFile(manifestFile, JSON.stringify(fullSealRecord, null, 2), 'utf8');
+  await writePrivateFile(manifestFile, JSON.stringify(fullSealRecord, null, 2), 'utf8');
 
   // 5. Attempt GPG signature if enabled
   let isSigned = false;

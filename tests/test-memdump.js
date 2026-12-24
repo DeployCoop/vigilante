@@ -72,7 +72,29 @@ async function runTests() {
   }
   console.log(`✔ Test 5 passed: detectMemoryAnomalies scores raw maps text (${anomaliesFromText.length} anomalies).`);
 
-  console.log('🎉 ALL 5 IN-MEMORY FORENSICS TESTS PASSED SUCCESSFULLY!\n');
+  // Test 6: A-7 — traversal podName is contained, pid validated, 0600 files
+  const evilPath = await saveMemoryArtifact('../../evil-pod', 4242, { anomalies: [] }, payloadBuffer);
+  const evilRecord = JSON.parse(await fs.readFile(evilPath, 'utf8'));
+  if (!evilPath.includes(`${path.sep}memdumps${path.sep}`) || evilPath.split(path.sep).includes('..')) {
+    throw new Error(`Traversal podName escaped evidence dir: ${evilPath}`);
+  }
+  if (!evilRecord.dumpFile.startsWith(path.dirname(evilPath))) {
+    throw new Error(`Dump file not contained beside metadata: ${evilRecord.dumpFile}`);
+  }
+  for (const f of [evilPath, evilRecord.dumpFile]) {
+    const mode = (await fs.stat(f)).mode & 0o777;
+    if (mode !== 0o600) throw new Error(`Expected 0600 on ${f}, got ${mode.toString(8)}`);
+  }
+  let pidRejected = false;
+  try {
+    await saveMemoryArtifact('nginx', '../../etc/passwd', {}, payloadBuffer);
+  } catch {
+    pidRejected = true;
+  }
+  if (!pidRejected) throw new Error('Non-integer pid must be rejected');
+  console.log('✔ Test 6 passed: traversal podName contained, bad pid rejected, dump+metadata 0600.');
+
+  console.log('🎉 ALL 6 IN-MEMORY FORENSICS TESTS PASSED SUCCESSFULLY!\n');
 }
 
 runTests().catch(err => {

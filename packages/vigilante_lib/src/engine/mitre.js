@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import { BUILTIN_PLAYBOOKS } from './threats.js';
 import { globalModuleRegistry } from '../modules/registry.js';
@@ -50,6 +51,25 @@ export const CORE_TECHNIQUES = [
  * @param {Object} [options]
  * @returns {Object} MITRE coverage report with statistics and gaps
  */
+const SCANNER_BINARIES = {
+  Nuclei: ['nuclei'],
+  Trivy: ['trivy'],
+  NetExec: ['netexec', 'nxc'],
+  Naabu: ['naabu']
+};
+
+/** Is an executable with this name present on PATH? (No execution.) */
+function binaryOnPath(name) {
+  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    try {
+      fsSync.accessSync(path.join(dir, name), fsSync.constants.X_OK);
+      return true;
+    } catch { /* keep looking */ }
+  }
+  return false;
+}
+
 export function generateMitreCoverageMatrix(options = {}) {
   // Collect simulated techniques from built-in playbooks
   const simulatedTechniques = new Map();
@@ -65,43 +85,59 @@ export function generateMitreCoverageMatrix(options = {}) {
     }
   }
 
-  // Check which modules are registered
-  const registeredModuleNames = globalModuleRegistry.getAll().map(m => (m.id || m.name || '').toLowerCase());
-  const hasSuricata = registeredModuleNames.includes('suricata');
-  const hasZeek = registeredModuleNames.includes('zeek');
-  const hasFalco = registeredModuleNames.includes('falco');
-  const hasWazuh = registeredModuleNames.includes('wazuh');
-  const hasBloodhound = registeredModuleNames.includes('bloodhound');
-  const hasFlamingo = registeredModuleNames.includes('flamingo');
+  // Registered modules are known to the registry; that alone does NOT
+  // prove the sensor is deployed or running. Running state is only
+  // claimed when the caller supplies it (options.runningModules).
+  const registeredModuleNames = (options.registeredModuleNames
+    || globalModuleRegistry.getAll().map(m => (m.id || m.name || '').toLowerCase()))
+    .map(n => String(n).toLowerCase());
+  const runningModuleNames = new Set((options.runningModules || []).map(n => String(n).toLowerCase()));
+
+  // Built-in scanners count only when actually available: a binary on
+  // PATH, or explicitly declared by the caller
+  // (options.availableScanners: ['Nuclei', ...]). Never unconditional.
+  const declaredScanners = options.availableScanners
+    ? new Set([...options.availableScanners].map(n => String(n).toLowerCase()))
+    : null;
+  const scannerAvailability = {};
+  for (const [name, binaries] of Object.entries(SCANNER_BINARIES)) {
+    scannerAvailability[name] = declaredScanners
+      ? declaredScanners.has(name.toLowerCase())
+      : binaries.some(binaryOnPath);
+  }
+
+  const moduleSensors = ['Suricata', 'Zeek', 'Falco', 'Wazuh', 'BloodHound', 'Flamingo'];
 
   const matrix = [];
-  let coveredCount = 0;
+  let fullCount = 0;
+  let partialCount = 0;
 
   for (const tech of CORE_TECHNIQUES) {
     const isSimulated = simulatedTechniques.has(tech.id);
-    
-    // Determine active sensor coverage
-    const sensors = [];
-    if (tech.primarySensor.includes('Suricata') && hasSuricata) sensors.push('Suricata');
-    if (tech.primarySensor.includes('Zeek') && hasZeek) sensors.push('Zeek');
-    if (tech.primarySensor.includes('Falco') && hasFalco) sensors.push('Falco');
-    if (tech.primarySensor.includes('Wazuh') && hasWazuh) sensors.push('Wazuh');
-    if (tech.primarySensor.includes('BloodHound') && hasBloodhound) sensors.push('BloodHound');
-    if (tech.primarySensor.includes('Flamingo') && hasFlamingo) sensors.push('Flamingo');
+    const sensorDetails = [];
 
-    // Always include built-in scanners (Nuclei, Trivy, NetExec, Naabu)
-    if (tech.primarySensor.includes('Nuclei')) sensors.push('Nuclei');
-    if (tech.primarySensor.includes('Trivy')) sensors.push('Trivy');
-    if (tech.primarySensor.includes('NetExec')) sensors.push('NetExec');
-    if (tech.primarySensor.includes('Naabu')) sensors.push('Naabu');
+    for (const name of moduleSensors) {
+      if (!tech.primarySensor.includes(name)) continue;
+      if (!registeredModuleNames.includes(name.toLowerCase())) continue;
+      sensorDetails.push({
+        name,
+        source: 'registered-module',
+        state: runningModuleNames.has(name.toLowerCase()) ? 'running' : 'registered (running not verified)'
+      });
+    }
+    for (const name of Object.keys(SCANNER_BINARIES)) {
+      if (!tech.primarySensor.includes(name)) continue;
+      if (!scannerAvailability[name]) continue;
+      sensorDetails.push({ name, source: 'scanner-binary', state: 'available on PATH (not a running sensor)' });
+    }
 
+    const sensors = sensorDetails.map(s => s.name);
     const hasSensorCoverage = sensors.length > 0;
     const isFullyCovered = isSimulated && hasSensorCoverage;
-    const isPartiallyCovered = isSimulated || hasSensorCoverage;
+    const isPartiallyCovered = !isFullyCovered && (isSimulated || hasSensorCoverage);
 
-    if (isFullyCovered || isPartiallyCovered) {
-      coveredCount++;
-    }
+    if (isFullyCovered) fullCount++;
+    else if (isPartiallyCovered) partialCount++;
 
     matrix.push({
       id: tech.id,
@@ -110,34 +146,54 @@ export function generateMitreCoverageMatrix(options = {}) {
       simulated: isSimulated,
       playbook: simulatedTechniques.get(tech.id)?.playbook || null,
       sensors,
+      sensorDetails,
       status: isFullyCovered ? 'FULL' : isPartiallyCovered ? 'PARTIAL' : 'GAP'
     });
   }
 
   const total = CORE_TECHNIQUES.length;
-  const coveragePercent = Math.round((coveredCount / total) * 100);
+  const gapCount = total - fullCount - partialCount;
+  // Headline percent is FULL coverage only; PARTIAL is reported
+  // separately so the headline never overstates detection coverage.
+  const coveragePercent = Math.round((fullCount / total) * 100);
+  const partialOrFullPercent = Math.round(((fullCount + partialCount) / total) * 100);
 
-  // Group by tactic
   const tacticBreakdown = {};
   for (const t of MITRE_TACTICS) {
     const items = matrix.filter(m => m.tactic.toLowerCase() === t.name.toLowerCase());
-    const covered = items.filter(m => m.status !== 'GAP').length;
+    const full = items.filter(m => m.status === 'FULL').length;
+    const partial = items.filter(m => m.status === 'PARTIAL').length;
     tacticBreakdown[t.name] = {
       total: items.length,
-      covered,
-      percent: items.length > 0 ? Math.round((covered / items.length) * 100) : 100
+      covered: full,
+      full,
+      partial,
+      gap: items.length - full - partial,
+      percent: items.length > 0 ? Math.round((full / items.length) * 100) : 0,
+      partialOrFullPercent: items.length > 0 ? Math.round(((full + partial) / items.length) * 100) : 0
     };
   }
 
   return {
     generatedAt: new Date().toISOString(),
     totalTechniques: total,
-    coveredTechniques: coveredCount,
-    gapTechniques: total - coveredCount,
+    // coveredTechniques is FULL coverage only (simulated AND sensor).
+    coveredTechniques: fullCount,
+    fullTechniques: fullCount,
+    partialTechniques: partialCount,
+    anyCoveredTechniques: fullCount + partialCount,
+    gapTechniques: gapCount,
     coveragePercent,
+    fullCoveragePercent: coveragePercent,
+    partialOrFullPercent,
     matrix,
     tacticBreakdown,
-    activeModules: registeredModuleNames
+    registeredModules: registeredModuleNames,
+    runningModules: [...runningModuleNames],
+    scannerAvailability,
+    // Back-compat alias; these are registered, not verified running.
+    activeModules: registeredModuleNames,
+    sensorStateNote: 'Module sensors are registered in the module registry; running/deployed state is not verified unless listed in runningModules. Scanner entries are binaries available on PATH, not running sensors.'
   };
 }
 
@@ -148,28 +204,34 @@ export function generateMitreCoverageMatrix(options = {}) {
  */
 export function generateMitreMarkdownReport(matrixReport) {
   const { generatedAt, totalTechniques, coveredTechniques, coveragePercent, matrix, tacticBreakdown } = matrixReport;
+  const partialTechniques = matrixReport.partialTechniques ?? matrix.filter(m => m.status === 'PARTIAL').length;
+  const partialOrFullPercent = matrixReport.partialOrFullPercent ?? coveragePercent;
 
   let md = `# 🛡️ MITRE ATT&CK® Detection & Simulation Coverage Report\n\n`;
   md += `**Generated**: ${generatedAt}  \n`;
-  md += `**Overall Coverage**: ${coveragePercent}% (${coveredTechniques}/${totalTechniques} Core Techniques Covered)\n\n`;
+  md += `**FULL Coverage** (simulated AND sensor mapped): ${coveragePercent}% (${coveredTechniques}/${totalTechniques} Core Techniques)  \n`;
+  md += `**PARTIAL Coverage** (simulated XOR sensor mapped): ${partialTechniques}/${totalTechniques} techniques; FULL-or-PARTIAL: ${partialOrFullPercent}%  \n`;
+  md += `_${matrixReport.sensorStateNote || 'Module sensors are registered, not verified running; scanner entries are binaries available on PATH.'}_\n\n`;
 
-  md += `### 📊 Coverage by Tactic\n\n`;
-  md += `| Tactic | Covered / Total | Coverage % |\n`;
-  md += `| :--- | :--- | :--- |\n`;
+  md += `### 📊 Coverage by Tactic (FULL only; PARTIAL shown separately)\n\n`;
+  md += `| Tactic | FULL / Total | FULL % | PARTIAL |\n`;
+  md += `| :--- | :--- | :--- | :--- |\n`;
   for (const [tactic, data] of Object.entries(tacticBreakdown)) {
     if (data.total > 0) {
-      md += `| **${tactic}** | ${data.covered} / ${data.total} | ${data.percent}% |\n`;
+      md += `| **${tactic}** | ${data.covered} / ${data.total} | ${data.percent}% | ${data.partial ?? 0} |\n`;
     }
   }
 
   md += `\n### 🎯 Detailed Technique Coverage & Sensor Mapping\n\n`;
-  md += `| Technique ID | Name | Tactic | Simulation Playbook | Active Sensors | Status |\n`;
+  md += `| Technique ID | Name | Tactic | Simulation Playbook | Sensors (registered/available; running unverified unless noted) | Status |\n`;
   md += `| :--- | :--- | :--- | :--- | :--- | :--- |\n`;
 
   for (const item of matrix) {
     const statusIcon = item.status === 'FULL' ? '🟢 FULL' : item.status === 'PARTIAL' ? '🟡 PARTIAL' : '🔴 GAP';
     const playbookStr = item.playbook || '*(None)*';
-    const sensorsStr = item.sensors.length > 0 ? item.sensors.join(', ') : '*(None)*';
+    const sensorsStr = item.sensorDetails?.length > 0
+      ? item.sensorDetails.map(s => `${s.name} (${s.state})`).join(', ')
+      : item.sensors.length > 0 ? item.sensors.join(', ') : '*(None)*';
     md += `| **${item.id}** | ${item.name} | ${item.tactic} | \`${playbookStr}\` | ${sensorsStr} | ${statusIcon} |\n`;
   }
 
@@ -177,7 +239,7 @@ export function generateMitreMarkdownReport(matrixReport) {
   if (gaps.length > 0) {
     md += `\n### ⚠️ Detection Gaps & Recommendations\n\n`;
     for (const gap of gaps) {
-      md += `- **${gap.id}: ${gap.name} (${gap.tactic})**: No simulation playbook or active sensor mapped. Consider deploying complementary sensors or authoring a custom simulation playbook.\n`;
+      md += `- **${gap.id}: ${gap.name} (${gap.tactic})**: No simulation playbook or registered/available sensor mapped. Consider deploying complementary sensors or authoring a custom simulation playbook.\n`;
     }
   }
 

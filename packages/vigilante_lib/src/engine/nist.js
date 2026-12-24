@@ -193,6 +193,22 @@ export function classifyAttackVector(telemetry = {}) {
   const { ports = [], http = null, arp = null, process = null, threat = null, message = '' } = telemetry;
   const combinedText = `${message} ${threat?.technique?.name || ''} ${threat?.technique?.id || ''}`.toLowerCase();
 
+  // 0. Exfiltration / DNS tunneling: NIST SP 800-61 Rev. 2 Table 3-1 has
+  // no exfiltration vector. Map honestly to OTHER with the observed
+  // activity recorded, instead of misclassifying it as Improper Usage.
+  // (Bare "dns" is not enough — DNS records/spoofing are not tunneling.)
+  if (
+    combinedText.includes('exfil') || combinedText.includes('t1071.004') ||
+    /dns\s*(tunnel|tunneling|tunnelling)/.test(combinedText) ||
+    combinedText.includes('tunneling') || combinedText.includes('tunnelling')
+  ) {
+    return {
+      ...NIST_ATTACK_VECTORS.OTHER,
+      observedActivity: 'exfiltration / DNS tunneling',
+      classificationNote: 'Exfiltration/DNS tunneling has no dedicated vector in NIST SP 800-61 Rev. 2 Table 3-1; mapped to OTHER, not Improper Usage.'
+    };
+  }
+
   // 1. Web Application Vector
   if (
     ports.some(p => p.port === 80 || p.port === 443 || p.port === 8080 || p.service === 'http' || p.service === 'https') ||
@@ -226,11 +242,6 @@ export function classifyAttackVector(telemetry = {}) {
     return NIST_ATTACK_VECTORS.IMPROPER_USAGE;
   }
 
-  // 5. Exfiltration / DNS Tunneling
-  if (combinedText.includes('dns') || combinedText.includes('tunnel') || combinedText.includes('t1071.004') || combinedText.includes('exfil')) {
-    return NIST_ATTACK_VECTORS.IMPROPER_USAGE;
-  }
-
   // Default fallback
   return NIST_ATTACK_VECTORS.OTHER;
 }
@@ -242,8 +253,8 @@ export function classifyAttackVector(telemetry = {}) {
  */
 export function generateNistIncidentRecord({
   incidentId = null,
-  network = '10.0.1.0_24',
-  host = '10.0.1.15',
+  network = null,
+  host = null,
   detectedAt = null,
   attackVector = null,
   functionalImpact = 'MEDIUM',
@@ -251,42 +262,72 @@ export function generateNistIncidentRecord({
   recoverabilityEffort = 'REGULAR',
   artifacts = [],
   rootCause = 'Pending forensic investigation',
-  responderGpgKey = null
+  responderGpgKey = null,
+  mitreAttackTactic = null,
+  responseActions = [],
+  containmentActions = [],
+  eradicationActions = [],
+  recoveryActions = [],
+  preparationActions = [],
+  lessonsLearned = []
 } = {}) {
   const now = new Date().toISOString();
-  const id = incidentId || `INC-${now.replace(/[-:T]/g, '').slice(0, 14)}-${host.replace(/\./g, '')}`;
+  const id = incidentId || `INC-${now.replace(/[-:T]/g, '').slice(0, 14)}-${String(host || 'unknown').replace(/\./g, '')}`;
+  const normalizeActions = (list, phase) => (Array.isArray(list) ? list : []).map(a =>
+    typeof a === 'string'
+      ? { phase, description: a }
+      : { phase: a.phase || phase, description: a.description || a.action || String(a), ...(a.status ? { status: a.status } : {}) });
+  const allActions = [
+    ...normalizeActions(preparationActions, 'PREPARATION'),
+    ...normalizeActions(responseActions, 'RESPONSE'),
+    ...normalizeActions(containmentActions, 'CONTAINMENT'),
+    ...normalizeActions(eradicationActions, 'ERADICATION'),
+    ...normalizeActions(recoveryActions, 'RECOVERY')
+  ];
   const scoring = calculateNistIncidentScore({ functionalImpact, informationImpact, recoverabilityEffort });
   const vector = typeof attackVector === 'object' && attackVector ? attackVector : NIST_ATTACK_VECTORS[attackVector] || NIST_ATTACK_VECTORS.OTHER;
 
   return {
     standard: 'NIST SP 800-61 Rev. 2 (Computer Security Incident Handling Guide)',
+    // Honesty (Rule 4): this record is assembled from caller-supplied
+    // fields into a template. Absent facts stay null/unknown — no
+    // fabricated host, hash, signature, tactic, or response action.
+    documentType: 'template-generated-incident-record',
+    provenance: 'Generated from caller-supplied fields; only artifacts/actions listed here are asserted.',
     incidentId: id,
     timestamp: now,
-    detectedAt: detectedAt || now,
+    detectedAt: detectedAt || null,
     currentPhase: NIST_LIFECYCLE_PHASES.DETECTION_AND_ANALYSIS.id,
     classification: {
       attackVector: vector,
       signType: scoring.severity === 'CRITICAL' || scoring.severity === 'HIGH' ? 'INDICATOR' : 'PRECURSOR',
-      mitreAttackTactic: 'Initial Access & Execution'
+      mitreAttackTactic: mitreAttackTactic || null
     },
     prioritization: scoring,
     target: {
-      network,
-      host,
-      vaultPath: `evidence/${network}/${host}`
+      network: network || 'unknown',
+      host: host || 'unknown',
+      vaultPath: network && host ? `evidence/${network}/${host}` : null
     },
     chainOfCustody: {
       volatilityOrderStandard: 'RFC 3227 / NIST SP 800-86',
       artifactsCount: artifacts.length,
-      artifacts: artifacts.map(a => ({
-        filename: a.filename || a,
-        volatilityRank: ARTIFACT_VOLATILITY_MAP[a.filename || a]?.rank || 5,
-        volatilityLevel: ARTIFACT_VOLATILITY_MAP[a.filename || a]?.volatilityName || 'Disk / Log Artifact',
-        sha256: a.sha256 || 'pending-hash',
-        gpgSigned: !!a.gpgSignature
-      })),
-      responderGpgKey: responderGpgKey || 'Auto-Signed'
+      artifacts: artifacts.map(a => {
+        const filename = typeof a === 'string' ? a : (a.filename || a.name || 'unknown');
+        return {
+          filename,
+          volatilityRank: ARTIFACT_VOLATILITY_MAP[filename]?.rank ?? null,
+          volatilityLevel: ARTIFACT_VOLATILITY_MAP[filename]?.volatilityName || 'unknown',
+          sha256: (typeof a === 'object' && (a.sha256 || a.hash)) || null,
+          gpgSigned: typeof a === 'object' && !!(a.gpgSignature || a.isSigned),
+          // "Verified" only when the caller recorded an actual verification.
+          gpgVerified: typeof a === 'object' && a.gpgVerified === true
+        };
+      }),
+      responderGpgKey: responderGpgKey || null
     },
+    responseActions: allActions,
+    lessonsLearned: Array.isArray(lessonsLearned) ? lessonsLearned : [],
     rootCauseAnalysis: {
       initialAccessVector: rootCause,
       remediationSummary: 'Pending full eradication'
@@ -306,14 +347,51 @@ export function generateNistIncidentRecord({
 export function generateNistPostMortemMarkdown(incidentRecord) {
   const rec = incidentRecord || generateNistIncidentRecord();
   const vector = rec.classification?.attackVector?.name || 'Unknown';
+  const vectorNote = rec.classification?.attackVector?.classificationNote || null;
   const score = rec.prioritization || calculateNistIncidentScore();
+  const artifacts = Array.isArray(rec.chainOfCustody?.artifacts) ? rec.chainOfCustody.artifacts : [];
+
+  // Only actions actually present in the record are rendered. Accept the
+  // normalized responseActions list plus legacy per-phase arrays.
+  const collect = (list, phase) => (Array.isArray(list) ? list : []).map(a =>
+    typeof a === 'string' ? { phase, description: a } : { phase: a.phase || phase, description: a.description || a.action || String(a), status: a.status });
+  const actions = [
+    ...collect(rec.responseActions, 'RESPONSE'),
+    ...collect(rec.actions, 'RESPONSE'),
+    ...collect(rec.preparationActions, 'PREPARATION'),
+    ...collect(rec.containmentActions, 'CONTAINMENT'),
+    ...collect(rec.eradicationActions, 'ERADICATION'),
+    ...collect(rec.recoveryActions, 'RECOVERY')
+  ];
+  const byPhase = (...phases) => actions.filter(a => phases.includes(String(a.phase || '').toUpperCase()));
+  const renderActions = (list, emptyLabel) => list.length > 0
+    ? list.map(a => `- ${a.description}${a.status ? ` (status: ${a.status})` : ''}`).join('\n')
+    : `- _No ${emptyLabel} actions recorded in this record. This is a template section; nothing is asserted._`;
+
+  const custodyCell = (a) => {
+    const hash = a.sha256 ? `SHA-256 \`${a.sha256}\`` : 'SHA-256 not recorded';
+    const sig = a.gpgVerified === true
+      ? 'GPG signature verified (as recorded)'
+      : (a.gpgSigned || a.gpgSignature)
+        ? 'GPG signature present in record; verification not recorded'
+        : 'No GPG signature recorded';
+    return `${hash}; ${sig}`;
+  };
+  const artifactRows = artifacts.length > 0
+    ? artifacts.map(a => `| **Rank ${a.volatilityRank ?? 'unknown'}** | \`${a.filename || a.name || 'unknown'}\` | ${a.volatilityLevel || 'unknown'} | ${custodyCell(a)} |`).join('\n')
+    : '| _none_ | _No artifacts recorded in this record_ | - | - |';
+
+  const lessons = Array.isArray(rec.lessonsLearned) ? rec.lessonsLearned : [];
+  const rootCause = rec.rootCauseAnalysis?.initialAccessVector || null;
+  const tactic = rec.classification?.mitreAttackTactic || null;
 
   return `# 🛡️ NIST SP 800-61 Rev. 2 Incident Post-Mortem & Forensic Audit Report
 
-> **Standard Reference**: NIST Special Publication 800-61 Revision 2 (*Computer Security Incident Handling Guide*)  
-> **Incident Identifier**: \`${rec.incidentId}\`  
-> **Date of Incident**: ${rec.detectedAt || new Date().toUTCString()}  
-> **Authoritative Target**: Host \`${rec.target?.host}\` on Subnet \`${rec.target?.network}\`  
+> **Template-generated report**: assembled only from fields present in the incident record. Artifacts, signatures, and response actions not listed below were **not** recorded and are not asserted to have happened.
+> **Standard Reference**: NIST Special Publication 800-61 Revision 2 (*Computer Security Incident Handling Guide*)
+> **Incident Identifier**: \`${rec.incidentId || 'unknown'}\`
+> **Date of Incident**: ${rec.detectedAt || 'not recorded'} (report generated ${rec.timestamp || 'unknown'})
+> **Target**: Host \`${rec.target?.host || 'unknown'}\` on Subnet \`${rec.target?.network || 'unknown'}\`
 
 ---
 
@@ -322,7 +400,7 @@ export function generateNistPostMortemMarkdown(incidentRecord) {
 | Metric | Assessment | NIST Evaluation Details |
 | :--- | :--- | :--- |
 | **Overall Incident Severity** | **\`${score.severity}\`** | Composite Priority Score: **${score.compositeScore}/24** |
-| **Primary Attack Vector** | **${vector}** | NIST SP 800-61 Table 3-1 Classification |
+| **Primary Attack Vector** | **${vector}** | NIST SP 800-61 Table 3-1 Classification${vectorNote ? ` — ${vectorNote}` : ''} |
 | **Functional Impact** | **${score.functionalImpact}** | Impact on core operational systems |
 | **Information Impact** | **${score.informationImpact}** | Impact on confidentiality & data integrity |
 | **Recoverability Effort** | **${score.recoverabilityEffort}** | Resources required for complete recovery |
@@ -332,43 +410,35 @@ export function generateNistPostMortemMarkdown(incidentRecord) {
 
 ## 2. Forensic Evidence Hierarchy & RFC 3227 Order of Volatility
 
-All digital evidence was acquired adhering strictly to **RFC 3227 / NIST SP 800-86 Order of Volatility** and archived into the cryptographic **Evidence Vault** (\`${rec.target?.vaultPath}\`):
+Artifacts recorded in this record${rec.target?.vaultPath ? ` (vault path \`${rec.target.vaultPath}\`)` : ''}:
 
-| Volatility Rank | Artifact File | Volatility Level & Data Collected | Forensic Chain-of-Custody |
+| Volatility Rank | Artifact File | Volatility Level | Forensic Chain-of-Custody |
 | :--- | :--- | :--- | :--- |
-| **Rank 3 (Network)** | \`arp_neighbors.json\` | Kernel ARP / Neighbor table state (\`ip neigh\`) | 🔏 GPG Verified Detached Signature |
-| **Rank 3 (Network)** | \`ping.json\` | ICMP RTT latency, packet loss, and jitter | 🔏 GPG Verified Detached Signature |
-| **Rank 3 (Network)** | \`mtr.txt\` | Per-hop route traceroute and loss statistics | 🔏 GPG Verified Detached Signature |
-| **Rank 3 (Network)** | \`dns_records.json\` | Forward & Reverse DNS socket resolution | 🔏 GPG Verified Detached Signature |
-| **Rank 3 (Network)** | \`tls_certificates.pem\` | Ingress X.509 certificate chains & SANs | 🔏 GPG Verified Detached Signature |
-| **Rank 4 (Process)** | \`http_headers.txt\` | Raw HTTP response headers & server tokens | 🔏 GPG Verified Detached Signature |
-| **Rank 5 (Disk)** | \`triage_summary.json\` | Master SHA-256 integrity timeline index | 🔏 GPG Verified Detached Signature |
+${artifactRows}
+
+Responder GPG key: ${rec.chainOfCustody?.responderGpgKey ? `\`${rec.chainOfCustody.responderGpgKey}\`` : 'not recorded'}.
 
 ---
 
 ## 3. Incident Response Lifecycle Progression (Section 3)
 
 ### Phase 1: Preparation
-- Secure Out-of-Band (OOB) communications activated.
-- Responder GPG cryptographic keys verified and bound to evidence chain-of-custody.
+${renderActions(byPhase('PREPARATION'), 'preparation')}
 
 ### Phase 2: Detection & Analysis
-- **Initial Anomaly**: Network discovery sweep flagged uninventoried services.
-- **Root Cause Determination**: ${rec.rootCauseAnalysis?.initialAccessVector || 'Initial access vector isolated via vulnerability audit and banner grabs.'}
-- **MITRE ATT&CK Mapping**: \`${rec.classification?.mitreAttackTactic || 'T1190 - Exploit Public-Facing Application'}\`.
+- **Root Cause Determination**: ${rootCause || 'not recorded'}
+- **MITRE ATT&CK Mapping**: ${tactic ? `\`${tactic}\`` : 'not recorded'}
+${renderActions(byPhase('DETECTION', 'DETECTION_AND_ANALYSIS', 'ANALYSIS'), 'detection/analysis')}
 
 ### Phase 3: Containment, Eradication & Recovery
-- **Containment Action**: Applied default-deny Kubernetes \`NetworkPolicy\` and isolated subnet VLAN.
-- **Eradication Action**: Revoked compromised TLS certificates and rotated service account tokens.
-- **Recovery Action**: Re-deployed verified immutable images into isolated namespaces.
+${renderActions(byPhase('CONTAINMENT', 'ERADICATION', 'RECOVERY', 'RESPONSE', 'CONTAINMENT_ERADICATION_RECOVERY'), 'containment/eradication/recovery')}
 
 ### Phase 4: Post-Incident Activity (Lessons Learned)
-- Lessons Learned meeting scheduled within 14 business days.
-- Immutable Evidence Vault retention policy enforced (minimum 3-year retention).
+${lessons.length > 0 ? lessons.map(l => `- ${typeof l === 'string' ? l : (l.description || String(l))}`).join('\n') : '- _No lessons learned recorded in this record. This is a template section; nothing is asserted._'}
 
 ---
 
-*Generated by Vigilante Incident Response & Forensics Engine (NIST SP 800-61 Rev. 2 Compliant)*
+*Template-generated by Vigilante from the incident record fields above (NIST SP 800-61 Rev. 2 structure). Unlisted actions/artifacts are not claimed.*
 `;
 }
 
@@ -384,32 +454,40 @@ export async function listNistIncidents() {
     return incidents;
   }
 
+  let networks;
   try {
-    const networks = await fs.readdir(evidenceDir);
-    for (const net of networks) {
+    networks = await fs.readdir(evidenceDir);
+  } catch (err) {
+    logger.warn('NIST:LIST_ERR', `Failed to list NIST incidents: ${err.message}`);
+    return incidents;
+  }
+  // Per-entry isolation: one broken symlink / unreadable entry must not
+  // abort the whole listing and silently drop every later incident.
+  for (const net of networks) {
+    try {
       const netPath = path.join(evidenceDir, net);
       const stat = await fs.stat(netPath);
       if (!stat.isDirectory() || net === 'ai_reports' || net === 'threat_reports') continue;
 
       const hosts = await fs.readdir(netPath);
       for (const host of hosts) {
-        const hostPath = path.join(netPath, host);
-        const hostStat = await fs.stat(hostPath);
-        if (!hostStat.isDirectory()) continue;
+        try {
+          const hostPath = path.join(netPath, host);
+          const hostStat = await fs.stat(hostPath);
+          if (!hostStat.isDirectory()) continue;
 
-        const recordFile = path.join(hostPath, 'nist_incident_record.json');
-        if (fsSync.existsSync(recordFile)) {
-          try {
+          const recordFile = path.join(hostPath, 'nist_incident_record.json');
+          if (fsSync.existsSync(recordFile)) {
             const raw = await fs.readFile(recordFile, 'utf8');
             incidents.push(JSON.parse(raw));
-          } catch {
-            // Ignore unreadable record
           }
+        } catch (err) {
+          logger.warn('NIST:LIST_SKIP', `Skipping unreadable NIST entry ${net}/${host}: ${err.message}`);
         }
       }
+    } catch (err) {
+      logger.warn('NIST:LIST_SKIP', `Skipping unreadable NIST entry ${net}: ${err.message}`);
     }
-  } catch (err) {
-    logger.warn('NIST:LIST_ERR', `Failed to list NIST incidents: ${err.message}`);
   }
 
   return incidents;
