@@ -41,7 +41,8 @@ app.kubernetes.io/part-of: vigil
 {{- define "vigil.medic.image" -}}
 {{- $ctx := .context -}}
 {{- $repo := .image.repository | default (printf "%s/%s-%s" $ctx.Values.global.imageRegistry $ctx.Values.global.imageNamespace .suffix) -}}
-{{- printf "%s:%s" $repo (.image.tag | default ($ctx.Chart.AppVersion | toString)) -}}
+{{- /* FG-15: fail closed on an empty tag (no .Chart.AppVersion fallback). */ -}}
+{{- printf "%s:%s" $repo (required (printf "vigil: medic image tag for %s must be set explicitly (FG-15: no .Chart.AppVersion fallback)" .suffix) .image.tag) -}}
 {{- end -}}
 
 {{- define "vigil.medic.pullPolicy" -}}

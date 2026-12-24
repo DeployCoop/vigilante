@@ -29,7 +29,7 @@ backend:
   image:
     # Final image ref: {{ global.imageRegistry }}/{{ global.imageNamespace }}-backend:{{ tag }}
     repository: ""   # empty → auto-derive from global.imageNamespace + "-backend"
-    tag: ""          # empty → fall back to .Chart.AppVersion
+    tag: "1.2.0"     # FG-15: pinned explicitly (was .Chart.AppVersion fallback); template fails closed on empty. Bump with Chart.yaml appVersion.
     pullPolicy: ""   # empty → inherit global.imagePullPolicy
   service:
     type: ClusterIP
@@ -67,7 +67,7 @@ daemon:
   enabled: true
   image:
     repository: ""   # empty → auto-derive from global.imageNamespace + "-daemon"
-    tag: ""
+    tag: "1.2.0"     # FG-15: pinned explicitly; template fails closed on empty
     pullPolicy: ""
   # Ports (explicit; matches env.example defaults)
   ports:
@@ -108,7 +108,7 @@ llmWorker:
   # Shares the backend image — command is overridden to run services.worker.
   image:
     repository: ""   # inherits backend.image.repository when empty
-    tag: ""
+    tag: "1.2.0"     # FG-15: pinned explicitly; template fails closed on empty
     pullPolicy: ""
   resources:
     requests:
@@ -157,7 +157,7 @@ agentWorker:
   # Its own Node image — unlike llmWorker it cannot share the backend's.
   image:
     repository: ""   # defaults to <registry>/<namespace>-agent
-    tag: ""
+    tag: "1.2.0"     # FG-15: pinned explicitly; template fails closed on empty
     pullPolicy: ""
   resources:
     requests:
@@ -213,7 +213,7 @@ agentServe:
   replicaCount: 1
   image:
     repository: ""   # defaults to <registry>/<namespace>-agent, same as agentWorker
-    tag: ""
+    tag: "1.2.0"     # FG-15: pinned explicitly; template fails closed on empty
     pullPolicy: ""
   service:
     # The backend reaches this at AGENT_URL, computed from the Service name.
@@ -275,7 +275,8 @@ postgresql:
   enabled: true
   image:
     repository: postgres
-    tag: "16.16-alpine" # R44 (#74) pinned within 16 line
+    tag: "16.16-alpine" # R44 (#74) exact patch release; digest below pins it
+    digest: "sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93" # R44 (#74): 16.16-alpine resolved 2026-12-24
     pullPolicy: IfNotPresent
   auth:
     database: deeptempo_soc
@@ -411,7 +412,8 @@ dbInit:
   image:
     # Uses the same image as Postgres so psql is available.
     repository: postgres
-    tag: "16.16-alpine" # R44 (#74) pinned within 16 line
+    tag: "16.16-alpine" # R44 (#74) exact patch release; digest below pins it
+    digest: "sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93" # R44 (#74): 16.16-alpine resolved 2026-12-24
     pullPolicy: IfNotPresent
   # Explicit ordering — files added under infra/database/init/ will NOT auto-run.
   # Update this list when new init SQL lands.

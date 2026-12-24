@@ -6,7 +6,8 @@ image:
 postgres:
   image:
     repository: postgres
-    tag: "16.16-alpine" # R44 (#74) pinned within 16 line
+    tag: "16.16-alpine" # R44 (#74) exact patch release; digest below pins it
+    digest: "sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93" # R44 (#74): 16.16-alpine resolved 2026-12-24
   database: bloodhound
   username: bloodhound
   # No default: the install generates a random password, stores it 0600

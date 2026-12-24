@@ -259,9 +259,10 @@ The "llmWorker" component always reuses the backend image.
   {{- if eq $comp "mcpRunner" -}}{{- $suffix = "mcp-runner" -}}{{- end -}}
   {{- $repo = printf "%s/%s-%s" $registry $ns $suffix -}}
 {{- end -}}
-{{- if eq $tag "" -}}
-  {{- $tag = $ctx.Chart.AppVersion | toString -}}
-{{- end -}}
+{{- /* FG-15: fail closed on an empty tag instead of silently
+       falling back to .Chart.AppVersion -- the tag is pinned in
+       values.yaml and must be bumped deliberately. */ -}}
+{{- $tag = required (printf "vigil: %s.image.tag must be set explicitly (FG-15: no .Chart.AppVersion fallback)" $comp) $tag -}}
 {{- printf "%s:%s" $repo $tag -}}
 {{- end -}}
 

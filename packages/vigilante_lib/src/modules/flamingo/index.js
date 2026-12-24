@@ -12,9 +12,11 @@ const __dirname = path.dirname(__filename);
 
 // R44: pin the vendored chart version (Chart.yaml version: 0.1.0).
 export const FLAMINGO_CHART_VERSION = '0.1.0';
-// TODO(#74): no verifiable version tag exists for this image (checked
-// 2026-12-14); it is expected to be built/imported locally. Pin to an
-// exact tag/digest once upstream publishes one.
+// TODO(#74): no verifiable version tag/digest for this image --
+// anonymous ghcr.io token request denied 403 on 2026-12-24 (private
+// or unpublished); it is expected to be built/imported locally. Pin
+// to an exact tag/digest once it is published or a local digest is
+// recorded at build time.
 export const FLAMINGO_IMAGE = 'ghcr.io/joshuacox/flamingo:latest';
 export const FLAMINGO_IMAGE_PINNED = false;
 

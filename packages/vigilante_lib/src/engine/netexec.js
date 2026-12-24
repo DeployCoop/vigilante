@@ -15,12 +15,12 @@ import { logger } from '../utils/logger.js';
 
 // R44 (#74): the previous netexec/netexec ref does not exist on
 // Docker Hub (404, verified 2026-12-14) so the docker path could never
-// pull. The official image is ghcr.io/pennyw0rth/netexec; only its
-// floating :latest tag was verifiable, so this stays unpinned.
-// TODO(#74): pin to an exact release tag/digest once upstream publishes
-// verifiable version tags.
-export const NETEXEC_IMAGE = 'ghcr.io/pennyw0rth/netexec:latest';
-export const NETEXEC_IMAGE_PINNED = false;
+// pull. The official image is ghcr.io/pennyw0rth/netexec; upstream
+// publishes only the floating :latest tag (tags/list verified
+// 2026-12-24: ['latest']), so pin by digest -- what :latest resolved
+// to on 2026-12-24. Bump deliberately by re-resolving :latest.
+export const NETEXEC_IMAGE = 'ghcr.io/pennyw0rth/netexec@sha256:9443f441202942c40b04f028c6cccb0a49036e005c01ca0fd2b0e11b8827da16';
+export const NETEXEC_IMAGE_PINNED = true;
 
 export const NETEXEC_PROFILES = [
   {

@@ -23,7 +23,7 @@ spec:
     spec:
       containers:
         - name: postgres
-          image: "{{ .Values.postgres.image.repository }}:{{ .Values.postgres.image.tag }}"
+          image: "{{ .Values.postgres.image.repository }}{{ if .Values.postgres.image.digest }}@{{ .Values.postgres.image.digest }}{{ else }}:{{ .Values.postgres.image.tag }}{{ end }}"
           imagePullPolicy: IfNotPresent
           env:
             - name: POSTGRES_DB
