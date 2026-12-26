@@ -294,10 +294,17 @@ function writeAttestations(context, attestations, mode = 0o600) {
 // --- 10. Cluster check (injected runner; no cluster in this sandbox)
 {
   const cluster = { clusterName: 'vigilante-dev', provider: 'k3d', namespace: 'default' };
+  // soar.js binds the policy with a LABEL (live-test finding: reading
+  // annotations only made the cluster path never verify).
   const policy = {
     metadata: {
       name: 'quarantine-meetbot',
-      annotations: { 'vigilante.containment/target-pod': 'meetbot' }
+      labels: {
+        'vigilante.containment/quarantine': 'true',
+        'vigilante.containment/target-pod': 'meetbot',
+        'app.kubernetes.io/managed-by': 'vigilante-soar'
+      },
+      annotations: { 'vigilante.io/quarantine-reason': 'Active Threat Containment' }
     }
   };
   const present = freshContext({

@@ -130,7 +130,8 @@ export class FalcoModule extends BaseModule {
       });
     }
 
-    if (onLog) onLog(`[falco] Deploying Falco eBPF sensor '${releaseName}' (UI Ingress: https://${ingressHost})...`);
+    const enableIngress = options?.enableIngress === true;
+    if (onLog) onLog(`[falco] Deploying Falco eBPF sensor '${releaseName}' (${enableIngress ? `UI Ingress: https://${ingressHost}` : 'ingress disabled, opt-in via options.enableIngress'})...`);
     const chartPath = path.join(__dirname, 'charts', 'falco');
     const defaultValues = path.join(__dirname, 'values', 'falco.yaml');
 
@@ -153,9 +154,12 @@ export class FalcoModule extends BaseModule {
         '--namespace', targetNamespace,
         '--kube-context', kubeContext,
         ...valuesArgs,
-        '--set', `ingress.hosts[0].host=${ingressHost}`,
-        '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
-        '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+        '--set', `ingress.enabled=${enableIngress}`,
+        ...(enableIngress ? [
+          '--set', `ingress.hosts[0].host=${ingressHost}`,
+          '--set', `ingress.tls[0].secretName=${targetTlsSecret}`,
+          '--set', `ingress.tls[0].hosts[0]=${ingressHost}`
+        ] : [])
       ];
 
       await execStream('helm', helmArgs, { onLog, env: kubeEnv });
@@ -164,7 +168,7 @@ export class FalcoModule extends BaseModule {
     }
 
     if (onLog) {
-      onLog(`[falco] Successfully deployed Falco in namespace '${targetNamespace}'! Ingress: https://${ingressHost}`);
+      onLog(`[falco] Successfully deployed Falco in namespace '${targetNamespace}'!${enableIngress ? ` Ingress: https://${ingressHost}` : ' Ingress disabled (opt-in via options.enableIngress).'}`);
     }
   }
 
@@ -246,18 +250,19 @@ export class FalcoModule extends BaseModule {
   /**
    * List listener endpoints and web ingress for Falco.
    */
-  async getEndpoints({ domain = 'vigilante.local', namespace = null } = {}) {
+  async getEndpoints({ domain = 'vigilante.local', namespace = null, options = {} } = {}) {
     const targetNamespace = namespace || this.namespace;
     const isStandardNs = targetNamespace === 'default' || targetNamespace === 'falco';
     const webUrl = isStandardNs ? `https://falco.${domain}` : `https://${targetNamespace}-falco.${domain}`;
 
     return [
-      {
+      // UI ingress is opt-in; listing it when off fabricates an endpoint.
+      ...(options?.enableIngress === true ? [{
         name: `Falcosidekick UI (${targetNamespace})`,
         url: webUrl,
         namespace: targetNamespace,
         description: 'Falcosidekick runtime alert visualization dashboard'
-      },
+      }] : []),
       {
         name: `Falcosidekick Event Endpoint (Internal, ${targetNamespace})`,
         url: `falco.${targetNamespace}.svc.cluster.local:2801`,

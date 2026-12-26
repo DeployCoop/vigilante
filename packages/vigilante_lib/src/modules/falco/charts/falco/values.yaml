@@ -30,8 +30,9 @@ service:
   type: ClusterIP
   port: 2802
 
+# Sidekick UI ingress is opt-in (options.enableIngress), like zap/flamingo.
 ingress:
-  enabled: true
+  enabled: false
   annotations: {}
   hosts:
     - host: falco.vigilante.local

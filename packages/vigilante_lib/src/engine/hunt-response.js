@@ -172,6 +172,9 @@ async function readContainmentRecords(containmentsDir) {
 function checkContainmentRecords(action, surface) {
   const types = RECORD_TYPES_BY_KIND[action.kind] || [];
   if (types.length === 0 || surface === null) return null;
+  // An existing-but-empty records dir is not a surface in use; treating
+  // it as one masks more specific cluster/attestation verdicts.
+  if (surface.records.length === 0 && surface.invalidCount === 0) return null;
   const matching = surface.records.filter(
     r => types.includes(r.type) && r.target === action.target
   );
@@ -242,8 +245,11 @@ async function checkClusterIsolation(action, cluster, kubectlRunner) {
   } catch {
     return { outcome: 'UNKNOWN', basis: null, detail: 'Cluster returned an unparseable NetworkPolicy' };
   }
-  const annotatedTarget = policy?.metadata?.annotations?.['vigilante.containment/target-pod'];
-  if (annotatedTarget !== action.target) {
+  // soar.js binds the policy with a label; accept the annotation too so
+  // operator-applied policies can bind the same way.
+  const boundTarget = policy?.metadata?.labels?.['vigilante.containment/target-pod']
+    ?? policy?.metadata?.annotations?.['vigilante.containment/target-pod'];
+  if (boundTarget !== action.target) {
     return {
       outcome: 'UNKNOWN',
       basis: null,
