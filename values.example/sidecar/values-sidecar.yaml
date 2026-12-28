@@ -1,0 +1,50 @@
+# Read-only ingest sidecar profile for existing OPNsense, pfSense,
+# Proxmox VE, and TrueNAS estates. Active firewall/routing mutation is off.
+profile: sidecar-readonly
+
+global:
+  readOnlyMode: true
+  allowActiveContainment: false
+
+firewall:
+  enabled: false
+  mutate: false
+
+routing:
+  enabled: false
+  mutate: false
+
+soar:
+  autoContain: false
+  advisoryOnly: true
+
+ingest:
+  syslog:
+    enabled: true
+    udpPort: 514
+    tcpPort: 514
+    tlsPort: 6514
+    sources:
+      - opnsense
+      - pfsense
+      - proxmox
+      - truenas
+  netflow:
+    enabled: true
+    netflowPort: 2055
+    ipfixPort: 4739
+    protocol: udp
+
+suricata:
+  enabled: true
+  mode: passive-span
+  eveJson: true
+  ipsInline: false
+
+vigilSoc:
+  enabled: true
+  correlation:
+    enabled: true
+    mode: advisory
+  notifications:
+    enabled: true
