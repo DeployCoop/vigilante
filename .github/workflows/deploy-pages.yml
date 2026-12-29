@@ -5,10 +5,11 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+# FG-8: workflow level is read-only. pages/id-token write live on the
+# deploy job only, so the build job (pnpm install + build of repo
+# code) holds no deploy credentials.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
@@ -16,7 +17,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04 # FG-8: pinned runner image (was ubuntu-latest float)
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -47,8 +50,7 @@ jobs:
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          # FG-8: no restore-keys prefix fallback; exact lockfile key only.
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -62,10 +64,14 @@ jobs:
           path: ./apps/githubio/out
 
   deploy:
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # FG-8: pinned runner image (was ubuntu-latest float)
     timeout-minutes: 15
     needs: build
     steps:
