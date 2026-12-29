@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # FG-8: pinned runner image (was ubuntu-latest float)
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -46,8 +46,7 @@ jobs:
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          # FG-8: no restore-keys prefix fallback; exact lockfile key only.
 
 
       - name: Setup Helm (pinned)
@@ -70,7 +69,7 @@ jobs:
     # how its Next 14 / React 18 skew went unnoticed next to
     # apps/githubio's Next 16 / React 19). Keep the production build
     # gated so a framework bump can never silently break it again.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # FG-8: pinned runner image (was ubuntu-latest float)
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -101,8 +100,7 @@ jobs:
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          # FG-8: no restore-keys prefix fallback; exact lockfile key only.
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -118,7 +116,7 @@ jobs:
     # to main, so a docs/MDX breakage merged green and failed at
     # deploy time. Gate the production build (next build + pagefind)
     # on PRs too.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # FG-8: pinned runner image (was ubuntu-latest float)
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -146,8 +144,7 @@ jobs:
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          # FG-8: no restore-keys prefix fallback; exact lockfile key only.
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -160,7 +157,7 @@ jobs:
     # CI loaded its entrypoint. --help loads the bin + UI module graph
     # and exits 0 without a TTY; that catches import/syntax breakage
     # in the TUI tree (JSX included, via the real loader).
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # FG-8: pinned runner image (was ubuntu-latest float)
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -188,8 +185,7 @@ jobs:
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
+          # FG-8: no restore-keys prefix fallback; exact lockfile key only.
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
