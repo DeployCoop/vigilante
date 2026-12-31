@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  lint-spec:
+  verify-spec-integrity:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,7 +33,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "22.24.0"
+          node-version: "24"
 
       - name: Build axonwall/repospec CLI
         working-directory: .repospec-cli
@@ -41,6 +41,10 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run build
 
+      - name: Verify spec lock and symlink integrity
+        working-directory: repo
+        run: node "$GITHUB_WORKSPACE/.repospec-cli/packages/repospec/dist/cli.js" verify
+
       - name: Lint spec readiness (strict)
         working-directory: repo
-        run: node ../.repospec-cli/packages/repospec/dist/cli.js lint SPEC.md --strict
+        run: node "$GITHUB_WORKSPACE/.repospec-cli/packages/repospec/dist/cli.js" lint SPEC.md --strict
