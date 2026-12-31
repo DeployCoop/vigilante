@@ -246,7 +246,9 @@ export const SENSITIVE_READ_TOOLS = new Set([
   'export_rakp_hashes', 'list_canary_tokens',
   'get_pod_logs', 'describe_pod',
   'query_security_datalake', 'get_oob_scan_details',
-  'artex_status', 'artex_list_projects', 'artex_list_campaigns'
+  'artex_status', 'artex_list_projects', 'artex_list_campaigns',
+  // M4 fix: arbitrary-path binary triage + honeytoken minting need confirm.
+  'ctf_triage_binary', 'generate_cloud_honeytoken'
 ]);
 
 /**

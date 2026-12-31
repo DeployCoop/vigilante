@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import {
   SCAN_PROFILES,
   checkOpenVasStatus,
@@ -86,7 +87,9 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
-    const body = await request.json();
+    const parsedBody = await readJsonBodyWithLimit(request, 64 * 1024);
+    if (parsedBody.response) return parsedBody.response;
+    const body = parsedBody.body as Record<string, any>;
 
     const { host, profile = 'full-and-fast', namespace = null } = body;
 

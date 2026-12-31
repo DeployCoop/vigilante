@@ -2,7 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-const LOG_FILE_PATH = path.join(os.tmpdir(), '.vigilante.log');
+function resolveLogPath() {
+  if (process.env.VIGILANTE_LOG_FILE) return process.env.VIGILANTE_LOG_FILE;
+  const s = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
+  const dir = path.join(s, 'vigilante');
+  try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
+  return path.join(dir, 'vigilante.log');
+}
+const LOG_FILE_PATH = resolveLogPath(); // L3: was predictable shared /tmp
 
 /**
  * Append a formatted log entry to /tmp/.vigilante.log
@@ -36,6 +43,7 @@ export function writeDebugLog(level, tag, message, details = null) {
     // The log carries command lines and error text (R05): it is created
     // 0600, and a pre-existing world-readable copy is tightened on write
     // so credentials can no longer sit in a world-readable file.
+    try { if (fs.lstatSync(LOG_FILE_PATH).isSymbolicLink()) return; } catch {}
     fs.appendFileSync(LOG_FILE_PATH, entry, { encoding: 'utf8', mode: 0o600 });
     try {
       fs.chmodSync(LOG_FILE_PATH, 0o600);

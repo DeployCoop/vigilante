@@ -322,28 +322,29 @@ export async function runMtr(host, { count = 4 } = {}) {
  * @param {string} [options.path='/'] Absolute HTTP path
  * @returns {Promise<{ success: boolean, output: string }>}
  */
-export async function runCurlHeaders(host, { port = null, isHttps = false, path = '/' } = {}) {
+export async function runCurlHeaders(host, { port = null, isHttps = false, path = '/', insecure = false } = {}) {
   const { url: targetUrl } = buildHttpUrl(host, { port, isHttps, path }, 'curl target');
 
-  logger.info('DIAG:CURL_HEADERS', `Executing curl -I -sS -k ${targetUrl}`);
+  const insecureArgs = insecure ? ['-k'] : [];
+  logger.info('DIAG:CURL_HEADERS', `Executing curl -I -sS ${insecure ? '-k ' : ''}${targetUrl}`);
   try {
     const { stdout, stderr } = await execa('curl', [
       '-I',
       '-sS',
-      '-k',
+      ...insecureArgs,
       '--connect-timeout', '3',
       '--max-time', '10',
       targetUrl
     ], { timeout: 15000 });
     return {
       success: true,
-      command: `curl -I -k ${targetUrl}`,
+      command: `curl -I ${insecure ? '-k ' : ''}${targetUrl}`,
       output: stdout || stderr
     };
   } catch (err) {
     return {
       success: false,
-      command: `curl -I -k ${targetUrl}`,
+      command: `curl -I ${insecure ? '-k ' : ''}${targetUrl}`,
       output: err.stdout || err.message,
       error: err.message
     };

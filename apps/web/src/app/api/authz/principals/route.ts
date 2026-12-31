@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import {
   loadAuthzStore,
   addPrincipal,
@@ -75,7 +76,9 @@ export async function POST(req: Request) {
     return notEnabled();
   }
 
-  const body = await req.json().catch(() => ({}));
+  const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+  if (parsedBody.response) return parsedBody.response;
+  const body = parsedBody.body as Record<string, any>;
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   const role = body.role || 'viewer';
   const kind = body.kind === 'service' ? 'service' : 'human';

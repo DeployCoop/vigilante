@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import { listSavedXmlScans, readXmlScan, compareNmapScans } from 'vigilante_lib/engine/nmap-xml.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
@@ -10,7 +11,9 @@ export async function POST(req: NextRequest) {
   if (denied) return denied;
 
   try {
-    const { baseId, targetId } = await req.json();
+    const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024);
+    if (parsedBody.response) return parsedBody.response;
+    const { baseId, targetId } = parsedBody.body as { baseId?: string; targetId?: string };
 
 
     const scans = await listSavedXmlScans();

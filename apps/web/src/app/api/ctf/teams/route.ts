@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import { authorizeRequest } from '@/lib/authz';
 import { getTournamentEngine, persistTournamentState } from '@/lib/ctf-tournament-server';
 import { errorMessage, publicErrorMessage } from '@/lib/envelope';
@@ -77,7 +78,9 @@ export async function POST(req: NextRequest) {
   if (denied) return denied;
 
   try {
-    const body = await req.json().catch(() => null);
+    const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+  if (parsedBody.response) return parsedBody.response;
+  const body = (parsedBody.body && Object.keys(parsedBody.body as object).length ? parsedBody.body : null) as Record<string, any> | null;
     if (!body || typeof body !== 'object') {
       return NextResponse.json({ success: false, error: 'JSON body with a team name is required' }, { status: 400 });
     }

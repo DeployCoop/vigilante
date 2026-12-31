@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import {
   updatePrincipal,
   removePrincipal,
@@ -18,7 +19,9 @@ export async function PATCH(req: Request, { params }: Ctx) {
   const resolvedParams = await params;
   const id = resolvedParams.id;
 
-  const body = await req.json().catch(() => ({}));
+  const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+  if (parsedBody.response) return parsedBody.response;
+  const body = parsedBody.body as Record<string, any>;
   if (body.role && !ROLES.includes(body.role)) {
     return apiError(400, `role must be one of: ${ROLES.join(', ')}`);
   }

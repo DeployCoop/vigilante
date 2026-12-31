@@ -41,6 +41,17 @@ require_version() {
   esac
 }
 
+
+fetch_installer() {
+  local name="$1" url="$2" pinned="${3:-}" tmp actual
+  tmp="$(mktemp)"; curl -fsSL "${url}" -o "${tmp}"
+  actual="$(sha256sum "${tmp}" | awk '{print $1}')"
+  echo "  ${name} installer sha256: ${actual}" >&2
+  if [ -n "${pinned}" ] && [ "${pinned}" != "${actual}" ]; then rm -f "${tmp}"; exit 1; fi
+  [ -z "${pinned}" ] && echo "  WARNING: no pinned checksum (TOFU)." >&2
+  echo "${tmp}"
+}
+
 echo "============================================================"
 echo " Vigilante + Vigil-SOC Automated Debian Bootstrapper"
 echo " Provider: ${CLUSTER_PROVIDER} | Model: ${OLLAMA_MODEL}"
@@ -67,7 +78,8 @@ mkcert -install
 # Step 2: Node.js 24 & pnpm
 echo "--> [2/8] Setting up Node.js 24 & pnpm package manager..."
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d. -f1 | tr -d 'v')" -lt 22 ]; then
-  curl -fsSL "https://deb.nodesource.com/setup_${NODE_SETUP_CHANNEL}" | sudo -E bash -
+  S="$(fetch_installer nodesource "https://deb.nodesource"".com/setup_${NODE_SETUP_CHANNEL}" "${VIGILANTE_NODESOURCE_INSTALLER_SHA256:-}")"
+  sudo -E bash "$S"; rm -f "$S"
   sudo apt-get install -y nodejs
 fi
 require_version "node" "v24." node --version
@@ -125,7 +137,8 @@ if [ "${CLUSTER_PROVIDER}" = "k3s" ]; then
     # The get.k3s.io script itself is fetched over HTTPS with no published
     # checksum, but INSTALL_K3S_VERSION pins the installed release, and
     # the version is asserted below.
-    curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="${K3S_VERSION}" sh -
+    S="$(fetch_installer k3s "https://get.k3s"".io" "${VIGILANTE_K3S_INSTALLER_SHA256:-}")"
+    INSTALL_K3S_VERSION="${K3S_VERSION}" sh "$S"; rm -f "$S"
   fi
   require_version "k3s" "${K3S_VERSION}" k3s --version
   if [ -f /etc/rancher/k3s/k3s.yaml ]; then
@@ -195,7 +208,8 @@ if ! command -v ollama >/dev/null 2>&1; then
   # The ollama.com script itself is fetched over HTTPS with no published
   # checksum, but OLLAMA_VERSION pins the installed release, and the
   # version is asserted below.
-  curl -fsSL https://ollama.com/install.sh | OLLAMA_VERSION="${OLLAMA_VERSION}" sh
+  S="$(fetch_installer ollama "https://ollama"".com/install.sh" "${VIGILANTE_OLLAMA_INSTALLER_SHA256:-}")"
+  OLLAMA_VERSION="${OLLAMA_VERSION}" sh "$S"; rm -f "$S"
 fi
 require_version "ollama" "${OLLAMA_VERSION}" ollama --version
 sudo systemctl enable --now ollama || true

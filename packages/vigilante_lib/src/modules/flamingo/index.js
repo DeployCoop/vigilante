@@ -17,8 +17,8 @@ export const FLAMINGO_CHART_VERSION = '0.1.0';
 // or unpublished); it is expected to be built/imported locally. Pin
 // to an exact tag/digest once it is published or a local digest is
 // recorded at build time.
-export const FLAMINGO_IMAGE = 'ghcr.io/joshuacox/flamingo:latest';
-export const FLAMINGO_IMAGE_PINNED = false;
+export const FLAMINGO_IMAGE = process.env.FLAMINGO_IMAGE || 'ghcr.io/joshuacox/flamingo:latest';
+export const FLAMINGO_IMAGE_PINNED = /@sha256:[0-9a-f]{64}$/.test(process.env.FLAMINGO_IMAGE || ''); // L1 partial
 
 export class FlamingoModule extends BaseModule {
   constructor() {
@@ -54,6 +54,7 @@ export class FlamingoModule extends BaseModule {
     const releaseName = isStandardNs ? 'flamingo' : `${targetNamespace}-flamingo`;
     const ingressHost = isStandardNs ? `flamingo.${domain}` : `${targetNamespace}-flamingo.${domain}`;
 
+    if (!FLAMINGO_IMAGE_PINNED && onLog) onLog('[flamingo] WARNING: image not digest-pinned; creds default to pod stdout.');
     if (onLog) onLog(`[flamingo] Preparing namespace '${targetNamespace}' on cluster '${clusterName}'...`);
 
     // AB-14/FG-1/NEW-3: resolve the named cluster ONCE, fail-closed;
