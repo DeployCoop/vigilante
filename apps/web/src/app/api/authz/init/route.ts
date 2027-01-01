@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import {
   loadAuthzStore,
   initOwner,
@@ -37,7 +38,9 @@ export async function POST(req: Request) {
       );
     }
 
-    const body = await req.json().catch(() => ({}));
+    const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
 
     // R03: loopback alone no longer proves anything — any local process or
     // browser tab could hit this endpoint on a fresh install. Require the

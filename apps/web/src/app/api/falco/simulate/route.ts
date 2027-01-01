@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import { simulateFalcoEvent, evaluateFalcoSoarAction } from 'vigilante_lib/engine/falco.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
@@ -10,10 +11,12 @@ export async function POST(req: NextRequest) {
   if (denied) return denied;
 
   try {
-    const body = await req.json().catch(() => ({}));
+    const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
 
-    const scenario = body.scenario || 'shell-spawn';
-    const overrides = body.overrides || {};
+    const scenario = typeof body.scenario === 'string' && body.scenario ? body.scenario : 'shell-spawn';
+    const overrides = (body.overrides && typeof body.overrides === 'object' ? body.overrides : {}) as Record<string, unknown>;
 
     const event = simulateFalcoEvent(scenario, overrides);
     const soarAction = evaluateFalcoSoarAction(event);

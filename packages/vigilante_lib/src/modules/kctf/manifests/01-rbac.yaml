@@ -1,3 +1,4 @@
+# H1 fix: namespaced Role (was ClusterRole, cluster-wide CRUD incl Secrets).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -5,15 +6,16 @@ metadata:
   namespace: kctf
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: kctf-controller-role
+  namespace: kctf
 rules:
   - apiGroups: ["kctf.dev"]
     resources: ["challenges", "challenges/status"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
-    resources: ["pods", "services", "configmaps", "secrets"]
+    resources: ["pods", "services", "configmaps"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["apps"]
     resources: ["deployments"]
@@ -23,12 +25,13 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
   name: kctf-controller-binding
+  namespace: kctf
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
+  kind: Role
   name: kctf-controller-role
 subjects:
   - kind: ServiceAccount

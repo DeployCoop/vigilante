@@ -56,7 +56,9 @@ export const ROLE_PERMISSIONS = {
     'forensics:read',
     'ctf:read'
   ],
-  webhook: ['simulations:run', 'scans:run']
+  // M3 fix: webhook must not reach active scanning (scans:run);
+  // grant explicitly+scoped if a webhook truly needs it.
+  webhook: ['simulations:run']
 };
 
 export const PERMISSION_SUBJECT = {

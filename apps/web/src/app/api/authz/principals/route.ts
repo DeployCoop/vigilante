@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import {
   loadAuthzStore,
   addPrincipal,
@@ -75,9 +76,11 @@ export async function POST(req: Request) {
     return notEnabled();
   }
 
-  const body = await req.json().catch(() => ({}));
+  const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
   const name = typeof body.name === 'string' ? body.name.trim() : '';
-  const role = body.role || 'viewer';
+  const role = (body.role || 'viewer') as string;
   const kind = body.kind === 'service' ? 'service' : 'human';
   const oidcSubject =
     typeof body.oidcSubject === 'string' && body.oidcSubject.trim()
@@ -102,9 +105,9 @@ export async function POST(req: Request) {
       kind,
       oidcSubject,
       ldapUid,
-      ldapGroups: Array.isArray(body.ldapGroups) ? body.ldapGroups : undefined,
-      grants: Array.isArray(body.grants) ? body.grants : [],
-      revocations: Array.isArray(body.revocations) ? body.revocations : []
+      ldapGroups: Array.isArray(body.ldapGroups) ? (body.ldapGroups as string[]) : undefined,
+      grants: Array.isArray(body.grants) ? (body.grants as string[]) : [],
+      revocations: Array.isArray(body.revocations) ? (body.revocations as string[]) : []
     });
 
     return NextResponse.json(

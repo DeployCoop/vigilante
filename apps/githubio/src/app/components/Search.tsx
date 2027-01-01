@@ -122,7 +122,7 @@ export function Search() {
                       className="block px-4 py-3 hover:bg-slate-800 transition"
                     >
                       <div className="text-emerald-300 font-medium">{res.meta.title}</div>
-                      <div className="text-sm text-slate-400 mt-1 line-clamp-2" dangerouslySetInnerHTML={{ __html: res.excerpt }} />
+                      <div className="text-sm text-slate-400 mt-1 line-clamp-2">{res.excerpt.replace(/<[^>]*>/g, "")}</div>
                     </Link>
                   </li>
                 ))}

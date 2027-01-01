@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import { rotatePrincipalToken } from 'vigilante_lib/engine/authz.js';
 import { authorizeRequest } from '@/lib/authz';
 import { routeError } from '@/lib/route-error';
@@ -17,7 +18,9 @@ export async function POST(req: Request, { params }: Ctx) {
   const resolvedParams = await params;
   const id = resolvedParams.id;
 
-  const body = await req.json().catch(() => ({}));
+  const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
   const password = typeof body.password === 'string' && body.password.trim() ? body.password.trim() : undefined;
 
   try {

@@ -152,9 +152,4 @@ export async function commandExists(command) {
   return false;
 }
 
-/**
- * Execute a shell command string with piping support
- */
-export async function execShell(commandString, options = {}) {
-  return execa(commandString, { shell: true, ...options });
-}
+// L5: execShell (shell:true) removed; no callers. Use argv execution.

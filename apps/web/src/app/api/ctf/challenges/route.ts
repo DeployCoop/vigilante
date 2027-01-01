@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import { CHALLENGE_TEMPLATES, CHALLENGE_CATEGORIES } from 'vigilante_lib/engine/kctf.js';
 import { AI_CTF_CATEGORY, buildAiCtfChallengeCatalog } from 'vigilante_lib/engine/redairange.js';
 import { requireCtfFlagSecret } from 'vigilante_lib/engine/config.js';
@@ -121,8 +122,12 @@ export async function POST(req: NextRequest) {
 
   try {
     const authContext = await resolveAuthzContext(req);
-    const body = await req.json().catch(() => ({}));
-    const { challengeId, flag, answer, rule } = body;
+    const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
+    const { challengeId, flag, answer, rule } = body as {
+      challengeId?: string; flag?: string; answer?: unknown; rule?: unknown;
+    };
     const requestedTeamId = typeof body.teamId === 'string' ? body.teamId.trim() : '';
     const requestedTeamName = typeof body.teamName === 'string' ? body.teamName.trim() : '';
 

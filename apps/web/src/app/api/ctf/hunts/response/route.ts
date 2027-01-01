@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import { getHuntResponseStatus, verifyResponseAction } from 'vigilante_lib/engine/hunt-response.js';
 import { authorizeRequest, resolveAuthzContext } from '@/lib/authz';
 import { getTournamentEngine, persistTournamentState } from '@/lib/ctf-tournament-server';
@@ -95,7 +96,9 @@ export async function POST(req: NextRequest) {
 
   try {
     const authContext = await resolveAuthzContext(req);
-    const body = await req.json().catch(() => ({}));
+    const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
     const huntId = typeof body.huntId === 'string' ? body.huntId.trim() : '';
     const actionId = typeof body.actionId === 'string' ? body.actionId.trim() : '';
     const requestedTeamId = typeof body.teamId === 'string' ? body.teamId.trim() : '';

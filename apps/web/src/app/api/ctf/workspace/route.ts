@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import {
   initCtfWorkspace,
   generateSignedWriteup,
@@ -19,7 +20,9 @@ export async function POST(req: NextRequest) {
   if (denied) return denied;
 
   try {
-    const body = await req.json().catch(() => ({}));
+    const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
     const action = body.action || 'init';
     const baseDir = process.cwd();
 
@@ -44,10 +47,10 @@ export async function POST(req: NextRequest) {
 
       const result = await initCtfWorkspace({
         targetDir: safeTargetDir,
-        tournamentTitle,
-        tournamentUrl,
-        teamToken,
-        teamName,
+        tournamentTitle: typeof tournamentTitle === 'string' ? tournamentTitle : 'Vigilante Cyber Range Tournament',
+        tournamentUrl: typeof tournamentUrl === 'string' ? tournamentUrl : 'https://ctf.vigilante.local',
+        teamToken: typeof teamToken === 'string' ? teamToken : null,
+        teamName: typeof teamName === 'string' ? teamName : 'Team Unknown',
         challenges: CHALLENGE_TEMPLATES
       });
 
@@ -90,16 +93,17 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      const str = (v: unknown) => (typeof v === 'string' ? v : '');
       const result = await generateSignedWriteup({
-        challengeId,
-        challengeName,
-        category,
-        author,
-        teamName,
-        vulnerabilityDescription,
-        exploitScript,
-        flag,
-        outputDir: safeOutputDir
+        challengeId: str(challengeId),
+        challengeName: str(challengeName),
+        category: str(category),
+        author: str(author),
+        teamName: str(teamName),
+        vulnerabilityDescription: str(vulnerabilityDescription),
+        exploitScript: str(exploitScript),
+        flag: str(flag),
+        outputDir: typeof safeOutputDir === 'string' ? safeOutputDir : undefined
       });
 
       return NextResponse.json({
@@ -139,14 +143,15 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      const str = (v: unknown) => (typeof v === 'string' ? v : '');
       const result = await sealSolveEvidence({
-        teamId,
-        challengeId,
-        flag,
-        solveScriptContent,
-        writeupContent,
-        sessionCastContent,
-        outputDir: safeOutputDir
+        teamId: str(teamId) || 'web-player',
+        challengeId: str(challengeId),
+        flag: str(flag),
+        solveScriptContent: str(solveScriptContent),
+        writeupContent: str(writeupContent),
+        sessionCastContent: str(sessionCastContent),
+        outputDir: typeof safeOutputDir === 'string' ? safeOutputDir : undefined
       });
 
       return NextResponse.json({

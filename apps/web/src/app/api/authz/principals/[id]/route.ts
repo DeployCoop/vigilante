@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import {
   updatePrincipal,
   removePrincipal,
@@ -18,22 +19,24 @@ export async function PATCH(req: Request, { params }: Ctx) {
   const resolvedParams = await params;
   const id = resolvedParams.id;
 
-  const body = await req.json().catch(() => ({}));
-  if (body.role && !ROLES.includes(body.role)) {
+  const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
+  if (body.role && !ROLES.includes(body.role as string)) {
     return apiError(400, `role must be one of: ${ROLES.join(', ')}`);
   }
 
   try {
     const updated = await updatePrincipal(id, {
       name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : undefined,
-      role: body.role,
+      role: body.role as string | undefined,
       disabled: typeof body.disabled === 'boolean' ? body.disabled : undefined,
-      oidcSubject: body.oidcSubject !== undefined ? body.oidcSubject : undefined,
-      ldapUid: body.ldapUid !== undefined ? body.ldapUid : undefined,
+      oidcSubject: body.oidcSubject !== undefined ? (body.oidcSubject as string | null) : undefined,
+      ldapUid: body.ldapUid !== undefined ? (body.ldapUid as string | null) : undefined,
       // AB-7: explicit owner opt-in for LDAP group->role sync.
       ldapManagedRole: typeof body.ldapManagedRole === 'boolean' ? body.ldapManagedRole : undefined,
-      grants: Array.isArray(body.grants) ? body.grants : undefined,
-      revocations: Array.isArray(body.revocations) ? body.revocations : undefined
+      grants: Array.isArray(body.grants) ? (body.grants as string[]) : undefined,
+      revocations: Array.isArray(body.revocations) ? (body.revocations as string[]) : undefined
     });
 
     return NextResponse.json({ success: true, principal: updated });

@@ -5,6 +5,7 @@ import { ensureNamespace } from 'vigilante_lib/engine/k8s.js';
 import { setupCertificates } from 'vigilante_lib/engine/certs.js';
 import { authorizeRequest } from '@/lib/authz';
 import { publicErrorMessage } from '@/lib/envelope';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -82,15 +83,22 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const { action = 'install', moduleId, namespace = 'default' } = body;
-    // Caller options may carry module flags (enableIngress,
-    // enableDind, ...); provider/cluster always come from config so
-    // a caller cannot retarget the operation to another cluster.
-    const callerOptions =
+    const parsed = await readJsonBodyWithLimit(request, 64 * 1024);
+    if (parsed.response) return parsed.response;
+    const body = (parsed.body ?? {}) as Record<string, unknown>;
+    const { action = 'install', moduleId, namespace = 'default' } = body as {
+      action?: string; moduleId?: string; namespace?: string;
+    };
+    // H2 fix: modules:deploy must not widen into arbitrary Helm values
+    // files (customValuesPath/Dir/values) or privileged DinD. Only a
+    // boolean allowlist crosses; enableDind needs operator opt-in
+    // VIGILANTE_ALLOW_DIND=true in the server environment.
+    const rawOptions =
       body.options && typeof body.options === 'object' && !Array.isArray(body.options)
-        ? body.options
-        : {};
+        ? (body.options as Record<string, unknown>) : {};
+    const callerOptions: Record<string, unknown> = {};
+    if (typeof rawOptions.enableIngress === 'boolean') callerOptions.enableIngress = rawOptions.enableIngress;
+    if (rawOptions.enableDind === true && process.env.VIGILANTE_ALLOW_DIND === 'true') callerOptions.enableDind = true;
 
     const denied = await authorizeRequest(request, 'modules:deploy', { moduleId, namespace });
     if (denied) return denied;

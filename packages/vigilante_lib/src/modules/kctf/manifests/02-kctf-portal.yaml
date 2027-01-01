@@ -489,7 +489,11 @@ spec:
       labels:
         app.kubernetes.io/name: kctf-portal
     spec:
-      serviceAccountName: kctf-controller
+      # H1: static nginx needs no K8s API; do not mount controller SA token.
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: web
           image: nginx:1.31.11-alpine # R44 (#74) pinned -- matches NGINX_IMAGE in engine/kctf.js

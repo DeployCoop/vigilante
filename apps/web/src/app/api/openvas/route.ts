@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { readJsonBodyWithLimit } from '@/lib/request-body';
 import {
   SCAN_PROFILES,
   checkOpenVasStatus,
@@ -86,7 +87,9 @@ export async function POST(request: Request) {
   if (denied) return denied;
 
   try {
-    const body = await request.json();
+    const parsedBody = await readJsonBodyWithLimit(request, 64 * 1024);
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
 
     const { host, profile = 'full-and-fast', namespace = null } = body;
 
@@ -97,12 +100,12 @@ export async function POST(request: Request) {
     const config = loadConfig();
     const clusterName = config.defaults?.clusterName || 'vigilante-dev';
 
-    const hostObj = typeof host === 'string' ? { ip: host, ports: [] } : host;
+    const hostObj = typeof host === 'string' ? { ip: host, ports: [] as number[] } : (host as { ip: string; ports?: number[] });
 
     const result = await runHostVulnerabilityScan({
       host: hostObj,
-      profile,
-      namespace,
+      profile: typeof profile === 'string' ? profile : 'full-and-fast',
+      namespace: typeof namespace === 'string' ? namespace : null,
       clusterName
     });
 
