@@ -105,9 +105,9 @@ export async function POST(req: Request) {
       kind,
       oidcSubject,
       ldapUid,
-      ldapGroups: Array.isArray(body.ldapGroups) ? body.ldapGroups : undefined,
-      grants: Array.isArray(body.grants) ? body.grants : [],
-      revocations: Array.isArray(body.revocations) ? body.revocations : []
+      ldapGroups: Array.isArray(body.ldapGroups) ? (body.ldapGroups as string[]) : undefined,
+      grants: Array.isArray(body.grants) ? (body.grants as string[]) : [],
+      revocations: Array.isArray(body.revocations) ? (body.revocations as string[]) : []
     });
 
     return NextResponse.json(

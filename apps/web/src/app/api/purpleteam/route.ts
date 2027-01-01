@@ -55,7 +55,7 @@ export async function POST(request: Request) {
 
     const { scenarioKey = 'lateral-smb-exfil' } = body;
 
-    const simulation = await runPurpleTeamSimulation(scenarioKey);
+    const simulation = await runPurpleTeamSimulation(typeof scenarioKey === 'string' && scenarioKey ? scenarioKey : 'lateral-smb-exfil');
     const scorecard = calculatePurpleScorecard(simulation);
 
     return NextResponse.json({
