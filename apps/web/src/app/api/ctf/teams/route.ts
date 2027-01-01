@@ -79,8 +79,8 @@ export async function POST(req: NextRequest) {
 
   try {
     const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
-  if (parsedBody.response) return parsedBody.response;
-  const body = (parsedBody.body && Object.keys(parsedBody.body as object).length ? parsedBody.body : null) as Record<string, any> | null;
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body && Object.keys(parsedBody.body as object).length ? parsedBody.body : null) as Record<string, unknown> | null;
     if (!body || typeof body !== 'object') {
       return NextResponse.json({ success: false, error: 'JSON body with a team name is required' }, { status: 400 });
     }

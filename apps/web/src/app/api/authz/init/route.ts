@@ -39,8 +39,8 @@ export async function POST(req: Request) {
     }
 
     const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
-  if (parsedBody.response) return parsedBody.response;
-  const body = parsedBody.body as Record<string, any>;
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
 
     // R03: loopback alone no longer proves anything — any local process or
     // browser tab could hit this endpoint on a fresh install. Require the

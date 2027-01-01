@@ -21,8 +21,8 @@ export async function POST(req: NextRequest) {
 
   try {
     const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
-  if (parsedBody.response) return parsedBody.response;
-  const body = parsedBody.body as Record<string, any>;
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
     const action = body.action || 'init';
     const baseDir = process.cwd();
 

@@ -19,8 +19,8 @@ export async function POST(req: Request, { params }: Ctx) {
   const id = resolvedParams.id;
 
   const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
-  if (parsedBody.response) return parsedBody.response;
-  const body = parsedBody.body as Record<string, any>;
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
   const password = typeof body.password === 'string' && body.password.trim() ? body.password.trim() : undefined;
 
   try {

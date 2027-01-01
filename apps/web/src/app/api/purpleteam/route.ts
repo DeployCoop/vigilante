@@ -51,7 +51,7 @@ export async function POST(request: Request) {
   try {
     const parsedBody = await readJsonBodyWithLimit(request, 64 * 1024);
     if (parsedBody.response) return parsedBody.response;
-    const body = parsedBody.body as Record<string, any>;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
 
     const { scenarioKey = 'lateral-smb-exfil' } = body;
 

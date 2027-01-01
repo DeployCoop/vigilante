@@ -77,10 +77,10 @@ export async function POST(req: Request) {
   }
 
   const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
-  if (parsedBody.response) return parsedBody.response;
-  const body = parsedBody.body as Record<string, any>;
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
   const name = typeof body.name === 'string' ? body.name.trim() : '';
-  const role = body.role || 'viewer';
+  const role = (body.role || 'viewer') as string;
   const kind = body.kind === 'service' ? 'service' : 'human';
   const oidcSubject =
     typeof body.oidcSubject === 'string' && body.oidcSubject.trim()

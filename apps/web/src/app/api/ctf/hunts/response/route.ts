@@ -97,8 +97,8 @@ export async function POST(req: NextRequest) {
   try {
     const authContext = await resolveAuthzContext(req);
     const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
-  if (parsedBody.response) return parsedBody.response;
-  const body = parsedBody.body as Record<string, any>;
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
     const huntId = typeof body.huntId === 'string' ? body.huntId.trim() : '';
     const actionId = typeof body.actionId === 'string' ? body.actionId.trim() : '';
     const requestedTeamId = typeof body.teamId === 'string' ? body.teamId.trim() : '';

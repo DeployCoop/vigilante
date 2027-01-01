@@ -123,9 +123,11 @@ export async function POST(req: NextRequest) {
   try {
     const authContext = await resolveAuthzContext(req);
     const parsedBody = await readJsonBodyWithLimit(req, 64 * 1024, { allowInvalidJson: true });
-  if (parsedBody.response) return parsedBody.response;
-  const body = parsedBody.body as Record<string, any>;
-    const { challengeId, flag, answer, rule } = body;
+    if (parsedBody.response) return parsedBody.response;
+    const body = (parsedBody.body ?? {}) as Record<string, unknown>;
+    const { challengeId, flag, answer, rule } = body as {
+      challengeId?: string; flag?: string; answer?: unknown; rule?: unknown;
+    };
     const requestedTeamId = typeof body.teamId === 'string' ? body.teamId.trim() : '';
     const requestedTeamName = typeof body.teamName === 'string' ? body.teamName.trim() : '';
 
