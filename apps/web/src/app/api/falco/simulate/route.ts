@@ -15,8 +15,8 @@ export async function POST(req: NextRequest) {
     if (parsedBody.response) return parsedBody.response;
     const body = (parsedBody.body ?? {}) as Record<string, unknown>;
 
-    const scenario = body.scenario || 'shell-spawn';
-    const overrides = body.overrides || {};
+    const scenario = typeof body.scenario === 'string' && body.scenario ? body.scenario : 'shell-spawn';
+    const overrides = (body.overrides && typeof body.overrides === 'object' ? body.overrides : {}) as Record<string, unknown>;
 
     const event = simulateFalcoEvent(scenario, overrides);
     const soarAction = evaluateFalcoSoarAction(event);

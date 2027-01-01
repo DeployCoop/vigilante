@@ -143,14 +143,15 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      const str = (v: unknown) => (typeof v === 'string' ? v : '');
       const result = await sealSolveEvidence({
-        teamId,
-        challengeId,
-        flag,
-        solveScriptContent,
-        writeupContent,
-        sessionCastContent,
-        outputDir: safeOutputDir
+        teamId: str(teamId) || 'web-player',
+        challengeId: str(challengeId),
+        flag: str(flag),
+        solveScriptContent: str(solveScriptContent),
+        writeupContent: str(writeupContent),
+        sessionCastContent: str(sessionCastContent),
+        outputDir: typeof safeOutputDir === 'string' ? safeOutputDir : undefined
       });
 
       return NextResponse.json({
